@@ -45,7 +45,7 @@ When multiple AI coding agents (or even a single agent across sessions) work on 
 
 ### 1. Install as an Agent Skill
 
-Clone RepoKeel and symlink it into your agent's global skills directory:
+Clone RepoKeel once and symlink it into your agent's global skills directory:
 
 ```bash
 git clone https://github.com/tokgolich/RepoKeel.git ~/.skills/repokeel
@@ -60,22 +60,29 @@ ln -s ~/.skills/repokeel ~/.codex/skills/repokeel
 ln -s ~/.skills/repokeel ~/.gemini/config/skills/repokeel
 ```
 
-Then invoke `/repokeel` (or say *"Initialize repository governance with RepoKeel"*) inside any project.
+### 2. Just Talk to Your Agent (No Manual Commands Needed)
 
-### 2. Run Scripts Directly (CLI)
+Open any project in Claude Code, Codex, or Antigravity and say one sentence—**your agent automatically runs the underlying Python scripts behind the scenes**:
+
+- **Initialize a new or existing repo**:
+  > `/repokeel Initialize repository governance for this project.`
+- **Upgrade an older governance setup**:
+  > `/repokeel Upgrade the collaboration rules in this repo.`
+- **Read-only health check**:
+  > `/repokeel Inspect this repository's governance setup (read-only).`
+- **Add a new domain profile mid-project**:
+  > `/repokeel We are adding a FinTech/quant module—activate Profile B.`
+
+---
+
+## Advanced: Direct CLI / CI Usage (Optional)
+
+Regular users never need to run these manually—the agent calls them automatically. If you want to integrate RepoKeel into CI pipelines or custom scripts:
 
 ```bash
-# 1. Read-only workspace detection
 python3 scripts/detect.py /path/to/your-project
-
-# 2. Preview & initialize governance skeleton
 python3 scripts/bootstrap.py /path/to/your-project --summary "Your project summary" --dry-run
-python3 scripts/bootstrap.py /path/to/your-project --summary "Your project summary"
-
-# 3. Programmatic verification
 python3 scripts/validate.py /path/to/your-project
-
-# 4. Concurrency-safe task claim (Parallel tier)
 python3 scripts/claim.py claim /path/to/your-project tasks/T001-core.md --agent codex --instance 1
 ```
 

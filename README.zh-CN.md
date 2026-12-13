@@ -45,6 +45,8 @@
 
 ### 1. 安装为全局 Agent Skill
 
+只需克隆一次并软链到你的 AI 工具全局技能目录：
+
 ```bash
 git clone https://github.com/tokgolich/RepoKeel.git ~/.skills/repokeel
 
@@ -58,22 +60,29 @@ ln -s ~/.skills/repokeel ~/.codex/skills/repokeel
 ln -s ~/.skills/repokeel ~/.gemini/config/skills/repokeel
 ```
 
-随后在任意项目中调用 `/repokeel` 或直接说 *“帮我用 RepoKeel 初始化这个项目的协作规范”* 即可。
+### 2. 直接对 AI 说一句话（无需手动敲任何 Python 命令）
 
-### 2. 直接运行命令行脚本
+在 Claude Code / Codex / Antigravity 里打开任意项目，直接说一句话即可——**底层的 Python 侦察、落地与验收脚本全由 AI Agent 在后台自动执行**：
+
+- **初始化新/老项目**：
+  > `/repokeel 帮我初始化这个项目的协作规范`
+- **增量升级旧规范**：
+  > `/repokeel 帮我把当前项目的协作规范升级到最新版`
+- **只读体检诊断**：
+  > `/repokeel 只读检查一下这个仓库的规范有没有问题`
+- **跨领域动态扩展**：
+  > `/repokeel 这个项目要新增 AI Agent 自动化模块，帮我激活 Profile D`
+
+---
+
+## 进阶：直接命令行 / CI 集成（可选）
+
+日常使用**完全无需手动运行**以下脚本（由 Agent 自动调用）。如果你希望在 GitHub Actions 或自定义脚本中直接集成，可手动调用：
 
 ```bash
-# 1. 只读侦察
 python3 scripts/detect.py /path/to/your-project
-
-# 2. 预览并落地骨架
 python3 scripts/bootstrap.py /path/to/your-project --summary "一句话项目定位" --dry-run
-python3 scripts/bootstrap.py /path/to/your-project --summary "一句话项目定位"
-
-# 3. 程序化验收
 python3 scripts/validate.py /path/to/your-project
-
-# 4. 并发安全认领任务（Parallel 档）
 python3 scripts/claim.py claim /path/to/your-project tasks/T001-core.md --agent codex --instance 1
 ```
 
