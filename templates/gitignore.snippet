@@ -1,0 +1,44 @@
+# --- RepoKeel managed ignore rules ---
+# OS & IDE
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
+
+# Temporary workspace & parallel worktrees
+tmp/
+.worktrees/
+*.tmp
+*.log
+
+# Build & dependency caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+dist/
+build/
+.next/
+coverage/
+
+# Secrets, keys & local env (never commit; avoid broad *token*/*secret*/*cookie* globs)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+credentials.json
+service-account*.json
+secrets.json
+secrets.yaml
+secrets.yml
+cookies.txt
+*.cookies
+*.token
+.secrets/

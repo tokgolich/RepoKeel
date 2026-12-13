@@ -1,0 +1,64 @@
+# 多 Agent 协作协议（唯一事实源）
+
+> 本文件是 `Parallel`（及按需启用的 `Standard`）治理等级下的权威协作协议。入仓精简版以 `templates/AGENT-PROTOCOL.md`（≤ 80 行）分发到各项目 `docs/AGENT-PROTOCOL.md`，不再在其他文档重复抄写。
+
+---
+
+## 1. 角色分工（Roles）
+- **Lead（负责人）**：用户本人或用户指定的唯一 Agent（委托时在 `HANDOFF.md` 写明委托范围）。独占写权限：`AGENTS.md`、`HANDOFF.md`、`docs/AGENT-PROTOCOL.md`、共享契约（`shared/` 与已锁定 `docs/`）、任务拆分与主干合并。
+- **Worker（执行者）**：只做自己认领的任务，只写任务卡 `write_scope` 内路径。
+- **Reviewer（复查者）**：
+  - `Parallel` 档下 `Reviewer ≠ Worker`（如 Claude 写、Codex 审）；
+  - **防死锁回退**：单 Agent 项目、或 `sensitivity: sensitive` 白名单内仅剩 1 个合规 Agent 时，由**用户本人**担任 Reviewer（在任务卡勾选或口头确认后由 Lead 记录），禁止强行卡死在 `review`。
+
+---
+
+## 2. 唯一身份与并发安全认领（Claim & Coordination）
+
+1. **身份格式**：统一采用 `<agent_type>`（如 `claude-code` / `codex` / `gemini` / `cursor` / `antigravity`），并发多实例时追加 `#<instance_id>`（如 `codex#1`、`claude-code#2`），避免同名实例互相覆盖。
+2. **唯一权威协调源（消除双源冲突）**：
+   - 任务**认领、续租、状态流转、释放**统一通过 `scripts/claim.py` 在协调层（默认 `main` 分支任务卡 + 互斥锁，跨机器则以远端 `origin/main` push 竞争为准）原子执行；
+   - 任务分支负责业务代码、进度记录与复查结论；Lead 在 `HANDOFF.md` 反映实时状态，合并时核对无遗漏后取最新状态。
+3. **优先用脚本认领，不要手敲多条 Git 命令模拟事务**：
+   ```bash
+   python3 <skill_dir>/scripts/claim.py claim "<repo>" tasks/T001-xxx.md --agent codex --instance 1
+   ```
+   脚本自动保证：① 校验目标任务卡无未提交改动，且 `owner` 为空或租约已过期（`review`/`blocked`/`done` 冻结或损坏租约均拒绝接管）；② 基于 `git-common-dir` 的跨 worktree 共享互斥锁（带僵尸锁清理）；③ 独立 `GIT_INDEX_FILE` 仅提交该单张任务卡，并立即执行 `git reset -q HEAD -- <卡>` 同步主 index；④ 附带 `-c user.name=<agent> -c user.email=<agent>@agents.local`；⑤ OSS 模式下被忽略的任务卡自动走本地共享锁协调（不执行 Git 提交）；⑥ 传 `--remote origin` 推送失败时**严禁 `reset --hard`**，保留现场并报错。
+4. **租约与状态流转**：
+   - `todo → claimed → in-progress → review → done`，异常走 `blocked`；
+   - `lease_until` 统一用 ISO 8601 带时区（如 `2026-12-14T21:00+08:00`），默认 +24h；长任务每次会话结束续租；`review` / `blocked` 期间冻结；放弃任务须清空 `owner` 并写明已完成与未完成部分。
+5. **Lead 建卡校验**：验收条件中涉及的每个交付路径必须落在 `write_scope` 内（任务卡自身与个人日志默认可写，无需列入）；「不修改已有文件」一律写作「不修改 `write_scope` 以外的已有文件」。
+
+---
+
+## 3. 写入边界与契约先行
+- **契约先行**：拆并行任务前，Lead 先把共享接口签名、数据结构、目录约定写入 `docs/` 或 `shared/` 并标「已锁定」；Worker 只能提议，不得擅改。
+- **严守 `write_scope`**：改任何文件前核对路径；他人 scope 只读；确需跨界时在对方任务卡留言区写诉求，将自己任务置 `blocked` 并通知 Lead。
+
+---
+
+## 4. 分 Agent 只追加日志（Append-only Logs）
+- 每位 Agent 写自己的 `handoff/YYYY-MM-DD-<agent>.md`，**只追加、不整文件重写、不改他人文件**。
+- 在任务 worktree 工作时日志随任务分支合并；无任务分支时写在 `main`。同天两处都有日志合并冲突时按时间顺序拼接，不删任何一段。
+- `HANDOFF.md` 只保留最近 10 条日志索引；超 14 天由 Lead 归档至 `handoff/archive/`。
+
+---
+
+## 5. 物理隔离、环境受限与合并清理
+- **Git 项目**：一任务一分支 `agent/<agent>/<任务号>` + `git worktree`，默认放项目内 `.worktrees/<任务号>/`（`.gitignore` 必须含 `.worktrees/`）；仅同步盘或全量扫描工具例外才放 `../<项目名>-wt/<任务号>/` 并说明。
+- **worktree 边界**：Worker 只在自己 worktree 工作；主工作区 Agent（含 Lead）不读写 `.worktrees/`；Lead 派发子代理时**必须给工作目录绝对路径并要求先 `cd`**。
+- **交付物位置**：需交付/复查/合并的产物放 `outputs/<任务号>/` 或业务目录，严禁只放 `tmp/`。
+- **不能写 `.git` 的 Agent**：在共享主工作区保持只读、不留未提交改动；结论交 Lead 记录；只在分配给自己的 worktree 改文件并由 Lead 代提交。
+- **环境受限不绕过**：标准 `git commit` 等被沙箱拦截时，**严禁使用 `git commit-tree` 等底层绕过**；保留改动、任务置 `blocked`，由 Lead 以其身份代提交（**必须同时指定** `-c user.name=<agent> -c user.email=<agent>@agents.local`，尾注 `Agent: <agent>`，并在任务卡注明「由 Lead 代提交」）。
+- **Lead 代提交与合并自检**：代提交前查 `git diff --numstat`，只追加文件（日志、留言区）有删除行就不提交；合并出现冲突立即停止，冲突解决前严禁 `git add -A`；Lead 逐个串行合并，合并前同步主干并跑受影响测试；合并后**立即** `git worktree remove .worktrees/<任务号>` 并 `git branch -d`，收尾以 `git worktree list` 只剩主工作区为准。
+- **非 Git 项目**：只在任务产出目录工作，验收后由 Lead 移入正式目录。
+
+---
+
+## 6. 复查、返工、中断接续与敏感任务
+- **复查流程**：Worker 交 `review` 时**不勾** `acceptance` 复选框；Reviewer 在同一 worktree 核验，只改复选框、复查结论、留言区与自己日志，**不改交付物**。通过保持 `review` 交 Lead 合并；不通过改回 `in-progress` 逐条写理由。再次复查追加结论不覆盖旧结论。
+- **返工与阻塞**：同一问题连续失败 3 次、需求矛盾、越权或命中 A 档立即置 `blocked` 上报；Reviewer 退回不计入连续失败 3 次。
+- **中断接续**：先列 `write_scope` 现存文件与 `git status`（含未入库文件）、读前任日志；前任未入库产物默认不覆盖不删除；接管过期任务沿用前任分支，半成品保留原文续写并注明来源，前任已提交不合规内容不自行改写而是提醒 Reviewer。
+- **敏感任务（`sensitivity: sensitive`）**：Worker 与 Reviewer 都须在 `HANDOFF.md` 允许处理敏感数据的名单内；不在名单内不得认领或打开原件，只可复查非敏感产物并注明「未核验原件」。
+- **决策保护**：`HANDOFF.md` 已敲定决策不可直接推翻，须先写 ADR 经用户确认后由 Lead 更新。
+- **完成定义（DoD）**：`acceptance` 全勾 + Reviewer（或防死锁回退下的用户本人）签字 + Core 3 项活文档 DoD 核对完毕，才可置 `done`。
