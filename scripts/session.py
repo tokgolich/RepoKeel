@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Session resume (read-only) & append-only handoff helper for RepoKeel (v2.2.0).
+
+- `resume`: Strictly read-only. Summarizes HANDOFF.md, recent logs, claimed tasks,
+  git status, and active worktrees so any AI agent can pick up seamlessly.
+- `handoff`: Appends a structured session entry to handoff/YYYY-MM-DD-<agent>.md.
+  NEVER modifies HANDOFF.md unless `--as-lead` is explicitly passed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+def run_git(cwd: Path, *args: str) -> tuple[int, str]:
+    try:
+        r = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, timeout=5)
+        return r.returncode, r.stdout.strip()
+    except Exception:
+        return 1, ""
+
+
+def parse_handoff_summary(handoff_path: Path) -> dict:
+    if not handoff_path.is_file():
+        return {"exists": False}
+    txt = handoff_path.read_text(encoding="utf-8", errors="ignore")
+    stage = re.search(r"当前阶段[：:]\*\*?\s*(.+)", txt)
+    lead = re.search(r"当前\s*Lead[：:]\*\*?\s*(.+)", txt)
+    tier = re.search(r"治理等级[：:]\*\*?\s*(.+)", txt)
+
+    decisions: list[str] = []
+    in_dec = False
+    for line in txt.splitlines():
+        if re.match(r"^##\s+1\.\s+已敲定", line):
+            in_dec = True
+            continue
+        if in_dec:
+            if line.startswith("## "):
+                break
+            if re.match(r"^\d+\.\s+", line):
+                decisions.append(line.strip())
+
+    return {
+        "exists": True,
+        "stage": stage.group(1).strip() if stage else "",
+        "lead": lead.group(1).strip() if lead else "",
+        "tier": tier.group(1).strip() if tier else "",
+        "decisions": decisions[:6],
+    }
+
+
+def parse_tasks(root: Path, agent: str = "") -> list[dict]:
+    tasks_dir = root / "tasks"
+    if not tasks_dir.is_dir():
+        return []
+    result: list[dict] = []
+    for tf in sorted(tasks_dir.glob("T*.md")):
+        txt = tf.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
+        m = re.match(r"^---\n(.*?)\n---", txt, re.S)
+        if not m:
+            continue
+        fm = m.group(1)
+        meta: dict[str, str] = {}
+        for line in fm.splitlines():
+            if ":" in line and not line.startswith(" ") and not line.startswith("-"):
+                k, v = line.split(":", 1)
+                meta[k.strip()] = re.sub(r"\s+#.*$", "", v).strip().strip("'\"")
+        item = {
+            "file": str(tf.relative_to(root)),
+            "id": meta.get("id", tf.stem),
+            "title": meta.get("title", ""),
+            "status": meta.get("status", "todo"),
+            "owner": meta.get("owner", ""),
+            "lease_until": meta.get("lease_until", ""),
+        }
+        if agent and item["owner"] and not item["owner"].startswith(agent):
+            item["owned_by_other"] = True
+        result.append(item)
+    return result
+
+
+def recent_logs(root: Path, limit: int = 3) -> list[dict]:
+    hdir = root / "handoff"
+    if not hdir.is_dir():
+        return []
+    logs = sorted(
+        [p for p in hdir.glob("*.md") if p.is_file()],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )[:limit]
+    items = []
+    for p in logs:
+        lines = [l.strip() for l in p.read_text(encoding="utf-8", errors="ignore").splitlines() if l.strip()]
+        items.append({
+            "file": str(p.relative_to(root)),
+            "tail_preview": lines[-6:] if lines else [],
+        })
+    return items
+
+
+def cmd_resume(args: argparse.Namespace) -> dict:
+    root = Path(args.repo).resolve()
+    if not root.exists():
+        raise FileNotFoundError(f"Repository not found: {root}")
+
+    rc_git, _ = run_git(root, "rev-parse", "--is-inside-work-tree")
+    is_git = rc_git == 0
+    branch = ""
+    dirty_files: list[str] = []
+    worktrees: list[str] = []
+    if is_git:
+        _, branch = run_git(root, "symbolic-ref", "--short", "HEAD")
+        _, st = run_git(root, "status", "--porcelain")
+        dirty_files = [l for l in st.splitlines() if l.strip()]
+        _, wt = run_git(root, "worktree", "list")
+        worktrees = [l for l in wt.splitlines() if l.strip()]
+
+    handoff_info = parse_handoff_summary(root / "HANDOFF.md")
+    tasks = parse_tasks(root, agent=args.agent)
+    active_tasks = [t for t in tasks if t["status"] not in ("done",)]
+    my_tasks = [t for t in active_tasks if args.agent and t["owner"].startswith(args.agent)] if args.agent else []
+
+    next_hint = "查看 HANDOFF.md 与未完成任务卡，选择或续跑下一步任务。"
+    if my_tasks:
+        next_hint = f"你当前有 {len(my_tasks)} 个进行中的任务（{my_tasks[0]['id']}），优先续跑并检查未提交改动。"
+    elif dirty_files:
+        next_hint = f"工作区有 {len(dirty_files)} 处未提交改动，先核对 diff 再决定继续还是提交。"
+
+    return {
+        "ok": True,
+        "action": "resume",
+        "repo": str(root),
+        "is_git": is_git,
+        "branch": branch,
+        "dirty_count": len(dirty_files),
+        "dirty_files": dirty_files[:15],
+        "worktrees": worktrees,
+        "handoff": handoff_info,
+        "active_tasks": active_tasks,
+        "my_tasks": my_tasks,
+        "recent_logs": recent_logs(root),
+        "suggested_next": next_hint,
+    }
+
+
+def update_handoff_index_as_lead(handoff_path: Path, index_line: str) -> bool:
+    if not handoff_path.is_file():
+        return False
+    lines = handoff_path.read_text(encoding="utf-8").splitlines()
+    out: list[str] = []
+    in_sec = False
+    sec_entries: list[str] = []
+    inserted = False
+
+    def flush_entries() -> None:
+        nonlocal inserted
+        merged = [index_line] + [e for e in sec_entries if e != index_line]
+        out.extend(merged[:10])
+        inserted = True
+
+    for line in lines:
+        if re.match(r"^##\s+.*最近交接记录索引", line):
+            out.append(line)
+            in_sec = True
+            continue
+        if in_sec:
+            if line.startswith("## "):
+                flush_entries()
+                in_sec = False
+                out.append(line)
+            elif re.match(r"^\s*[-*]\s+\S", line):
+                sec_entries.append(line)
+            elif not line.strip():
+                continue
+            else:
+                flush_entries()
+                in_sec = False
+                out.append(line)
+        else:
+            out.append(line)
+    if in_sec and not inserted:
+        flush_entries()
+
+    if inserted:
+        handoff_path.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
+    return inserted
+
+
+def cmd_handoff(args: argparse.Namespace) -> dict:
+    root = Path(args.repo).resolve()
+    if not root.exists():
+        raise FileNotFoundError(f"Repository not found: {root}")
+
+    today = datetime.date.today().isoformat()
+    now_hm = datetime.datetime.now().strftime("%H:%M")
+    hdir = root / "handoff"
+    hdir.mkdir(parents=True, exist_ok=True)
+    log_path = hdir / f"{today}-{args.agent}.md"
+
+    changed = args.files
+    if not changed:
+        rc, st = run_git(root, "status", "--porcelain")
+        if rc == 0 and st:
+            changed = ", ".join(f"`{l[3:].strip()}`" for l in st.splitlines()[:8])
+        else:
+            changed = "（无未提交改动）"
+
+    entry = (
+        f"\n## {now_hm} 会话交接\n"
+        f"- **任务**：{args.task or '日常推进'}\n"
+        f"- **已完成**：{args.done}\n"
+        f"- **改动文件**：{changed}\n"
+        f"- **已验证**：{args.verified or '[待补充实测命令与结果]'}\n"
+        f"- **未验证 / 风险**：{args.risks or '无'}\n"
+        f"- **下一步**：{args.next}\n"
+        f"- **需 Lead 决策**：{args.blocked or '无'}\n"
+    )
+
+    if log_path.exists():
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(entry)
+    else:
+        log_path.write_text(f"# {today}｜{args.agent} 交接日志\n" + entry, encoding="utf-8")
+
+    rel_log = str(log_path.relative_to(root))
+    summary_one = args.done.replace("\n", " ")[:60]
+    index_line = f"- {today}｜{args.agent}｜{summary_one} → `{rel_log}`"
+
+    handoff_updated = False
+    if args.as_lead:
+        handoff_updated = update_handoff_index_as_lead(root / "HANDOFF.md", index_line)
+
+    return {
+        "ok": True,
+        "action": "handoff",
+        "log_file": rel_log,
+        "suggested_handoff_index": index_line,
+        "handoff_md_updated": handoff_updated,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="RepoKeel session resume & append-only handoff helper.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_res = sub.add_parser("resume", help="Read-only project briefing for seamless agent handoff")
+    p_res.add_argument("repo", nargs="?", default=".", help="Target repository directory")
+    p_res.add_argument("--agent", default="", help="Current agent name")
+
+    p_ho = sub.add_parser("handoff", help="Append structured session log to handoff/YYYY-MM-DD-<agent>.md")
+    p_ho.add_argument("repo", nargs="?", default=".", help="Target repository directory")
+    p_ho.add_argument("--agent", required=True, help="Current agent name")
+    p_ho.add_argument("--done", required=True, help="Summary of completed work")
+    p_ho.add_argument("--next", required=True, help="Recommended next step")
+    p_ho.add_argument("--task", default="", help="Task ID or name")
+    p_ho.add_argument("--files", default="", help="Changed files summary")
+    p_ho.add_argument("--verified", default="", help="Commands/checks actually verified")
+    p_ho.add_argument("--risks", default="", help="Unverified parts or risks")
+    p_ho.add_argument("--blocked", default="", help="Decisions needed from Lead")
+    p_ho.add_argument("--as-lead", action="store_true", help="Also update HANDOFF.md recent index (Lead only)")
+
+    args = parser.parse_args()
+    try:
+        res = cmd_resume(args) if args.cmd == "resume" else cmd_handoff(args)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

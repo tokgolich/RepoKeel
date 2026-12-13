@@ -230,6 +230,7 @@ def run_bootstrap(args: argparse.Namespace) -> dict:
     tier_label = tier.capitalize()
     oss_mode = args.oss_mode or info["recommended_oss_mode"]
     oss_exclude = oss_mode == "exclude" and info["is_git"]
+    oss_tracked = oss_mode == "tracked"
     profiles = (
         [p.strip().upper() for p in args.profiles.split(",") if p.strip()]
         if args.profiles
@@ -408,8 +409,8 @@ def run_bootstrap(args: argparse.Namespace) -> dict:
             oss_snippet = (TEMPLATES_DIR / "oss-exclude.snippet").read_text(encoding="utf-8")
             append_unique_lines(root, root / ".gitignore", oss_snippet, args.dry_run, actions)
 
-    # 10. .env.example (Profile A only, skip in OSS exclude mode to keep public repo clean)
-    if "A" in profiles and not oss_exclude and not (root / ".env.example").exists():
+    # 10. .env.example (Profile A only, skip in OSS exclude/tracked mode to keep public repo clean)
+    if "A" in profiles and not oss_exclude and not oss_tracked and not (root / ".env.example").exists():
         env_ex = root / ".env.example"
         assert_safe_write_path(root, env_ex)
         actions.append("create:.env.example")
@@ -419,9 +420,9 @@ def run_bootstrap(args: argparse.Namespace) -> dict:
                 encoding="utf-8",
             )
 
-    # 11. README.md quickref (ONLY when NOT in OSS exclude/gitignore mode)
+    # 11. README.md quickref (ONLY when NOT in OSS exclude/gitignore/tracked mode and not an OSS repo)
     readme_path = root / "README.md"
-    if oss_mode == "none":
+    if oss_mode == "none" and not info["is_oss"]:
         assert_safe_write_path(root, readme_path)
         if readme_path.exists():
             rtxt = readme_path.read_text(encoding="utf-8", errors="ignore")
@@ -474,7 +475,7 @@ def main() -> int:
     parser.add_argument("--summary", default="", help="One-line project summary")
     parser.add_argument("--tier", choices=["lite", "standard", "parallel"], default="", help="Governance tier")
     parser.add_argument("--profiles", default="", help="Comma-separated profiles, e.g. A,D")
-    parser.add_argument("--oss-mode", choices=["none", "exclude", "gitignore"], default="", help="OSS local-only mode")
+    parser.add_argument("--oss-mode", choices=["none", "exclude", "gitignore", "tracked"], default="", help="OSS mode: none | exclude | gitignore | tracked")
     parser.add_argument("--lead", default="用户", help="Project Lead")
     parser.add_argument("--agent", default="agent", help="Current agent name for log attribution")
     parser.add_argument("--tasks", action="append", default=[], help="Optional initial tasks: T001:Title[:write_scope]")

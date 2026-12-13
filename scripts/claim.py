@@ -134,8 +134,39 @@ def is_card_ignored(repo: Path, rel_path: str) -> bool:
     return r.returncode == 0
 
 
-def atomic_commit_single_file(repo: Path, rel_path: str, identity: str, agent_type: str, msg: str) -> str:
-    """Commit ONLY rel_path using an isolated GIT_INDEX_FILE and sync main index."""
+def infer_coord_ref(repo: Path) -> str | None:
+    r = run_git(repo, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+    if r.returncode == 0 and r.stdout.strip():
+        return r.stdout.strip().split("/", 1)[-1]
+    for cand in ("main", "master"):
+        if run_git(repo, ["show-ref", "--verify", "--quiet", f"refs/heads/{cand}"]).returncode == 0:
+            return cand
+    return None
+
+
+def check_coord_branch(repo: Path, explicit_ref: str) -> str:
+    cur = run_git(repo, ["symbolic-ref", "--short", "HEAD"])
+    if cur.returncode != 0 or not cur.stdout.strip():
+        raise RuntimeError("Detached HEAD detected; cd back to the coordination branch (e.g. main) or pass --coord-ref.")
+    cur_branch = cur.stdout.strip()
+    expected = explicit_ref.strip() or infer_coord_ref(repo)
+    if not expected:
+        raise RuntimeError(f"Cannot infer coordination branch (currently on '{cur_branch}'); pass --coord-ref explicitly.")
+    if cur_branch != expected:
+        raise RuntimeError(
+            f"Refusing to commit coordination change on branch '{cur_branch}' (expected '{expected}'). "
+            f"Switch to main worktree or pass --coord-ref {cur_branch}."
+        )
+    return expected
+
+
+def atomic_commit_single_file(repo: Path, rel_path: str, identity: str, agent_type: str, msg: str, verify_hooks: bool = False) -> str:
+    """Commit ONLY rel_path using an isolated GIT_INDEX_FILE and sync main index.
+
+    By default passes --no-verify because isolated GIT_INDEX_FILE commits only touch
+    a task card's frontmatter; lint-staged hooks may inspect the main index unexpectedly.
+    Pass --verify-hooks to opt in to running repository hooks.
+    """
     tmp_dir = Path(tempfile.mkdtemp(prefix="agent-claim-idx-"))
     tmp_index = tmp_dir / "index"
     try:
@@ -149,18 +180,17 @@ def atomic_commit_single_file(repo: Path, rel_path: str, identity: str, agent_ty
         r_add = run_git(repo, ["add", "--", rel_path], env=env)
         if r_add.returncode != 0:
             raise RuntimeError(f"git add failed: {r_add.stderr.strip()}")
-        r_commit = run_git(
-            repo,
-            [
-                "-c", f"user.name={identity}",
-                "-c", f"user.email={agent_type}@agents.local",
-                "commit", "--no-verify", "-m", f"{msg}\n\nAgent: {identity}",
-            ],
-            env=env,
-        )
+        commit_cmd = [
+            "-c", f"user.name={identity}",
+            "-c", f"user.email={agent_type}@agents.local",
+            "commit",
+        ]
+        if not verify_hooks:
+            commit_cmd.append("--no-verify")
+        commit_cmd.extend(["-m", f"{msg}\n\nAgent: {identity}"])
+        r_commit = run_git(repo, commit_cmd, env=env)
         if r_commit.returncode != 0:
             raise RuntimeError(f"git commit failed: {r_commit.stderr.strip()}")
-        # Critical: synchronize ONLY this path in the main index so subsequent commits never revert the claim
         r_sync = run_git(repo, ["reset", "-q", "HEAD", "--", rel_path])
         if r_sync.returncode != 0:
             raise RuntimeError(f"main index sync failed: {r_sync.stderr.strip()}")
@@ -180,6 +210,8 @@ def main() -> int:
     parser.add_argument("--hours", type=int, default=24, help="Lease duration in hours (default: 24)")
     parser.add_argument("--to", default="", help="Target status for 'status' action")
     parser.add_argument("--remote", default="", help="Optional git remote for push check (never runs reset --hard)")
+    parser.add_argument("--coord-ref", default="", help="Expected coordination branch (default: auto-infer main/master)")
+    parser.add_argument("--verify-hooks", action="store_true", help="Run git pre-commit hooks instead of --no-verify")
     parser.add_argument("--no-commit", action="store_true", help="Skip git commit (local coordination mode)")
     args = parser.parse_args()
 
@@ -203,7 +235,9 @@ def main() -> int:
     try:
         acquire_lock(lock_dir)
         try:
+            coord_ref = None
             if should_commit:
+                coord_ref = check_coord_branch(repo, args.coord_ref)
                 check_card_clean(repo, rel_card)
 
             raw = card_path.read_text(encoding="utf-8")
@@ -266,7 +300,7 @@ def main() -> int:
             if should_commit:
                 mode = "git-commit"
                 try:
-                    sha = atomic_commit_single_file(repo, rel_card, identity, args.agent, msg)
+                    sha = atomic_commit_single_file(repo, rel_card, identity, args.agent, msg, verify_hooks=args.verify_hooks)
                 except Exception:
                     # Restore card on commit failure so no half-written state remains
                     card_path.write_text(raw, encoding="utf-8")
@@ -287,6 +321,7 @@ def main() -> int:
                 "ok": True,
                 "action": args.action,
                 "mode": mode,
+                "coord_ref": coord_ref,
                 "identity": identity,
                 "card": rel_card,
                 "commit": sha,

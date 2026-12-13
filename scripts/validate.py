@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Programmatic workspace governance validator (v2.0.1).
+"""Programmatic workspace governance validator for RepoKeel (v2.2.0).
 
-Checks:
-1. AGENTS.md exists, <= 200 lines, has framework version header
-2. Parallel tier requires docs/AGENT-PROTOCOL.md (<= 80 lines) and tasks/
-3. CLAUDE.md and GEMINI.md are valid symlinks -> AGENTS.md OR valid '@AGENTS.md' fallback files
-4. Required governance files/dirs exist (HANDOFF.md, docs/, handoff/, tmp/)
-5. .gitignore does not accidentally ignore source files (using os.walk + --no-index)
-6. tasks/*.md write_scope entries (block or inline list, LF or CRLF) do not overlap
-7. OSS exclude mode verifies AGENTS.md and HANDOFF.md are ignored by git
+11 checks:
+1.  AGENTS.md exists, <= 200 lines, has framework version header
+2.  Parallel tier requires docs/AGENT-PROTOCOL.md (<= 80 lines) and tasks/
+3.  CLAUDE.md and GEMINI.md are valid symlinks -> AGENTS.md OR valid '@AGENTS.md' fallback files
+4.  Required governance files/dirs exist (HANDOFF.md, docs/, handoff/, tmp/)
+5.  .gitignore does not accidentally ignore source files (os.walk + --no-index)
+6.  tasks/*.md write_scope entries (block or inline list, LF/CRLF) do not overlap
+7.  OSS exclude/gitignore mode verifies AGENTS.md and HANDOFF.md are git-ignored
+8.  OSS tracked mode verifies AGENTS.md is NOT git-ignored
+9.  Append-only log check: handoff/ has no deleted lines (git diff --numstat -M)
+10. HANDOFF.md recent index entries <= 10 (warning by default; error under --strict)
+11. No leftover merged worktrees under .worktrees/ (warning by default; error under --strict)
 """
 
 from __future__ import annotations
@@ -96,7 +100,79 @@ def collect_sample_sources(root: Path, limit: int = 12) -> list[str]:
     return found
 
 
-def validate_workspace(root: Path) -> dict:
+def count_handoff_index_entries(handoff_path: Path) -> int:
+    if not handoff_path.is_file():
+        return 0
+    lines = handoff_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    in_section = False
+    count = 0
+    for line in lines:
+        if re.match(r"^##\s+.*最近交接记录索引", line):
+            in_section = True
+            continue
+        if in_section:
+            if line.startswith("## "):
+                break
+            if re.match(r"^\s*[-*]\s+\S", line):
+                count += 1
+    return count
+
+
+def check_append_only_logs(root: Path, since_ref: str = "") -> list[str]:
+    has_head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=str(root), capture_output=True).returncode == 0
+    if not has_head:
+        return []
+    violations: list[str] = []
+    cmds = [["git", "diff", "--numstat", "-M", "HEAD", "--", "handoff/"]]
+    if since_ref:
+        cmds.append(["git", "diff", "--numstat", "-M", f"{since_ref}...HEAD", "--", "handoff/"])
+    for cmd in cmds:
+        r = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True)
+        if r.returncode != 0:
+            continue
+        for line in r.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 3 and parts[1].isdigit() and int(parts[1]) > 0:
+                violations.append(f"{parts[2]} (-{parts[1]} lines)")
+    return list(dict.fromkeys(violations))
+
+
+def check_merged_worktrees(root: Path) -> list[str]:
+    r = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=str(root), capture_output=True, text=True)
+    if r.returncode != 0:
+        return []
+    coord = None
+    for cand in ("main", "master"):
+        if subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{cand}"], cwd=str(root)).returncode == 0:
+            coord = cand
+            break
+    if not coord:
+        return []
+
+    leftovers: list[str] = []
+    cur_wt = None
+    cur_branch = None
+    for line in r.stdout.splitlines() + [""]:
+        if line.startswith("worktree "):
+            cur_wt = line[len("worktree "):].strip()
+            cur_branch = None
+        elif line.startswith("branch refs/heads/"):
+            cur_branch = line[len("branch refs/heads/"):].strip()
+        elif line == "":
+            if cur_wt and cur_branch and "/.worktrees/" in cur_wt.replace("\\", "/"):
+                if cur_branch != coord:
+                    anc = subprocess.run(
+                        ["git", "merge-base", "--is-ancestor", cur_branch, coord],
+                        cwd=str(root), capture_output=True
+                    )
+                    if anc.returncode == 0:
+                        leftovers.append(f"{cur_wt} ({cur_branch})")
+            cur_wt = None
+            cur_branch = None
+    return leftovers
+
+
+def validate_workspace(root: Path, strict: bool = False, since_ref: str = "") -> dict:
     errors: list[str] = []
     warnings: list[str] = []
     checks: dict[str, object] = {}
@@ -120,12 +196,12 @@ def validate_workspace(root: Path) -> dict:
         if m_tier:
             tier = m_tier.group(1).lower()
             checks["tier"] = tier
-        m_oss = re.search(r"OSS\s*模式[：:]\s*(none|exclude|gitignore)", head, re.I)
+        m_oss = re.search(r"OSS\s*模式[：:]\s*(none|exclude|gitignore|tracked)", head, re.I)
         if m_oss:
             oss_mode = m_oss.group(1).lower()
             checks["oss_mode"] = oss_mode
 
-    # 2. docs/AGENT-PROTOCOL.md
+    # 2. docs/AGENT-PROTOCOL.md & Parallel requirements
     proto = root / "docs" / "AGENT-PROTOCOL.md"
     if proto.is_file():
         plines = proto.read_text(encoding="utf-8", errors="ignore").splitlines()
@@ -150,7 +226,7 @@ def validate_workspace(root: Path) -> dict:
         if not (root / req).exists():
             errors.append(f"Missing required path: {req}")
 
-    # 5. Git ignore source file safety & OSS exclude verification
+    # 5, 7, 8, 9, 11. Git checks
     is_git = subprocess.run(
         ["git", "rev-parse", "--is-inside-work-tree"],
         cwd=str(root), capture_output=True, text=True
@@ -176,6 +252,24 @@ def validate_workspace(root: Path) -> dict:
                 )
                 if r_ign.returncode != 0:
                     errors.append(f"OSS mode '{oss_mode}' expects '{f}' to be git-ignored")
+        elif oss_mode == "tracked":
+            r_ign = subprocess.run(
+                ["git", "check-ignore", "-q", "--no-index", "AGENTS.md"],
+                cwd=str(root), capture_output=True, text=True
+            )
+            if r_ign.returncode == 0:
+                errors.append("OSS mode 'tracked' expects 'AGENTS.md' NOT to be git-ignored")
+
+        log_deletions = check_append_only_logs(root, since_ref=since_ref)
+        checks["log_deletions"] = log_deletions
+        if log_deletions:
+            errors.append(f"Append-only handoff/ log has deleted lines: {log_deletions}")
+
+        leftover_wt = check_merged_worktrees(root)
+        checks["merged_worktrees"] = leftover_wt
+        if leftover_wt:
+            msg = f"Merged worktrees not cleaned up: {leftover_wt}"
+            (errors if strict else warnings).append(msg)
 
     # 6. Task card write_scope overlap check
     tasks_dir = root / "tasks"
@@ -198,8 +292,16 @@ def validate_workspace(root: Path) -> dict:
         errors.append(f"Overlapping task write_scope: {overlaps}")
     checks["task_scope_overlaps"] = overlaps
 
+    # 10. HANDOFF.md index limit (<= 10)
+    idx_count = count_handoff_index_entries(root / "HANDOFF.md")
+    checks["handoff_index_count"] = idx_count
+    if idx_count > 10:
+        msg = f"HANDOFF.md recent log index has {idx_count} entries (limit <= 10; archive older logs)"
+        (errors if strict else warnings).append(msg)
+
     return {
         "ok": len(errors) == 0,
+        "strict": strict,
         "target_dir": str(root),
         "checks": checks,
         "warnings": warnings,
@@ -208,11 +310,13 @@ def validate_workspace(root: Path) -> dict:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Validate workspace governance skeleton.")
+    parser = argparse.ArgumentParser(description="Validate RepoKeel workspace governance skeleton.")
     parser.add_argument("target_dir", nargs="?", default=".", help="Target project directory")
+    parser.add_argument("--strict", action="store_true", help="Promote governance warnings to errors (for CI)")
+    parser.add_argument("--since", default="", help="Optional git ref to check append-only log history against")
     args = parser.parse_args()
 
-    res = validate_workspace(Path(args.target_dir).resolve())
+    res = validate_workspace(Path(args.target_dir).resolve(), strict=args.strict, since_ref=args.since)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res["ok"] else 1
 

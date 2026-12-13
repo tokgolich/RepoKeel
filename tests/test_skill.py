@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Regression test suite (15 core & safety scenarios) for RepoKeel v2.0.1."""
+"""Regression test suite (28 scenarios + docs-CLI consistency lint) for RepoKeel v2.2.0."""
 
 from __future__ import annotations
 
 import json
+import os
+import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -14,12 +17,19 @@ SKILL_DIR = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = SKILL_DIR / "scripts"
 PYTHON = sys.executable
 
+sys.path.insert(0, str(SCRIPTS_DIR))
+from detect import CURRENT_VERSION, probe_symlink  # noqa: E402
 
-def run_script(name: str, *args: str) -> tuple[int, dict]:
+
+def run_script(name: str, *args: str, env_extra: dict[str, str] | None = None) -> tuple[int, dict]:
+    env = os.environ.copy()
+    if env_extra:
+        env.update(env_extra)
     proc = subprocess.run(
         [PYTHON, str(SCRIPTS_DIR / name), *args],
         capture_output=True,
         text=True,
+        env=env,
     )
     out = proc.stdout.strip()
     data = json.loads(out) if out.startswith("{") else {"raw": out, "stderr": proc.stderr}
@@ -27,12 +37,12 @@ def run_script(name: str, *args: str) -> tuple[int, dict]:
 
 
 def init_git(repo: Path) -> None:
-    subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+    subprocess.run(["git", "init", "-b", "main", "-q"], cwd=str(repo), check=True)
     subprocess.run(["git", "config", "user.name", "tester"], cwd=str(repo), check=True)
     subprocess.run(["git", "config", "user.email", "tester@local"], cwd=str(repo), check=True)
 
 
-class TestAgentWorkspaceInit(unittest.TestCase):
+class TestRepoKeel(unittest.TestCase):
     def test_01_empty_dir_init_and_validate(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "demo-empty"
@@ -50,7 +60,7 @@ class TestAgentWorkspaceInit(unittest.TestCase):
             p = Path(td) / "web-app"
             p.mkdir()
             init_git(p)
-            (p / "scripts").mkdir()  # Common engineering dir must NOT trigger Profile C
+            (p / "scripts").mkdir()
             (p / "src").mkdir()
             (p / "src" / "tokenizer.py").write_text("def tokenize(): pass\n", encoding="utf-8")
             (p / "src" / "secret_manager.py").write_text("def get_secret(): pass\n", encoding="utf-8")
@@ -91,16 +101,14 @@ class TestAgentWorkspaceInit(unittest.TestCase):
             orig = "# Legacy 总控\n\n> 框架版本：2026-12-07｜已启用扩展包：Core + Profile A\n\n" + custom_rule
             (p / "AGENTS.md").write_text(orig, encoding="utf-8")
 
-            # Without --upgrade, AGENTS.md is untouched
             rc_no, _ = run_script("bootstrap.py", str(p))
             self.assertEqual(rc_no, 0)
             self.assertEqual((p / "AGENTS.md").read_text(encoding="utf-8"), orig)
 
-            # With --upgrade, header upgrades and custom content is preserved
             rc_u, _ = run_script("bootstrap.py", str(p), "--upgrade", "--tier", "parallel")
             self.assertEqual(rc_u, 0)
             after = (p / "AGENTS.md").read_text(encoding="utf-8")
-            self.assertIn("2026-12-13", after)
+            self.assertIn(CURRENT_VERSION, after)
             self.assertIn("治理等级：Parallel", after)
             self.assertIn("绝对保留这一行", after)
 
@@ -122,13 +130,12 @@ class TestAgentWorkspaceInit(unittest.TestCase):
 
     def test_06_oss_exclude_keeps_git_status_completely_clean_and_anchors_paths(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "projects-oss" / "CoolTool"
+            p = Path(td) / "CoolTool"
             p.mkdir(parents=True)
             init_git(p)
             (p / "LICENSE").write_text("MIT License\n", encoding="utf-8")
             orig_readme = "# CoolTool\n\nPublic README only.\n"
             (p / "README.md").write_text(orig_readme, encoding="utf-8")
-            # Nested src/tasks/ must NOT be ignored by root-anchored /tasks/
             (p / "src" / "tasks").mkdir(parents=True)
             (p / "src" / "tasks" / "worker.py").write_text("def run(): pass\n", encoding="utf-8")
             subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
@@ -137,7 +144,6 @@ class TestAgentWorkspaceInit(unittest.TestCase):
             rc_b, res = run_script("bootstrap.py", str(p), "--summary", "开源工具")
             self.assertEqual(rc_b, 0, res)
             self.assertEqual((p / "README.md").read_text(encoding="utf-8"), orig_readme)
-            # Working tree must remain 100% clean in OSS exclude mode!
             st = subprocess.check_output(["git", "status", "--porcelain"], cwd=str(p), text=True).strip()
             self.assertEqual(st, "", f"OSS exclude mode polluted working tree:\n{st}")
             rc_v, vres = run_script("validate.py", str(p))
@@ -199,17 +205,17 @@ class TestAgentWorkspaceInit(unittest.TestCase):
             rc1, r1 = run_script("claim.py", "claim", str(p), str(card), "--agent", "codex", "--instance", "1")
             self.assertEqual(rc1, 0, r1)
             self.assertEqual(r1["identity"], "codex#1")
+            self.assertEqual(r1["coord_ref"], "main")
 
             diff_files = subprocess.check_output(
                 ["git", "-c", "core.quotepath=false", "show", "--name-only", "--format=", "HEAD"], cwd=str(p), text=True
             ).splitlines()
-            self.assertEqual(diff_files, [str(card)])
+            self.assertEqual(diff_files, [card.as_posix()])
 
-            # CRITICAL: Main index must have NO reverse-staged diff for the card, and unrelated.txt stays staged
             card_staged_diff = subprocess.check_output(
                 ["git", "diff", "--cached", "--", str(card)], cwd=str(p), text=True
             ).strip()
-            self.assertEqual(card_staged_diff, "", "Main index was not synced after isolated commit!")
+            self.assertEqual(card_staged_diff, "")
             other_staged = subprocess.check_output(
                 ["git", "diff", "--cached", "--name-only"], cwd=str(p), text=True
             ).splitlines()
@@ -231,8 +237,9 @@ class TestAgentWorkspaceInit(unittest.TestCase):
             orig = "# ReadOnly\n"
             (p / "README.md").write_text(orig, encoding="utf-8")
             before = sorted(str(x.relative_to(p)) for x in p.rglob("*"))
-            rc, _ = run_script("detect.py", str(p))
+            rc, info = run_script("detect.py", str(p), "--guide")
             self.assertEqual(rc, 0)
+            self.assertIn("guide", info)
             after = sorted(str(x.relative_to(p)) for x in p.rglob("*"))
             self.assertEqual(before, after)
             self.assertEqual((p / "README.md").read_text(encoding="utf-8"), orig)
@@ -246,10 +253,8 @@ class TestAgentWorkspaceInit(unittest.TestCase):
             run_script("bootstrap.py", str(p), "--tier", "parallel", "--tasks", "T001:测试:app.py")
             subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
             subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
-            # Point origin to a non-existent path so push fails
             subprocess.run(["git", "remote", "add", "origin", "/nonexistent/remote.git"], cwd=str(p), check=True)
 
-            # Create dirty working tree changes that MUST survive push failure
             (p / "app.py").write_text("uncommitted_important_work\n", encoding="utf-8")
             card = next((p / "tasks").glob("T001-*.md")).relative_to(p)
             rc, r = run_script("claim.py", "claim", str(p), str(card), "--agent", "codex", "--remote", "origin")
@@ -257,7 +262,7 @@ class TestAgentWorkspaceInit(unittest.TestCase):
             self.assertFalse(r["ok"])
             self.assertEqual((p / "app.py").read_text(encoding="utf-8"), "uncommitted_important_work\n")
 
-    def test_12_claim_state_machine_permissions_and_malformed_lease(self) -> None:
+    def test_12_claim_state_machine_permissions(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "fsm"
             p.mkdir()
@@ -267,23 +272,15 @@ class TestAgentWorkspaceInit(unittest.TestCase):
             subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
             card = next((p / "tasks").glob("T001-*.md")).relative_to(p)
 
-            # Claim -> in-progress -> review
             self.assertEqual(run_script("claim.py", "claim", str(p), str(card), "--agent", "alice")[0], 0)
             self.assertEqual(run_script("claim.py", "status", str(p), str(card), "--agent", "alice", "--to", "in-progress")[0], 0)
-            # Non-owner worker bob cannot move alice's task
-            rc_bob, _ = run_script("claim.py", "status", str(p), str(card), "--agent", "bob", "--to", "review")
-            self.assertNotEqual(rc_bob, 0)
-            # Worker alice moves to review
+            self.assertNotEqual(run_script("claim.py", "status", str(p), str(card), "--agent", "bob", "--to", "review")[0], 0)
             self.assertEqual(run_script("claim.py", "status", str(p), str(card), "--agent", "alice", "--to", "review")[0], 0)
-            # Worker cannot mark done; reviewer can
-            rc_wdone, _ = run_script("claim.py", "status", str(p), str(card), "--agent", "alice", "--role", "worker", "--to", "done")
-            self.assertNotEqual(rc_wdone, 0)
-            rc_rdone, _ = run_script("claim.py", "status", str(p), str(card), "--agent", "bob", "--role", "reviewer", "--to", "done")
-            self.assertEqual(rc_rdone, 0)
-            # Done task cannot be re-claimed
-            rc_reclaim, _ = run_script("claim.py", "claim", str(p), str(card), "--agent", "alice")
-            self.assertNotEqual(rc_reclaim, 0)
+            self.assertNotEqual(run_script("claim.py", "status", str(p), str(card), "--agent", "alice", "--role", "worker", "--to", "done")[0], 0)
+            self.assertEqual(run_script("claim.py", "status", str(p), str(card), "--agent", "bob", "--role", "reviewer", "--to", "done")[0], 0)
+            self.assertNotEqual(run_script("claim.py", "claim", str(p), str(card), "--agent", "alice")[0], 0)
 
+    @unittest.skipUnless(probe_symlink(), "Symlinks not supported in this environment")
     def test_13_symlink_escape_protection(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             outside = Path(td) / "outside-secret.txt"
@@ -300,7 +297,7 @@ class TestAgentWorkspaceInit(unittest.TestCase):
 
     def test_14_oss_parallel_uses_local_lock_coordination(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "projects-oss" / "OssParallel"
+            p = Path(td) / "OssParallel"
             p.mkdir(parents=True)
             init_git(p)
             (p / "LICENSE").write_text("MIT\n", encoding="utf-8")
@@ -325,6 +322,288 @@ class TestAgentWorkspaceInit(unittest.TestCase):
             self.assertFalse(dinfo["needs_upgrade"])
             run_script("bootstrap.py", str(p), "--upgrade")
             self.assertIn("2099-01-01", (p / "AGENTS.md").read_text(encoding="utf-8"))
+
+    def test_16_no_hardcoded_dir_oss_false_positive(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "custom-oss-folder" / "PrivateProj"
+            p.mkdir(parents=True)
+            init_git(p)
+            rc, info = run_script("detect.py", str(p))
+            self.assertEqual(rc, 0)
+            self.assertFalse(info["is_oss"])
+            self.assertEqual(info["oss_signals"], [])
+
+    def test_17_public_remote_signal_and_token_sanitization(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "RemoteOnly"
+            p.mkdir()
+            init_git(p)
+            subprocess.run(["git", "remote", "add", "origin", "https://user:ghp_secret123@github.com/a/b.git"], cwd=str(p), check=True)
+            rc, info = run_script("detect.py", str(p))
+            self.assertEqual(rc, 0)
+            self.assertTrue(info["is_oss"])
+            self.assertEqual(info["oss_confidence"], "low")
+            self.assertIn("public_remote", info["oss_signals"])
+            self.assertNotIn("ghp_secret123", info["remote_url"])
+
+    def test_18_forced_no_symlink_env_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "force-nosym"
+            p.mkdir()
+            env_extra = {"REPOKEEL_FORCE_NO_SYMLINK": "1"}
+            rc_d, dinfo = run_script("detect.py", str(p), env_extra=env_extra)
+            self.assertEqual(rc_d, 0)
+            self.assertFalse(dinfo["symlinks_supported"])
+            self.assertEqual(list(p.iterdir()), [])  # No leftover probe files in target dir
+
+            rc_b, _ = run_script("bootstrap.py", str(p), "--summary", "测试降级", env_extra=env_extra)
+            self.assertEqual(rc_b, 0)
+            self.assertFalse((p / "CLAUDE.md").is_symlink())
+            self.assertEqual((p / "CLAUDE.md").read_text(encoding="utf-8").strip(), "@AGENTS.md")
+            self.assertEqual(run_script("validate.py", str(p))[0], 0)
+
+    def test_19_oss_tracked_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "TrackedOSS"
+            p.mkdir()
+            init_git(p)
+            (p / "LICENSE").write_text("MIT\n", encoding="utf-8")
+            orig_readme = "# TrackedOSS\n"
+            (p / "README.md").write_text(orig_readme, encoding="utf-8")
+            rc_b, _ = run_script("bootstrap.py", str(p), "--oss-mode", "tracked", "--summary", "公开协作规范")
+            self.assertEqual(rc_b, 0)
+            self.assertEqual((p / "README.md").read_text(encoding="utf-8"), orig_readme)
+            gi = (p / ".gitignore").read_text(encoding="utf-8")
+            self.assertIn(".worktrees/", gi)
+            self.assertNotIn("/AGENTS.md", gi)
+            rc_v, vres = run_script("validate.py", str(p))
+            self.assertEqual(rc_v, 0, vres)
+
+    def test_20_claim_refuses_off_coord_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "coord-check"
+            p.mkdir()
+            init_git(p)
+            run_script("bootstrap.py", str(p), "--tier", "parallel", "--tasks", "T001:分支校验:src/")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+            subprocess.run(["git", "checkout", "-q", "-b", "agent/codex/T001"], cwd=str(p), check=True)
+
+            card = next((p / "tasks").glob("T001-*.md")).relative_to(p)
+            before = (p / card).read_text(encoding="utf-8")
+            rc_fail, res_fail = run_script("claim.py", "claim", str(p), str(card), "--agent", "codex")
+            self.assertNotEqual(rc_fail, 0)
+            self.assertIn("expected 'main'", res_fail["error"])
+            self.assertEqual((p / card).read_text(encoding="utf-8"), before)
+
+            rc_ok, res_ok = run_script("claim.py", "claim", str(p), str(card), "--agent", "codex", "--coord-ref", "agent/codex/T001")
+            self.assertEqual(rc_ok, 0, res_ok)
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell pre-commit hook test")
+    def test_21_claim_verify_hooks_opt_in(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "hook-test"
+            p.mkdir()
+            init_git(p)
+            run_script("bootstrap.py", str(p), "--tier", "parallel", "--tasks", "T001:钩子测试:src/")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+
+            hook = p / ".git" / "hooks" / "pre-commit"
+            hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            hook.chmod(hook.stat().st_mode | stat.S_IEXEC)
+
+            card = next((p / "tasks").glob("T001-*.md")).relative_to(p)
+            before = (p / card).read_text(encoding="utf-8")
+            rc_fail, _ = run_script("claim.py", "claim", str(p), str(card), "--agent", "codex", "--verify-hooks")
+            self.assertNotEqual(rc_fail, 0)
+            self.assertEqual((p / card).read_text(encoding="utf-8"), before)
+
+            rc_ok, res_ok = run_script("claim.py", "claim", str(p), str(card), "--agent", "codex")
+            self.assertEqual(rc_ok, 0, res_ok)
+
+    def test_22_validate_detects_log_deletion_and_allows_archive_move(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "log-check"
+            p.mkdir()
+            init_git(p)
+            run_script("bootstrap.py", str(p), "--summary", "日志检查")
+            log_file = next((p / "handoff").glob("*.md"))
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+
+            # Deleting lines from an existing log must fail validation
+            lines = log_file.read_text(encoding="utf-8").splitlines()
+            log_file.write_text("\n".join(lines[:2]) + "\n", encoding="utf-8")
+            rc_del, v_del = run_script("validate.py", str(p))
+            self.assertNotEqual(rc_del, 0)
+            self.assertTrue(any("deleted lines" in e for e in v_del["errors"]))
+
+            # Restore and git mv to handoff/archive/ -> should pass (pure rename)
+            subprocess.run(["git", "checkout", "--", str(log_file.relative_to(p))], cwd=str(p), check=True)
+            subprocess.run(["git", "mv", str(log_file.relative_to(p)), f"handoff/archive/{log_file.name}"], cwd=str(p), check=True)
+            rc_mv, v_mv = run_script("validate.py", str(p))
+            self.assertEqual(rc_mv, 0, v_mv)
+
+    def test_23_handoff_index_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "idx-limit"
+            p.mkdir()
+            run_script("bootstrap.py", str(p), "--summary", "索引超限测试")
+            ho = p / "HANDOFF.md"
+            extra = "\n".join(f"- 2026-12-{i:02d}｜codex｜entry {i}" for i in range(1, 12))
+            ho.write_text(ho.read_text(encoding="utf-8") + "\n" + extra + "\n", encoding="utf-8")
+
+            rc_warn, v_warn = run_script("validate.py", str(p))
+            self.assertEqual(rc_warn, 0)
+            self.assertTrue(any("HANDOFF.md recent log index" in w for w in v_warn["warnings"]))
+
+            rc_strict, v_strict = run_script("validate.py", str(p), "--strict")
+            self.assertNotEqual(rc_strict, 0)
+            self.assertTrue(any("HANDOFF.md recent log index" in e for e in v_strict["errors"]))
+
+    def test_24_merged_worktree_leftover(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "wt-leftover"
+            p.mkdir()
+            init_git(p)
+            run_script("bootstrap.py", str(p), "--tier", "parallel")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+            subprocess.run(["git", "worktree", "add", ".worktrees/T001", "-b", "agent/codex/T001"], cwd=str(p), check=True)
+
+            rc_w, vw = run_script("validate.py", str(p))
+            self.assertEqual(rc_w, 0)
+            self.assertTrue(any("Merged worktrees" in w for w in vw["warnings"]))
+
+            rc_s, _ = run_script("validate.py", str(p), "--strict")
+            self.assertNotEqual(rc_s, 0)
+
+            subprocess.run(["git", "worktree", "remove", ".worktrees/T001"], cwd=str(p), check=True)
+            rc_ok, vok = run_script("validate.py", str(p), "--strict")
+            self.assertEqual(rc_ok, 0, vok)
+
+    def test_25_docs_cli_consistency_lint(self) -> None:
+        # 1. Collect all --flags from each script's --help
+        script_flags: dict[str, set[str]] = {}
+        for py in SCRIPTS_DIR.glob("*.py"):
+            help_txt = subprocess.check_output([PYTHON, str(py), "--help"], text=True)
+            flags = set(re.findall(r"--[a-z][a-z0-9-]+", help_txt))
+            # Also collect subcommand --help flags
+            for sub in ("claim", "renew", "status", "release", "resume", "handoff", "scan", "ask", "work", "review"):
+                r = subprocess.run([PYTHON, str(py), sub, "--help"], capture_output=True, text=True)
+                if r.returncode == 0:
+                    flags |= set(re.findall(r"--[a-z][a-z0-9-]+", r.stdout))
+            script_flags[py.name] = flags
+
+        # 2. Verify docs only reference flags that exist in the corresponding script
+        doc_files = [
+            SKILL_DIR / "SKILL.md",
+            SKILL_DIR / "README.md",
+            SKILL_DIR / "README.en.md",
+            *sorted((SKILL_DIR / "references").rglob("*.md")),
+        ]
+        for df in doc_files:
+            txt = df.read_text(encoding="utf-8")
+            self.assertNotIn("projects-oss", txt, f"Personal dir name leaked into {df.name}")
+            for line in txt.splitlines():
+                m_sc = re.search(r"(?:python3?|py -3)\s+\S*scripts/([a-z]+\.py)(.*)$", line)
+                if m_sc:
+                    sname, rest = m_sc.group(1), m_sc.group(2)
+                    self.assertIn(sname, script_flags, f"Unknown script {sname} in {df.name}")
+                    for fl in re.findall(r"--[a-z][a-z0-9-]+", rest):
+                        self.assertIn(fl, script_flags[sname], f"Undocumented/missing flag {fl} for {sname} in {df.name}")
+
+        # 3. Verify SKILL.md framework version matches detect.CURRENT_VERSION
+        skill_txt = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn(f"`{CURRENT_VERSION}`", skill_txt)
+
+        # 4. Verify README test count matches actual test_ methods in this class
+        actual_tests = len([m for m in dir(self) if m.startswith("test_")])
+        readme_zh = (SKILL_DIR / "README.md").read_text(encoding="utf-8")
+        readme_en = (SKILL_DIR / "README.en.md").read_text(encoding="utf-8")
+        self.assertIn(f"{actual_tests} 场景", readme_zh)
+        self.assertIn(f"{actual_tests} scenarios", readme_en)
+
+    def test_26_session_resume_and_append_only_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "sess-repo"
+            p.mkdir()
+            init_git(p)
+            run_script("bootstrap.py", str(p), "--tier", "parallel", "--tasks", "T001:登录模块:src/auth/")
+            ho_before = (p / "HANDOFF.md").read_text(encoding="utf-8")
+
+            # Resume is read-only
+            rc_r, res_r = run_script("session.py", "resume", str(p), "--agent", "codex")
+            self.assertEqual(rc_r, 0, res_r)
+            self.assertEqual(len(res_r["active_tasks"]), 1)
+
+            # Worker handoff does NOT touch HANDOFF.md
+            rc_h, res_h = run_script(
+                "session.py", "handoff", str(p),
+                "--agent", "codex", "--done", "完成登录接口", "--next", "补单元测试"
+            )
+            self.assertEqual(rc_h, 0, res_h)
+            self.assertFalse(res_h["handoff_md_updated"])
+            self.assertEqual((p / "HANDOFF.md").read_text(encoding="utf-8"), ho_before)
+
+            # Lead handoff updates HANDOFF.md index
+            rc_l, res_l = run_script(
+                "session.py", "handoff", str(p),
+                "--agent", "codex", "--done", "Lead 汇总", "--next", "合并分支", "--as-lead"
+            )
+            self.assertEqual(rc_l, 0, res_l)
+            self.assertTrue(res_l["handoff_md_updated"])
+            self.assertIn("Lead 汇总", (p / "HANDOFF.md").read_text(encoding="utf-8"))
+
+    def test_27_dispatch_scan_ask_and_worktree_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "disp-repo"
+            p.mkdir()
+            init_git(p)
+            run_script("bootstrap.py", str(p), "--tier", "parallel", "--tasks", "T001:支付模块:src/pay/")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+
+            rc_s, res_s = run_script("dispatch.py", "scan")
+            self.assertEqual(rc_s, 0, res_s)
+            self.assertTrue(any(a["id"] == "codex" for a in res_s["agents"]))
+
+            # Read-only ask detects file mutation violation
+            rc_mut, res_mut = run_script(
+                "dispatch.py", "ask", str(p), "--to", "codex", "--prompt", "hi",
+                "--command-override", "import pathlib; pathlib.Path('dirty.txt').write_text('oops')"
+            )
+            self.assertNotEqual(rc_mut, 0)
+            self.assertTrue(res_mut["readonly_violation"])
+            (p / "dirty.txt").unlink()
+
+            # Work with --worktree creates isolated .worktrees/T001 and runs inside it
+            card = next((p / "tasks").glob("T001-*.md")).relative_to(p)
+            rc_w, res_w = run_script(
+                "dispatch.py", "work", str(p), str(card), "--to", "codex", "--worktree",
+                "--command-override", "import os, sys; print('CWD=' + os.getcwd())"
+            )
+            self.assertEqual(rc_w, 0, res_w)
+            self.assertTrue(res_w["worktree_created"])
+            self.assertIn(".worktrees", res_w["stdout"])
+
+    def test_28_dispatch_review_includes_diff_and_rubric(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "rev-repo"
+            p.mkdir()
+            init_git(p)
+            (p / "app.py").write_text("print('v1')\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+            (p / "app.py").write_text("print('v2')\n", encoding="utf-8")
+
+            rc, res = run_script(
+                "dispatch.py", "review", str(p), "--to", "claude",
+                "--command-override", "import sys; print('LEN=' + str(len(sys.argv[1]))); assert 'REVIEW.md' in sys.argv[1] and \"print('v2')\" in sys.argv[1]"
+            )
+            self.assertEqual(rc, 0, res)
+            self.assertFalse(res["readonly_violation"])
 
 
 if __name__ == "__main__":

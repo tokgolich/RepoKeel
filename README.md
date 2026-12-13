@@ -1,51 +1,34 @@
 # RepoKeel
 
-> **One repo. One keel. Every agent.**  
-> 零配置、跨 AI Agent 的仓库治理与多 Agent 协作龙骨（兼容 **Claude Code / Codex / Gemini CLI / Antigravity / Cursor**）。
+> **让不同的 AI 编程助手，接得上彼此的活；一句话叫 Codex 隔离写、Claude 独立审，还不会把开源仓弄脏。**  
+> *One repo. One keel. Every agent.*
 
 [English](./README.en.md) · [Skill 路由规范](./SKILL.md) · [升级清单](./MIGRATIONS.md) · [变更日志](./CHANGELOG.md)
 
 ---
 
-## 为什么做 RepoKeel？
+## 平时怎么用？（直接说人话，无需手动敲命令）
 
-当多个 AI 编程 Agent（或单个 Agent 跨多轮会话）共同开发同一个仓库时，最常遇到四个痛点：
-- `AGENTS.md`、`CLAUDE.md`、`GEMINI.md` 各自漂移成互相矛盾的副本；
-- 所有项目一刀切套重型多 Agent 流程，单人项目甚至因为“必须由另一个 Agent 复查”而死锁；
-- 开源仓库被内部 `HANDOFF.md` / `tasks/` / `handoff/` 污染，或者放进 `.gitignore` 后在改名/迁移时因 `git clone` 误删全部本地工作文档；
-- 靠大模型手抄模板、连敲多条 Git 命令模拟并发认领，极易产生竞态和污染暂存区。
+装好之后，在 Claude Code、Codex、Antigravity 或 Gemini CLI 里直接像平时聊天一样开口就行——**底层所有侦察、隔离、认领与校验脚本都由 AI 在后台自动跑完**：
 
-**RepoKeel** 的核心思路：**把决策权留给 Agent，把确定性执行交给零依赖 Python 脚本**。
-
----
-
-## 核心特性
-
-- **单源总控（`AGENTS.md` ≤ 200 行）**：自动建立 `CLAUDE.md` / `GEMINI.md` 软链接；在 Windows 或 `core.symlinks=false` 环境下自动降级为 `@AGENTS.md` 实体导入文件，并能拦截失效字面量软链。
-- **三档正交治理等级**：
-  | 能力项 | `Lite`（单人/单 Agent） | `Standard`（常规工程） | `Parallel`（多 Agent 并行） |
-  |---|:---:|:---:|:---:|
-  | `AGENTS.md` + 入口软链/降级 | ✓ | ✓ | ✓ |
-  | `HANDOFF.md` + 分 Agent 只追加日志 | ✓ | ✓ | ✓ |
-  | `docs/` 9 类归档 + A/B/C 文档门禁 | ✓ | ✓ | ✓ |
-  | `tasks/` 任务卡与写入边界 | — | 按需 | ✓ |
-  | `docs/AGENT-PROTOCOL.md`（≤ 80 行） | — | 按需 | ✓ |
-  | `claim.py` 并发认领 + `.worktrees/` 隔离 | — | 按需 | ✓ |
-- **开源仓零污染 OSS 模式**：自动识别含 `LICENSE` 等开源仓，将根锚定规则写入 `.git/info/exclude`，**不修改公开 `README.md` 与 `.gitignore`**，跑完 `git status --porcelain` 保持完全干净，并内置本地忽略文件迁移防丢红线。
-- **代码特征加权 Profile**：基于真实依赖与目录结构自动匹配 `Profile A`（软件研发）/ `B`（金融风控）/ `C`（自媒体内容）/ `D`（AI 与自动化），避免纯关键词误判。
-- **4 个零外部依赖 Python 脚本**：
-  - `scripts/detect.py`：严格只读侦察（Git / Monorepo / OSS / Profile / 软链能力）。
-  - `scripts/bootstrap.py`：幂等初始化与显式增量升级，带软链越界写入防护与 `--dry-run` 预览。
-  - `scripts/claim.py`：并发安全任务认领（`<agent>#<instance>` 身份、跨 worktree 共享锁、独立 `GIT_INDEX_FILE` + 主 index 同步、状态机与角色校验、绝不执行 `git reset --hard`、OSS 自动切本地锁模式）。
-  - `scripts/validate.py`：程序化验收（行数、软链/降级、`.gitignore` 源码误伤、OSS 规则与任务卡 `write_scope` 重叠检测）。
+- **“帮这个项目搭一套 AI 协作规范”** — 自动识别技术栈和开源状态，统一好 `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`，不反问填表。
+- **“接手昨天 Claude 没做完的活”** — 只读汇总当前阶段、已敲定的决策、未提交改动和活跃任务，3 秒无缝接着干。
+- **“把 T001 交给 Codex 去写”** — 自动原子认领、自动开独立 `.worktrees/T001` 物理隔离工作区、带上写入边界把 Codex 叫过来干活，不碰你的主目录。
+- **“让 Claude 审一下刚才的改动”** — 自动带上 `git diff` 和分级审查清单拉起 Claude 做只读复查，标明实查还是推测，不改你任何代码。
+- **“今天先到这里，帮我写好交接”** — 自动按 Agent 追加结构化交接日志，明天换谁来都不失忆。
+- **“检查一下这个仓库的规范有没有问题”** — 程序化核验行数、软链、日志只追加、未清理 worktree 和开源仓零污染状态。
 
 ---
 
-## 快速开始
+## 10 秒安装
 
-### 1. 安装为全局 Agent Skill
+### 方式一：直接发一句话给你的 AI 助手（推荐）
 
-只需克隆一次并软链到你的 AI 工具全局技能目录：
+```text
+帮我安装这个 skill：https://github.com/tokgolich/RepoKeel
+```
+
+### 方式二：手动克隆并软链（多工具共享同一份）
 
 ```bash
 git clone https://github.com/tokgolich/RepoKeel.git ~/.skills/repokeel
@@ -60,37 +43,54 @@ ln -s ~/.skills/repokeel ~/.codex/skills/repokeel
 ln -s ~/.skills/repokeel ~/.gemini/config/skills/repokeel
 ```
 
-### 2. 直接对 AI 说一句话（无需手动敲任何 Python 命令）
-
-在 Claude Code / Codex / Antigravity 里打开任意项目，直接说一句话即可——**底层的 Python 侦察、落地与验收脚本全由 AI Agent 在后台自动执行**：
-
-- **初始化新/老项目**：
-  > `/repokeel 帮我初始化这个项目的协作规范`
-- **增量升级旧规范**：
-  > `/repokeel 帮我把当前项目的协作规范升级到最新版`
-- **只读体检诊断**：
-  > `/repokeel 只读检查一下这个仓库的规范有没有问题`
-- **跨领域动态扩展**：
-  > `/repokeel 这个项目要新增 AI Agent 自动化模块，帮我激活 Profile D`
+*(零第三方依赖，只需本机 Python 3.10+；Windows 若无 `python3`，助手会自动改用 `py -3`。)*
 
 ---
 
-## 进阶：直接命令行 / CI 集成（可选）
+## 为什么值得用？
 
-日常使用**完全无需手动运行**以下脚本（由 Agent 自动调用）。如果你希望在 GitHub Actions 或自定义脚本中直接集成，可手动调用：
+| 常见痛点 | 没有 RepoKeel 时 | 装上 RepoKeel 后 |
+|---|---|---|
+| 换工具接手 | 昨天 Claude 写到一半，今天换 Codex 全失忆，甚至推翻已定方案 | 一句话 `resume`，立刻掌握阶段、已锁决策、未提交改动与任务进度 |
+| 多 AI 并行写代码 | 两个 Agent 改到同一个文件、抢任务互相覆盖、污染暂存区 | 自动开独立 `.worktrees/` 物理隔离 + 独立 index 原子认领 + 写入边界校验 |
+| 给开源仓写内部笔记 | 内部 `HANDOFF.md` / `tasks/` 弄脏公开仓库，或写进 `.gitignore` 后改目录时误删 | 自动识别开源仓，根锚定写入 `.git/info/exclude`，`git status` 100% 干净 + 迁移防丢红线 |
+| 单人项目流程太重 | 强迫单人项目走重型多 Agent 审批，卡死在 `review` | 自动按需分三档（单人接力 / 常规工程 / 多 Agent 并行），单人可由用户本人复查解锁 |
+
+---
+
+## 技术机制与边界
+
+- **原生直连三大主力 + 零代码扩展**：内置 `agents.json` 原生支持 **Codex CLI**、**Claude Code**、**Gemini CLI**（想接入其他本地 CLI 或配合 `agent-cast` / `MinkGo` 使用，只需在 `~/.config/repokeel/agents.json` 加一条配置）。
+- **三档正交治理**：
+  - **单人接力（`Lite`）**：`AGENTS.md` 单源软链 + `HANDOFF.md` + `handoff/` 只追加日志，用户本人可作 Reviewer；
+  - **常规工程（`Standard`）**：按需建 `tasks/` 任务卡与高风险复查；
+  - **多 Agent 并行（`Parallel`）**：启用入仓精简协议 `docs/AGENT-PROTOCOL.md`（≤ 80 行）+ `claim.py` 并发认领 + `.worktrees/` 隔离 + `dispatch.py` 派活/审查。
+- **四种开源仓模式（`--oss-mode`）**：
+  - `exclude`（开源仓默认）：协作文件写入 `.git/info/exclude`，不改公开 `.gitignore` 和 `README.md`，公开仓零污染；
+  - `tracked`：希望公开协作规范共享给社区，但不改写现有 `README.md`；
+  - `gitignore`：显式写入 `.gitignore`；
+  - `none`：私有仓默认模式。
+- **行业红线按需加载**：基于真实代码与依赖特征加权匹配 `Profile A`（软件研发）/ `B`（金融防浮点与实盘隔离）/ `C`（自媒体版权与视觉质检）/ `D`（AI 成本防暴走与 Golden Cases 评测）。
+- **硬安全底线**：`claim.py` 绝不执行 `git reset --hard`、独立 `GIT_INDEX_FILE` 提交后同步主 index、跨 worktree 共享锁、协调分支校验（`--coord-ref`）；`bootstrap.py` 带软链越界写入防护；Windows 无软链权限自动降级为 `@AGENTS.md`。
+
+---
+
+## 进阶：底层脚本与 CI 集成（可选）
+
+普通用户无需手动执行。以下 6 个零依赖脚本可供 CI 或自定义流程直接调用：
 
 ```bash
-python3 scripts/detect.py /path/to/your-project
-python3 scripts/bootstrap.py /path/to/your-project --summary "一句话项目定位" --dry-run
-python3 scripts/validate.py /path/to/your-project
-python3 scripts/claim.py claim /path/to/your-project tasks/T001-core.md --agent codex --instance 1
+python3 scripts/detect.py /path/to/repo --guide
+python3 scripts/bootstrap.py /path/to/repo --summary "一句话定位" --dry-run
+python3 scripts/validate.py /path/to/repo --strict
+python3 scripts/session.py resume /path/to/repo --agent codex
+python3 scripts/claim.py claim /path/to/repo tasks/T001-core.md --agent codex --instance 1
+python3 scripts/dispatch.py review /path/to/repo --to claude
 ```
 
----
+### 运行回归测试
 
-## 运行回归测试
-
-内置 15 场景回归测试集（仅需 Python 3.10+ 标准库）：
+内置 **28 场景** 回归测试（含三平台 GitHub Actions CI 与文档-参数一致性 lint）：
 
 ```bash
 python3 tests/test_skill.py

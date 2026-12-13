@@ -23,7 +23,7 @@
    ```bash
    python3 <skill_dir>/scripts/claim.py claim "<repo>" tasks/T001-xxx.md --agent codex --instance 1
    ```
-   脚本自动保证：① 校验目标任务卡无未提交改动，且 `owner` 为空或租约已过期（`review`/`blocked`/`done` 冻结或损坏租约均拒绝接管）；② 基于 `git-common-dir` 的跨 worktree 共享互斥锁（带僵尸锁清理）；③ 独立 `GIT_INDEX_FILE` 仅提交该单张任务卡，并立即执行 `git reset -q HEAD -- <卡>` 同步主 index；④ 附带 `-c user.name=<agent> -c user.email=<agent>@agents.local`；⑤ OSS 模式下被忽略的任务卡自动走本地共享锁协调（不执行 Git 提交）；⑥ 传 `--remote origin` 推送失败时**严禁 `reset --hard`**，保留现场并报错。
+   脚本自动保证：① 校验当前处于协调分支（默认自动推断 `main`/`master`，可用 `--coord-ref` 显式指定，防止在任务 worktree 里误提交），且目标任务卡无未提交改动；② `owner` 为空或租约已过期（`review`/`blocked`/`done` 冻结或损坏租约均拒绝接管）；③ 基于 `git-common-dir` 的跨 worktree 共享互斥锁（带僵尸锁清理）；④ 独立 `GIT_INDEX_FILE` 仅提交该单张任务卡（默认 `--no-verify` 避免 `lint-staged` 误伤主暂存区，可传 `--verify-hooks` 开启），并立即执行 `git reset -q HEAD -- <卡>` 同步主 index；⑤ 附带 `-c user.name=<agent> -c user.email=<agent>@agents.local`；⑥ OSS 模式下被忽略的任务卡自动走本地共享锁协调；⑦ 传 `--remote origin` 推送失败时**严禁 `reset --hard`**，保留现场并报错。
 4. **租约与状态流转**：
    - `todo → claimed → in-progress → review → done`，异常走 `blocked`；
    - `lease_until` 统一用 ISO 8601 带时区（如 `2026-12-14T21:00+08:00`），默认 +24h；长任务每次会话结束续租；`review` / `blocked` 期间冻结；放弃任务须清空 `owner` 并写明已完成与未完成部分。
@@ -56,7 +56,7 @@
 ---
 
 ## 6. 复查、返工、中断接续与敏感任务
-- **复查流程**：Worker 交 `review` 时**不勾** `acceptance` 复选框；Reviewer 在同一 worktree 核验，只改复选框、复查结论、留言区与自己日志，**不改交付物**。通过保持 `review` 交 Lead 合并；不通过改回 `in-progress` 逐条写理由。再次复查追加结论不覆盖旧结论。
+- **复查流程**：Worker 交 `review` 时**不勾** `acceptance` 复选框；Reviewer 在同一 worktree 核验（可直接运行 `scripts/dispatch.py review` 按 `templates/REVIEW.md` 分级模板自动带 diff 独立只读审查），只改复选框、复查结论、留言区与自己日志，**不改交付物**。通过保持 `review` 交 Lead 合并；不通过改回 `in-progress` 逐条写理由。再次复查追加结论不覆盖旧结论。
 - **返工与阻塞**：同一问题连续失败 3 次、需求矛盾、越权或命中 A 档立即置 `blocked` 上报；Reviewer 退回不计入连续失败 3 次。
 - **中断接续**：先列 `write_scope` 现存文件与 `git status`（含未入库文件）、读前任日志；前任未入库产物默认不覆盖不删除；接管过期任务沿用前任分支，半成品保留原文续写并注明来源，前任已提交不合规内容不自行改写而是提醒 Reviewer。
 - **敏感任务（`sensitivity: sensitive`）**：Worker 与 Reviewer 都须在 `HANDOFF.md` 允许处理敏感数据的名单内；不在名单内不得认领或打开原件，只可复查非敏感产物并注明「未核验原件」。

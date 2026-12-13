@@ -25,12 +25,13 @@
 
 ## 2. 开源仓（OSS）模式与本地忽略文件防丢红线
 
-当 `detect.py` 检测到公开开源仓特征（含 `LICENSE`、公开托管 remote、`projects-oss/` 等）时：
+当 `detect.py` 检测到公开开源仓特征（含 `LICENSE` 或公开托管 remote，如 GitHub / GitLab / Gitee / Codeberg / Bitbucket）时：
 
-1. **内部协作文件不污染公开仓**：
-   - 推荐方式（`--oss-mode exclude`）：将 `AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`HANDOFF.md`、`handoff/`、`tasks/`、`docs/AGENT-PROTOCOL.md` 等写入 **`.git/info/exclude`**（仅本机生效，既不提交也不暴露在公开 `.gitignore` 里）；
-   - 备选方式（`--oss-mode gitignore`）：显式写入 `.gitignore` 并加注释注明“仅本地保留”；
-   - 若开源项目本身希望公开协作规范，再选 `--oss-mode tracked`。
+1. **四种 OSS 模式**：
+   - `exclude`（默认推荐）：将根锚定规则写入 **`.git/info/exclude`**（仅本机生效，既不提交也不污染公开 `.gitignore` 和 `README.md`）；
+   - `gitignore`：显式写入 `.gitignore` 并注明“仅本地保留”，不改公开 `README.md`；
+   - `tracked`：协作文件正常入公开仓共享，写通用 `.gitignore`（不含协作文件忽略），同样**不擅自改动公开 `README.md`**；
+   - `none`：非开源私有仓默认模式。
 2. **不擅自改写公开 `README.md`**：OSS 模式下绝不往面向外部用户的 `README.md` 里塞内部 Agent 交接话术。
 3. **本地未入仓文件迁移/改名防丢红线（最高红线）**：
    - 凡包含被 `.gitignore` 或 `.git/info/exclude` 忽略的本地工作文件（如协作文档、过程设计稿、`.env`、本地数据库）的仓库：

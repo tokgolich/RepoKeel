@@ -1,0 +1,35 @@
+[
+  {
+    "id": "codex",
+    "name": "Codex CLI (OpenAI)",
+    "kind": "codex",
+    "find": ["codex"],
+    "paths": [
+      "/opt/homebrew/bin/codex",
+      "/usr/local/bin/codex",
+      "~/AppData/Roaming/npm/codex.cmd"
+    ]
+  },
+  {
+    "id": "claude",
+    "name": "Claude Code (Anthropic)",
+    "kind": "claude",
+    "find": ["claude"],
+    "paths": [
+      "~/.local/bin/claude",
+      "~/.claude/local/claude",
+      "~/AppData/Roaming/npm/claude.cmd"
+    ]
+  },
+  {
+    "id": "gemini",
+    "name": "Gemini CLI (Google)",
+    "kind": "gemini",
+    "find": ["gemini"],
+    "paths": [
+      "/opt/homebrew/bin/gemini",
+      "/usr/local/bin/gemini",
+      "~/AppData/Roaming/npm/gemini.cmd"
+    ]
+  }
+]

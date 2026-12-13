@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Read-only workspace detector for RepoKeel (v2.0.1).
+"""Read-only workspace detector & runtime guide for RepoKeel (v2.2.0).
 
-Strictly read-only: NEVER writes to the target directory.
-Outputs structured JSON describing Git/Monorepo state, OSS detection,
-weighted Profile recommendations, governance tier, and symlink support.
+Strictly read-only on the target directory: NEVER writes to target_dir.
+Symlink capability probe runs inside the OS temporary directory and cleans up immediately.
 """
 
 from __future__ import annotations
@@ -12,12 +11,19 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 CURRENT_VERSION = "2026-12-13"
+SKILL_VERSION = "2.2.0"
+
+PUBLIC_GIT_HOSTS = {
+    "github.com", "gitlab.com", "gitee.com", "codeberg.org", "bitbucket.org",
+}
 
 ENGINEERING_FILES = {
     "package.json", "pyproject.toml", "requirements.txt", "Cargo.toml",
@@ -32,11 +38,9 @@ FINANCE_DEPS = {
 }
 FINANCE_DIRS = {"backtest", "portfolio", "trading", "ledger", "quant", "risk"}
 
-# NOTE: intentionally excludes generic "scripts" to avoid false positives on code repos
 CONTENT_DIRS = {"videos", "episodes", "content-ops"}
 CONTENT_PREFIXES = ("xiaohongshu-", "douyin-", "youtube-", "bilibili-", "wechat-")
 
-# NOTE: intentionally excludes generic "playwright" (commonly used for standard web E2E tests)
 AI_DEPS = {
     "openai", "@anthropic-ai/sdk", "anthropic", "@google/genai", "google-genai",
     "langchain", "langgraph", "llama-index", "@modelcontextprotocol/sdk",
@@ -79,6 +83,36 @@ def sanitize_remote_url(url: str) -> str:
     except Exception:
         pass
     return url
+
+
+def extract_remote_host(url: str) -> str:
+    if not url:
+        return ""
+    if "://" in url:
+        try:
+            return (urlsplit(url).hostname or "").lower()
+        except Exception:
+            return ""
+    # SSH syntax: git@github.com:user/repo.git
+    m = re.match(r"^[^@]+@([^:]+):", url)
+    return m.group(1).lower() if m else ""
+
+
+def probe_symlink() -> bool:
+    """Test real symlink creation in OS temp dir (never touches target_dir)."""
+    if os.environ.get("REPOKEEL_FORCE_NO_SYMLINK") == "1":
+        return False
+    td = Path(tempfile.mkdtemp(prefix="repokeel-symprobe-"))
+    try:
+        src = td / "target.txt"
+        lnk = td / "link.txt"
+        src.write_text("ok", encoding="utf-8")
+        lnk.symlink_to("target.txt")
+        return lnk.is_symlink() and os.readlink(lnk) == "target.txt"
+    except Exception:
+        return False
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
 
 
 def match_dep_tokens(text: str, candidates: set[str]) -> set[str]:
@@ -130,7 +164,31 @@ def detect_tech_stack(root: Path) -> tuple[list[str], list[str], set[str]]:
     return stack, list(dict.fromkeys(cmds)), deps
 
 
-def detect_workspace(target: Path, summary: str = "") -> dict:
+def build_guide(info: dict) -> dict:
+    steps: list[str] = []
+    if info["is_multi_repo_parent"]:
+        steps.append("当前目录包含多个独立 Git 子仓库，请进入具体子项目后再初始化。")
+    elif info["is_monorepo_subdir"]:
+        steps.append(f"当前位于 Monorepo 子目录（Git 根：{info['git_root']}），全局骨架应落根，子包只放局部 AGENTS.md。")
+    elif not info["has_existing_governance"]:
+        steps.append(
+            f"未初始化：调用 bootstrap.py 落地骨架（推荐等级 {info['recommended_tier']}，OSS 模式 {info['recommended_oss_mode']}），随后跑 validate.py 验收。"
+        )
+    elif info["needs_upgrade"]:
+        steps.append("检测到旧版框架：先读 MIGRATIONS.md，再带 --upgrade 执行增量升级并跑 validate.py。")
+    else:
+        steps.append("仓库已完成治理初始化：可运行 session.py resume 快速接手，或用 dispatch.py 派活/独立审查。")
+
+    if not info["is_git"]:
+        steps.append("当前不是 Git 仓库：汇报中提醒用户是否需要 git init，不擅自初始化。")
+
+    return {
+        "next_steps": steps,
+        "tone_hint": "用自然聊天的口吻向用户汇报结果，不要照念底层脚本命令，也不要堆砌专业术语。",
+    }
+
+
+def detect_workspace(target: Path, summary: str = "", include_guide: bool = False) -> dict:
     root = target.resolve()
     if not root.exists():
         raise FileNotFoundError(f"Target directory does not exist: {root}")
@@ -153,9 +211,9 @@ def detect_workspace(target: Path, summary: str = "") -> dict:
     ]
     is_multi_repo_parent = (not is_git) and len(child_git_repos) > 0
 
-    # Symlink capability (read-only check)
-    symlinks_supported = os.name != "nt"
-    if is_git:
+    # Real symlink capability probe (in OS temp dir) intersected with git core.symlinks
+    symlinks_supported = probe_symlink()
+    if is_git and symlinks_supported:
         rc_sym, val_sym = run_git(root, "config", "--get", "core.symlinks")
         if rc_sym == 0 and val_sym.lower() == "false":
             symlinks_supported = False
@@ -178,21 +236,28 @@ def detect_workspace(target: Path, summary: str = "") -> dict:
         or (root / "HANDOFF.md").is_file()
         or (root / "docs" / "AGENT-PROTOCOL.md").is_file()
     )
-    # Never downgrade newer versions: only upgrade when version is missing or strictly older
     needs_upgrade = bool(
         has_existing_governance
         and (existing_version is None or existing_version < CURRENT_VERSION)
     )
 
-    # OSS detection
-    has_license = any(n.lower().startswith("license") for n in entry_names)
+    # OSS detection (no hardcoded personal directory names)
+    oss_signals: list[str] = []
+    if any(n.lower().startswith("license") for n in entry_names):
+        oss_signals.append("license")
     remote_url = ""
     if is_git:
         rc_r, r_out = run_git(root, "remote", "get-url", "origin")
         if rc_r == 0:
             remote_url = sanitize_remote_url(r_out)
-    in_oss_dir = "projects-oss" in root.parts
-    is_oss = bool(has_license or in_oss_dir)
+            if extract_remote_host(remote_url) in PUBLIC_GIT_HOSTS:
+                oss_signals.append("public_remote")
+    is_oss = len(oss_signals) > 0
+    oss_confidence = "none"
+    if "license" in oss_signals:
+        oss_confidence = "high"
+    elif "public_remote" in oss_signals:
+        oss_confidence = "low"
     recommended_oss_mode = "exclude" if (is_oss and is_git) else "none"
 
     # Weighted Profile detection
@@ -260,12 +325,13 @@ def detect_workspace(target: Path, summary: str = "") -> dict:
     extra_tools = []
     if (root / ".cursor").exists():
         extra_tools.append("cursor")
-    if (root / ".github").exists():
+    if (root / ".github" / "copilot-instructions.md").is_file():
         extra_tools.append("github-copilot")
 
-    return {
+    info = {
         "target_dir": str(root),
         "project_name": root.name,
+        "skill_version": SKILL_VERSION,
         "current_framework_version": CURRENT_VERSION,
         "is_empty": is_empty,
         "is_git": is_git,
@@ -274,6 +340,8 @@ def detect_workspace(target: Path, summary: str = "") -> dict:
         "is_multi_repo_parent": is_multi_repo_parent,
         "child_git_repos": sorted(child_git_repos),
         "is_oss": is_oss,
+        "oss_signals": oss_signals,
+        "oss_confidence": oss_confidence,
         "remote_url": remote_url,
         "recommended_oss_mode": recommended_oss_mode,
         "symlinks_supported": symlinks_supported,
@@ -288,16 +356,20 @@ def detect_workspace(target: Path, summary: str = "") -> dict:
         "recommended_tier": recommended_tier,
         "extra_tools": extra_tools,
     }
+    if include_guide:
+        info["guide"] = build_guide(info)
+    return info
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Read-only workspace detector for RepoKeel.")
     parser.add_argument("target_dir", nargs="?", default=".", help="Target workspace directory")
     parser.add_argument("--summary", default="", help="Optional one-line project summary from user")
+    parser.add_argument("--guide", action="store_true", help="Include runtime next-step guidance")
     args = parser.parse_args()
 
     try:
-        info = detect_workspace(Path(args.target_dir), summary=args.summary)
+        info = detect_workspace(Path(args.target_dir), summary=args.summary, include_guide=args.guide)
     except Exception as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1

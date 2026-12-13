@@ -17,7 +17,7 @@
 ## 2. Windows / 同步盘软链静默失效防护
 
 - Windows 下若 Git `core.symlinks=false`，克隆出来的软链会退化成一个内容为字面量 `AGENTS.md` 的普通文本文件，且 `readlink` 无法在 Windows 上暴露该问题。
-- `scripts/detect.py` 与 `scripts/bootstrap.py` 会自动执行真实软链能力探测（含 `git config --get core.symlinks` 与临时软链创建测试）：
+- `scripts/detect.py` 会在**系统临时目录**（绝不写入目标仓库）执行真实软链创建与回读探测，并与 `git config --get core.symlinks` 取交集（可通过环境变量 `REPOKEEL_FORCE_NO_SYMLINK=1` 强制走降级模式）；`scripts/bootstrap.py` 直接复用该探测结果：
   - 支持软链 → 创建 `CLAUDE.md -> AGENTS.md` 与 `GEMINI.md -> AGENTS.md`；
   - 不支持软链（或用户指定 `--no-symlinks`）→ 自动生成实体 `CLAUDE.md` 与 `GEMINI.md`，内容统一为：
     ```markdown
@@ -31,7 +31,7 @@
 
 当执行目录 `cwd` 不等于 `git rev-parse --show-toplevel` 时：
 
-1. **多项目父目录**（如 `projects-oss/` 下含多个独立 Git 子仓库）：`cwd` 本身不是 Git 仓库，不得把所有子仓库混为一谈，应针对具体子项目目录运行。
+1. **多项目父目录**（如 `workspace/` 下含多个独立 Git 子仓库）：`cwd` 本身不是 Git 仓库，不得把所有子仓库混为一谈，应针对具体子项目目录运行。
 2. **Monorepo 子包**（`cwd` 位于一个 Git 仓库的子目录内）：
    - 若仓库根目录尚无 `AGENTS.md`，`detect.py` 会显式标出 `git_root != target_dir`：
      - 全局 `HANDOFF.md`、`.gitignore`、`docs/AGENT-PROTOCOL.md`、`.worktrees/` 应落在 **Git 根目录**；
