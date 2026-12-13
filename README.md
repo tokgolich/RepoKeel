@@ -60,7 +60,7 @@ ln -s ~/.skills/repokeel ~/.gemini/config/skills/repokeel
 
 ## 技术机制与边界
 
-- **原生直连三大主力 + 零代码扩展**：内置 `agents.json` 原生支持 **Codex CLI**、**Claude Code**、**Gemini CLI**（想接入其他本地 CLI 或配合 `agent-cast` / `MinkGo` 使用，只需在 `~/.config/repokeel/agents.json` 加一条配置）。
+- **原生直连三大主力 + 零代码扩展**：内置 `agents.json` 原生支持 **Codex CLI**、**Claude Code**、**Gemini CLI**（想接入其他本地 CLI，只需在 `~/.config/repokeel/agents.json` 加一条配置）。
 - **三档正交治理**：
   - **单人接力（`Lite`）**：`AGENTS.md` 单源软链 + `HANDOFF.md` + `handoff/` 只追加日志，用户本人可作 Reviewer；
   - **常规工程（`Standard`）**：按需建 `tasks/` 任务卡与高风险复查；

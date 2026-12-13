@@ -49,7 +49,7 @@ ln -s ~/.skills/repokeel ~/.gemini/config/skills/repokeel
 
 ## Architecture & Guardrails
 
-- **Native 3-CLI Dispatch + Extensible `agents.json`**: Built-in support for **Codex CLI**, **Claude Code**, and **Gemini CLI**; extend with custom local CLIs or pair with `agent-cast` / `MinkGo` via `~/.config/repokeel/agents.json`.
+- **Native 3-CLI Dispatch + Extensible `agents.json`**: Built-in support for **Codex CLI**, **Claude Code**, and **Gemini CLI**; extend with any custom local CLI via `~/.config/repokeel/agents.json`.
 - **3 Orthogonal Tiers**: `Lite` (solo relay), `Standard` (regular engineering), and `Parallel` (multi-agent worktrees + `docs/AGENT-PROTOCOL.md` + `claim.py` + `dispatch.py`).
 - **4 OSS Modes (`--oss-mode`)**: `exclude` (default for OSS — writes root-anchored rules to `.git/info/exclude`, keeping public `git status` and `README.md` 100% clean), `tracked` (share rules publicly without touching `README.md`), `gitignore`, and `none`.
 - **Weighted Industry Profiles**: Automatically matches `Profile A` (Engineering), `B` (FinTech/Quant), `C` (Content/Media), and `D` (AI/Automation) from code & dependency signals.
