@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""Lightweight multi-agent dispatcher for RepoKeel (v2.2.0).
+"""Lightweight multi-agent dispatcher for RepoKeel (v2.2.1).
 
-Natively bridges the 3 mainstream local coding CLIs (Codex, Claude Code, Gemini CLI)
-via agents.json (user-extensible at ~/.config/repokeel/agents.json).
-
-Subcommands:
-- `scan`:   Detect installed local AI CLIs (read-only, <1s)
-- `ask`:    Read-only consultation with another model (post-checks zero file mutations)
-- `work`:   Dispatch a task card to another agent (optionally creating an isolated git worktree)
-- `review`: Independent read-only code review with git diff + templates/REVIEW.md rubric
+Security & reliability guarantees:
+- Passes prompts via stdin (never via CLI args) to avoid Windows .cmd truncation/injection
+- Grants explicit write flags in `work` mode (codex --sandbox workspace-write, claude --permission-mode acceptEdits)
+- Validates task card path inside repo, strict task ID format, and real git worktree registration
+- Auto-claims or verifies active claim before `work`, and checks post-run changes against `write_scope`
+- `review` uses `git diff HEAD` + untracked file list + strict `--base` validation
+- Read-only verification uses file path + SHA256 content hashes (not just `git status` labels)
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -28,18 +28,21 @@ DEFAULT_AGENTS_FILE = SKILL_DIR / "agents.json"
 USER_AGENTS_FILE = Path.home() / ".config" / "repokeel" / "agents.json"
 REVIEW_TEMPLATE = SKILL_DIR / "templates" / "REVIEW.md"
 
+sys.path.insert(0, str(SCRIPT_DIR))
+from _common import ensure_utf8_stdio, validate_task_id  # noqa: E402
+
+SKIP_HASH_DIRS = {".git", "node_modules", "target", "__pycache__", ".venv", "venv", ".worktrees"}
+
 
 def load_agents() -> dict[str, dict]:
     agents: dict[str, dict] = {}
     for cfg in (DEFAULT_AGENTS_FILE, USER_AGENTS_FILE):
         if cfg.is_file():
-            try:
-                data = json.loads(cfg.read_text(encoding="utf-8"))
-                for item in data if isinstance(data, list) else []:
-                    if "id" in item:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, dict) and "id" in item:
                         agents[item["id"]] = item
-            except Exception:
-                continue
     return agents
 
 
@@ -50,25 +53,42 @@ def find_binary(agent_cfg: dict) -> str | None:
             return p
     for raw in agent_cfg.get("paths", []):
         expanded = Path(os.path.expanduser(raw))
-        if expanded.is_file():
+        if expanded.is_file() and os.access(expanded, os.X_OK):
             return str(expanded)
     return None
 
 
-def snapshot_git_status(repo: Path) -> str:
-    r = subprocess.run(["git", "status", "--porcelain"], cwd=str(repo), capture_output=True, text=True)
-    return r.stdout if r.returncode == 0 else ""
+def snapshot_tree_hashes(repo: Path, max_files: int = 2000) -> dict[str, str]:
+    """Hash working-tree files so read-only checks catch re-edits of already-modified or ignored files."""
+    hashes: dict[str, str] = {}
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(repo):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_HASH_DIRS)
+        for fn in sorted(filenames):
+            fp = Path(dirpath) / fn
+            if fp.is_symlink():
+                hashes[str(fp.relative_to(repo))] = f"symlink:{os.readlink(fp)}"
+                continue
+            try:
+                h = hashlib.sha256(fp.read_bytes()).hexdigest()
+            except OSError:
+                h = "unreadable"
+            hashes[str(fp.relative_to(repo))] = h
+            count += 1
+            if count >= max_files:
+                return hashes
+    return hashes
 
 
-def build_command(agent_cfg: dict, binary: str, prompt: str, readonly: bool, model: str = "") -> list[str]:
+def build_command(agent_cfg: dict, binary: str, readonly: bool, model: str = "") -> list[str]:
+    """Construct CLI invocation reading prompt from stdin (safe on all platforms)."""
     kind = agent_cfg.get("kind", "generic")
     if kind == "codex":
         cmd = [binary, "exec", "--skip-git-repo-check"]
-        if readonly:
-            cmd.extend(["--sandbox", "read-only"])
+        cmd.extend(["--sandbox", "read-only" if readonly else "workspace-write"])
         if model:
             cmd.extend(["--model", model])
-        cmd.append(prompt)
+        cmd.append("-")  # Read prompt from stdin
         return cmd
     if kind == "claude":
         cmd = [binary, "-p"]
@@ -76,17 +96,18 @@ def build_command(agent_cfg: dict, binary: str, prompt: str, readonly: bool, mod
             cmd.extend(["--model", model])
         if readonly:
             cmd.extend(["--tools", "Read,Grep,Glob"])
-        cmd.extend(["--", prompt])
+        else:
+            cmd.extend(["--permission-mode", "acceptEdits"])
         return cmd
     if kind == "gemini":
         cmd = [binary]
         if model:
             cmd.extend(["-m", model])
-        cmd.extend(["-p", prompt])
+        if not readonly:
+            cmd.append("--yolo")
         return cmd
-    # Custom user-defined template: args list with "{prompt}" placeholder
-    raw_args = agent_cfg.get("args", ["{prompt}"])
-    return [binary] + [a.replace("{prompt}", prompt).replace("{model}", model) for a in raw_args]
+    raw_args = agent_cfg.get("args", [])
+    return [binary] + [a.replace("{model}", model) for a in raw_args if "{prompt}" not in a]
 
 
 def parse_card(card_path: Path) -> dict:
@@ -102,7 +123,7 @@ def parse_card(card_path: Path) -> dict:
     for line in fm.splitlines():
         m_in = re.match(r"^write_scope\s*:\s*\[(.*?)\]", line)
         if m_in:
-            scopes.extend(x.strip().strip("'\"") for x in m_in.group(1).split(",") if x.strip())
+            scopes.extend(x.strip().strip("'\"").rstrip("/") for x in m_in.group(1).split(",") if x.strip())
             in_scope = False
             continue
         if re.match(r"^write_scope\s*:", line):
@@ -111,7 +132,7 @@ def parse_card(card_path: Path) -> dict:
         if in_scope:
             m_it = re.match(r"^\s+-\s+(.+)", line)
             if m_it:
-                scopes.append(re.sub(r"\s+#.*$", "", m_it.group(1)).strip().strip("'\""))
+                scopes.append(re.sub(r"\s+#.*$", "", m_it.group(1)).strip().strip("'\"").rstrip("/"))
                 continue
             elif line.strip() and not line.startswith(" "):
                 in_scope = False
@@ -122,6 +143,42 @@ def parse_card(card_path: Path) -> dict:
     return meta
 
 
+def path_in_scopes(rel_path: str, scopes: list[str]) -> bool:
+    if not scopes:
+        return True
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    if norm.startswith("tasks/") or norm.startswith("handoff/"):
+        return True
+    for s in scopes:
+        sn = s.replace("\\", "/").lstrip("./").rstrip("/")
+        if norm == sn or norm.startswith(sn + "/"):
+            return True
+    return False
+
+
+def get_registered_worktrees(repo: Path) -> dict[Path, str]:
+    r = subprocess.run(
+        ["git", "worktree", "list", "--porcelain"],
+        cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if r.returncode != 0:
+        return {}
+    wts: dict[Path, str] = {}
+    cur_wt: Path | None = None
+    cur_br = ""
+    for line in r.stdout.splitlines() + [""]:
+        if line.startswith("worktree "):
+            cur_wt = Path(line[len("worktree "):].strip()).resolve()
+            cur_br = ""
+        elif line.startswith("branch refs/heads/"):
+            cur_br = line[len("branch refs/heads/"):].strip()
+        elif line == "" and cur_wt is not None:
+            wts[cur_wt] = cur_br
+            cur_wt = None
+            cur_br = ""
+    return wts
+
+
 def invoke_agent(
     agent_id: str,
     cwd: Path,
@@ -129,10 +186,10 @@ def invoke_agent(
     readonly: bool,
     timeout: int,
     model: str = "",
-    command_override: str = "",
 ) -> dict:
-    if command_override:
-        cmd = [sys.executable, "-c", command_override, prompt]
+    test_override = os.environ.get("REPOKEEL_TEST_DISPATCH_CMD", "")
+    if test_override:
+        cmd = [sys.executable, "-c", test_override]
     else:
         agents = load_agents()
         if agent_id not in agents:
@@ -140,29 +197,38 @@ def invoke_agent(
         binary = find_binary(agents[agent_id])
         if not binary:
             raise RuntimeError(f"Agent CLI '{agent_id}' is not installed or not found in PATH.")
-        cmd = build_command(agents[agent_id], binary, prompt, readonly=readonly, model=model)
+        if os.name == "nt" and binary.lower().endswith((".cmd", ".bat")):
+            raise RuntimeError(f"Refusing direct Windows batch wrapper '{binary}'; configure node entrypoint in agents.json.")
+        cmd = build_command(agents[agent_id], binary, readonly=readonly, model=model)
 
-    before_st = snapshot_git_status(cwd) if readonly else ""
+    before_hashes = snapshot_tree_hashes(cwd) if readonly else {}
     try:
         proc = subprocess.run(
             cmd,
             cwd=str(cwd),
+            input=prompt,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"Agent '{agent_id}' timed out after {timeout}s.") from exc
 
-    after_st = snapshot_git_status(cwd) if readonly else ""
-    mutated = readonly and (before_st != after_st)
+    mutated_files: list[str] = []
+    if readonly:
+        after_hashes = snapshot_tree_hashes(cwd)
+        all_keys = set(before_hashes) | set(after_hashes)
+        mutated_files = sorted(k for k in all_keys if before_hashes.get(k) != after_hashes.get(k))
 
     return {
-        "ok": proc.returncode == 0 and not mutated,
+        "ok": proc.returncode == 0 and len(mutated_files) == 0,
         "agent": agent_id,
         "cwd": str(cwd),
         "returncode": proc.returncode,
-        "readonly_violation": mutated,
+        "readonly_violation": len(mutated_files) > 0,
+        "mutated_files": mutated_files[:20],
         "stdout": proc.stdout.strip(),
         "stderr": proc.stderr.strip()[:1000] if proc.returncode != 0 else "",
     }
@@ -191,7 +257,7 @@ def cmd_ask(args: argparse.Namespace) -> dict:
     )
     if args.dry_run:
         return {"ok": True, "action": "ask", "dry_run": True, "to": args.to, "prompt": prompt}
-    res = invoke_agent(args.to, repo, prompt, readonly=True, timeout=args.timeout, model=args.model, command_override=args.command_override)
+    res = invoke_agent(args.to, repo, prompt, readonly=True, timeout=args.timeout, model=args.model)
     res["action"] = "ask"
     return res
 
@@ -199,29 +265,58 @@ def cmd_ask(args: argparse.Namespace) -> dict:
 def cmd_work(args: argparse.Namespace) -> dict:
     repo = Path(args.repo).resolve()
     card_path = (repo / args.card).resolve()
+    try:
+        rel_card = card_path.relative_to(repo).as_posix()
+    except ValueError as exc:
+        raise RuntimeError(f"Task card must reside inside repo: {card_path}") from exc
     if not card_path.is_file():
         raise FileNotFoundError(f"Task card not found: {card_path}")
+
     card = parse_card(card_path)
-    tid = str(card.get("id") or card_path.stem)
-    scopes = card.get("scopes") or []
+    tid = validate_task_id(str(card.get("id") or ""))
+    cur_status = str(card.get("status") or "todo")
+    cur_owner = str(card.get("owner") or "")
+    if cur_status in ("review", "blocked", "done"):
+        raise RuntimeError(f"Task {tid} is frozen/closed in status '{cur_status}'; cannot dispatch.")
+    if cur_owner and cur_owner != args.to and not cur_owner.startswith(args.to + "#"):
+        raise RuntimeError(f"Task {tid} is already owned by '{cur_owner}'; refusing dispatch to '{args.to}'.")
+
+    # Auto-claim if unclaimed (unless --dry-run)
+    claimed = False
+    if not cur_owner and not args.dry_run:
+        r_claim = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "claim.py"), "claim", str(repo), rel_card, "--agent", args.to],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        if r_claim.returncode != 0:
+            raise RuntimeError(f"Auto-claim failed before dispatch: {r_claim.stdout.strip() or r_claim.stderr.strip()}")
+        claimed = True
+
+    scopes = [str(s) for s in (card.get("scopes") or [])]
     scope_str = ", ".join(scopes) if scopes else "（按任务卡约定）"
 
     work_dir = repo
     worktree_created = False
     if args.worktree:
-        wt_path = repo / ".worktrees" / tid
+        wt_root = (repo / ".worktrees").resolve()
+        wt_path = (wt_root / tid).resolve()
+        if not wt_path.is_relative_to(wt_root):
+            raise RuntimeError(f"Invalid worktree target outside .worktrees/: {wt_path}")
         branch = f"agent/{args.to}/{tid}"
-        if not wt_path.exists() and not args.dry_run:
-            wt_path.parent.mkdir(parents=True, exist_ok=True)
+        registered = get_registered_worktrees(repo)
+        if wt_path.exists():
+            if wt_path not in registered:
+                raise RuntimeError(f"Existing path '{wt_path}' is NOT a registered git worktree of this repo.")
+        elif not args.dry_run:
+            wt_root.mkdir(parents=True, exist_ok=True)
             r_wt = subprocess.run(
                 ["git", "worktree", "add", str(wt_path), "-b", branch],
-                cwd=str(repo), capture_output=True, text=True
+                cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
             if r_wt.returncode != 0:
-                # Branch may already exist; attach existing branch
                 r_wt2 = subprocess.run(
                     ["git", "worktree", "add", str(wt_path), branch],
-                    cwd=str(repo), capture_output=True, text=True
+                    cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace",
                 )
                 if r_wt2.returncode != 0:
                     raise RuntimeError(f"Failed to create worktree {wt_path}: {r_wt2.stderr.strip()}")
@@ -247,46 +342,98 @@ def cmd_work(args: argparse.Namespace) -> dict:
             "work_dir": str(work_dir),
             "prompt": prompt,
         }
-    res = invoke_agent(args.to, work_dir, prompt, readonly=False, timeout=args.timeout, model=args.model, command_override=args.command_override)
+
+    res = invoke_agent(args.to, work_dir, prompt, readonly=False, timeout=args.timeout, model=args.model)
+    # Post-check write_scope boundary violations
+    scope_violations: list[str] = []
+    if scopes:
+        r_st = subprocess.run(
+            ["git", "status", "--porcelain", "-uall"],
+            cwd=str(work_dir), capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        if r_st.returncode == 0:
+            for line in r_st.stdout.splitlines():
+                if len(line) > 3:
+                    fpath = line[3:].strip().split(" -> ")[-1].strip('"')
+                    if not path_in_scopes(fpath, scopes):
+                        scope_violations.append(fpath)
     res["action"] = "work"
     res["task_id"] = tid
+    res["auto_claimed"] = claimed
     res["worktree_created"] = worktree_created
+    res["scope_violations"] = scope_violations
+    if scope_violations:
+        res["ok"] = False
     return res
 
 
 def cmd_review(args: argparse.Namespace) -> dict:
     repo = Path(args.repo).resolve()
-    diff_cmd = ["git", "diff", args.base] if args.base else ["git", "diff"]
-    r_diff = subprocess.run(diff_cmd, cwd=str(repo), capture_output=True, text=True)
-    diff_txt = r_diff.stdout.strip()
-    if not diff_txt:
-        r_cached = subprocess.run(["git", "diff", "--cached"], cwd=str(repo), capture_output=True, text=True)
-        diff_txt = r_cached.stdout.strip()
+    if args.base:
+        r_chk = subprocess.run(["git", "rev-parse", "--verify", args.base], cwd=str(repo), capture_output=True, text=True)
+        if r_chk.returncode != 0:
+            raise RuntimeError(f"Invalid --base git ref '{args.base}'.")
+        diff_cmd = ["git", "diff", args.base]
+    else:
+        has_head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=str(repo), capture_output=True).returncode == 0
+        diff_cmd = ["git", "diff", "HEAD"] if has_head else ["git", "diff"]
+
+    r_diff = subprocess.run(diff_cmd, cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace")
+    diff_txt = r_diff.stdout.rstrip("\n")
+    truncated = False
     if len(diff_txt) > 24000:
         diff_txt = diff_txt[:24000] + "\n... [diff truncated at 24KB] ..."
+        truncated = True
+
+    # Include untracked file list so new modules are never silently skipped
+    r_untracked = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard"],
+        cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    untracked_files = [l.strip() for l in r_untracked.stdout.splitlines() if l.strip()] if r_untracked.returncode == 0 else []
 
     rubric = REVIEW_TEMPLATE.read_text(encoding="utf-8") if REVIEW_TEMPLATE.is_file() else ""
     card_note = ""
     if args.card:
         cp = (repo / args.card).resolve()
+        try:
+            cp.relative_to(repo)
+        except ValueError as exc:
+            raise RuntimeError(f"Task card must reside inside repo: {cp}") from exc
         if cp.is_file():
             card_note = f"\n关联任务卡（{args.card}）：\n{cp.read_text(encoding='utf-8', errors='ignore')[:4000]}\n"
+
+    untracked_block = ""
+    if untracked_files:
+        untracked_block = "\n未跟踪的新建文件（请一并审阅）：\n" + "\n".join(f"- `{u}`" for u in untracked_files[:30]) + "\n"
 
     prompt = (
         "【RepoKeel 独立只读审查】严禁修改任何代码文件、严禁执行 git commit。\n"
         f"工作目录：{repo}\n"
-        f"{card_note}\n"
+        f"{card_note}{untracked_block}\n"
         f"请严格按以下审查规范输出结论：\n{rubric}\n\n"
-        f"待审查 Diff：\n```diff\n{diff_txt or '(no unstaged/staged diff found; inspect working tree as needed)'}\n```\n"
+        f"待审查 Diff：\n```diff\n{diff_txt or '(no tracked diff found; inspect working tree as needed)'}\n```\n"
     )
     if args.dry_run:
-        return {"ok": True, "action": "review", "dry_run": True, "to": args.to, "diff_bytes": len(diff_txt), "prompt": prompt}
-    res = invoke_agent(args.to, repo, prompt, readonly=True, timeout=args.timeout, model=args.model, command_override=args.command_override)
+        return {
+            "ok": True,
+            "action": "review",
+            "dry_run": True,
+            "to": args.to,
+            "diff_bytes": len(diff_txt),
+            "truncated": truncated,
+            "untracked_files": untracked_files,
+            "prompt": prompt,
+        }
+    res = invoke_agent(args.to, repo, prompt, readonly=True, timeout=args.timeout, model=args.model)
     res["action"] = "review"
+    res["truncated"] = truncated
+    res["untracked_files"] = untracked_files
     return res
 
 
 def main() -> int:
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="RepoKeel lightweight multi-agent dispatcher.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -299,7 +446,6 @@ def main() -> int:
     p_ask.add_argument("--model", default="", help="Optional model override")
     p_ask.add_argument("--timeout", type=int, default=180, help="Timeout in seconds")
     p_ask.add_argument("--dry-run", action="store_true", help="Render prompt without executing")
-    p_ask.add_argument("--command-override", default="", help=argparse.SUPPRESS)
 
     p_work = sub.add_parser("work", help="Dispatch a task card to another agent (with optional worktree isolation)")
     p_work.add_argument("repo", help="Repository directory")
@@ -309,7 +455,6 @@ def main() -> int:
     p_work.add_argument("--model", default="", help="Optional model override")
     p_work.add_argument("--timeout", type=int, default=300, help="Timeout in seconds")
     p_work.add_argument("--dry-run", action="store_true", help="Render work brief without executing")
-    p_work.add_argument("--command-override", default="", help=argparse.SUPPRESS)
 
     p_rev = sub.add_parser("review", help="Run an independent read-only review with REVIEW.md rubric")
     p_rev.add_argument("repo", nargs="?", default=".", help="Repository directory")
@@ -319,7 +464,6 @@ def main() -> int:
     p_rev.add_argument("--model", default="", help="Optional model override")
     p_rev.add_argument("--timeout", type=int, default=180, help="Timeout in seconds")
     p_rev.add_argument("--dry-run", action="store_true", help="Render review brief without executing")
-    p_rev.add_argument("--command-override", default="", help=argparse.SUPPRESS)
 
     args = parser.parse_args()
     try:

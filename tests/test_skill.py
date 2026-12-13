@@ -23,12 +23,15 @@ from detect import CURRENT_VERSION, probe_symlink  # noqa: E402
 
 def run_script(name: str, *args: str, env_extra: dict[str, str] | None = None) -> tuple[int, dict]:
     env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
     if env_extra:
         env.update(env_extra)
     proc = subprocess.run(
         [PYTHON, str(SCRIPTS_DIR / name), *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         env=env,
     )
     out = proc.stdout.strip()
@@ -472,6 +475,17 @@ class TestRepoKeel(unittest.TestCase):
             subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
             subprocess.run(["git", "worktree", "add", ".worktrees/T001", "-b", "agent/codex/T001"], cwd=str(p), check=True)
 
+            # Brand-new active worktree with no commits yet must NOT be flagged as leftover
+            rc_active, v_active = run_script("validate.py", str(p), "--strict")
+            self.assertEqual(rc_active, 0, v_active)
+
+            # Commit on task branch and merge into main (leaving worktree behind) -> must flag!
+            wt = p / ".worktrees" / "T001"
+            (wt / "feature.txt").write_text("done\n", encoding="utf-8")
+            subprocess.run(["git", "add", "feature.txt"], cwd=str(wt), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "feat"], cwd=str(wt), check=True)
+            subprocess.run(["git", "merge", "--no-ff", "-q", "agent/codex/T001", "-m", "merge T001"], cwd=str(p), check=True)
+
             rc_w, vw = run_script("validate.py", str(p))
             self.assertEqual(rc_w, 0)
             self.assertTrue(any("Merged worktrees" in w for w in vw["warnings"]))
@@ -487,7 +501,9 @@ class TestRepoKeel(unittest.TestCase):
         # 1. Collect all --flags from each script's --help
         script_flags: dict[str, set[str]] = {}
         for py in SCRIPTS_DIR.glob("*.py"):
-            help_txt = subprocess.check_output([PYTHON, str(py), "--help"], text=True)
+            if py.name.startswith("_"):
+                continue
+            help_txt = subprocess.check_output([PYTHON, str(py), "--help"], text=True, encoding="utf-8", errors="replace")
             flags = set(re.findall(r"--[a-z][a-z0-9-]+", help_txt))
             # Also collect subcommand --help flags
             for sub in ("claim", "renew", "status", "release", "resume", "handoff", "scan", "ask", "work", "review"):
@@ -530,15 +546,26 @@ class TestRepoKeel(unittest.TestCase):
             p = Path(td) / "sess-repo"
             p.mkdir()
             init_git(p)
+            (p / "foo.py").write_text("v1\n", encoding="utf-8")
             run_script("bootstrap.py", str(p), "--tier", "parallel", "--tasks", "T001:登录模块:src/auth/")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+            (p / "foo.py").write_text("v2\n", encoding="utf-8")  # produces " M foo.py"
             ho_before = (p / "HANDOFF.md").read_text(encoding="utf-8")
 
-            # Resume is read-only
+            # Resume parses stage/lead/tier accurately and preserves leading space in porcelain
             rc_r, res_r = run_script("session.py", "resume", str(p), "--agent", "codex")
             self.assertEqual(rc_r, 0, res_r)
             self.assertEqual(len(res_r["active_tasks"]), 1)
+            self.assertTrue(res_r["handoff"]["stage"], "stage must not be empty")
+            self.assertTrue(res_r["handoff"]["lead"], "lead must not be empty")
+            self.assertEqual(res_r["handoff"]["tier"], "Parallel")
 
-            # Worker handoff does NOT touch HANDOFF.md
+            # Reject path-traversal agent names
+            rc_bad, _ = run_script("session.py", "handoff", str(p), "--agent", "../../evil", "--done", "x", "--next", "y")
+            self.assertNotEqual(rc_bad, 0)
+
+            # Worker handoff does NOT touch HANDOFF.md and preserves full filename `foo.py`
             rc_h, res_h = run_script(
                 "session.py", "handoff", str(p),
                 "--agent", "codex", "--done", "完成登录接口", "--next", "补单元测试"
@@ -546,6 +573,8 @@ class TestRepoKeel(unittest.TestCase):
             self.assertEqual(rc_h, 0, res_h)
             self.assertFalse(res_h["handoff_md_updated"])
             self.assertEqual((p / "HANDOFF.md").read_text(encoding="utf-8"), ho_before)
+            log_txt = (p / res_h["log_file"]).read_text(encoding="utf-8")
+            self.assertIn("`foo.py`", log_txt)
 
             # Lead handoff updates HANDOFF.md index
             rc_l, res_l = run_script(
@@ -556,11 +585,12 @@ class TestRepoKeel(unittest.TestCase):
             self.assertTrue(res_l["handoff_md_updated"])
             self.assertIn("Lead 汇总", (p / "HANDOFF.md").read_text(encoding="utf-8"))
 
-    def test_27_dispatch_scan_ask_and_worktree_execution(self) -> None:
+    def test_27_dispatch_scan_ask_hash_and_worktree_scope(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "disp-repo"
             p.mkdir()
             init_git(p)
+            (p / "app.py").write_text("v1\n", encoding="utf-8")
             run_script("bootstrap.py", str(p), "--tier", "parallel", "--tasks", "T001:支付模块:src/pay/")
             subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
             subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
@@ -569,41 +599,90 @@ class TestRepoKeel(unittest.TestCase):
             self.assertEqual(rc_s, 0, res_s)
             self.assertTrue(any(a["id"] == "codex" for a in res_s["agents"]))
 
-            # Read-only ask detects file mutation violation
+            # Already-modified file re-edited during read-only ask MUST be caught by SHA256 hash check
+            (p / "app.py").write_text("v2\n", encoding="utf-8")
             rc_mut, res_mut = run_script(
                 "dispatch.py", "ask", str(p), "--to", "codex", "--prompt", "hi",
-                "--command-override", "import pathlib; pathlib.Path('dirty.txt').write_text('oops')"
+                env_extra={"REPOKEEL_TEST_DISPATCH_CMD": "import pathlib; pathlib.Path('app.py').write_text('v3\\n')"},
             )
             self.assertNotEqual(rc_mut, 0)
             self.assertTrue(res_mut["readonly_violation"])
-            (p / "dirty.txt").unlink()
+            self.assertIn("app.py", res_mut["mutated_files"])
+            subprocess.run(["git", "checkout", "--", "app.py"], cwd=str(p), check=True)
 
-            # Work with --worktree creates isolated .worktrees/T001 and runs inside it
+            # Work with --worktree auto-claims, creates isolated .worktrees/T001, and checks write_scope
             card = next((p / "tasks").glob("T001-*.md")).relative_to(p)
             rc_w, res_w = run_script(
                 "dispatch.py", "work", str(p), str(card), "--to", "codex", "--worktree",
-                "--command-override", "import os, sys; print('CWD=' + os.getcwd())"
+                env_extra={"REPOKEEL_TEST_DISPATCH_CMD": "import os, pathlib; pathlib.Path('src/pay').mkdir(parents=True, exist_ok=True); pathlib.Path('src/pay/ok.py').write_text('ok'); print('CWD=' + os.getcwd())"},
             )
             self.assertEqual(rc_w, 0, res_w)
+            self.assertTrue(res_w["auto_claimed"])
             self.assertTrue(res_w["worktree_created"])
+            self.assertEqual(res_w["scope_violations"], [])
             self.assertIn(".worktrees", res_w["stdout"])
 
-    def test_28_dispatch_review_includes_diff_and_rubric(self) -> None:
+            # Out-of-scope edit inside worktree must be flagged as failure
+            rc_oob, res_oob = run_script(
+                "dispatch.py", "work", str(p), str(card), "--to", "codex", "--worktree",
+                env_extra={"REPOKEEL_TEST_DISPATCH_CMD": "import pathlib; pathlib.Path('outside.txt').write_text('bad')"},
+            )
+            self.assertNotEqual(rc_oob, 0)
+            self.assertIn("outside.txt", res_oob["scope_violations"])
+
+    def test_28_dispatch_review_includes_staged_unstaged_untracked_and_rubric(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "rev-repo"
             p.mkdir()
             init_git(p)
-            (p / "app.py").write_text("print('v1')\n", encoding="utf-8")
+            (p / "a.py").write_text("a1\n", encoding="utf-8")
+            (p / "b.py").write_text("b1\n", encoding="utf-8")
             subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
             subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
-            (p / "app.py").write_text("print('v2')\n", encoding="utf-8")
+
+            # Mix staged (a.py), unstaged (b.py), and untracked (c.py)
+            (p / "a.py").write_text("a2_staged\n", encoding="utf-8")
+            subprocess.run(["git", "add", "a.py"], cwd=str(p), check=True)
+            (p / "b.py").write_text("b2_unstaged\n", encoding="utf-8")
+            (p / "c.py").write_text("c_untracked\n", encoding="utf-8")
 
             rc, res = run_script(
                 "dispatch.py", "review", str(p), "--to", "claude",
-                "--command-override", "import sys; print('LEN=' + str(len(sys.argv[1]))); assert 'REVIEW.md' in sys.argv[1] and \"print('v2')\" in sys.argv[1]"
+                env_extra={"REPOKEEL_TEST_DISPATCH_CMD": "import sys; t=sys.stdin.read(); assert 'REVIEW.md' in t and 'a2_staged' in t and 'b2_unstaged' in t and 'c.py' in t; print('OK')"},
             )
             self.assertEqual(rc, 0, res)
             self.assertFalse(res["readonly_violation"])
+            self.assertIn("c.py", res["untracked_files"])
+
+    def test_29_dispatch_build_command_permissions(self) -> None:
+        import dispatch as disp
+        codex_ro = disp.build_command({"kind": "codex"}, "/bin/codex", readonly=True)
+        codex_rw = disp.build_command({"kind": "codex"}, "/bin/codex", readonly=False)
+        self.assertIn("read-only", codex_ro)
+        self.assertIn("workspace-write", codex_rw)
+        self.assertEqual(codex_rw[-1], "-")
+
+        claude_ro = disp.build_command({"kind": "claude"}, "/bin/claude", readonly=True)
+        claude_rw = disp.build_command({"kind": "claude"}, "/bin/claude", readonly=False)
+        self.assertIn("--tools", claude_ro)
+        self.assertIn("--permission-mode", claude_rw)
+        self.assertIn("acceptEdits", claude_rw)
+
+    def test_30_dispatch_blocks_bad_task_id_and_invalid_base(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "sec-disp"
+            p.mkdir()
+            init_git(p)
+            (p / "tasks").mkdir()
+            bad_card = p / "tasks" / "evil.md"
+            bad_card.write_text("---\nid: ../../escape\ntitle: bad\nstatus: todo\n---\nbody\n", encoding="utf-8")
+            rc_bad, res_bad = run_script("dispatch.py", "work", str(p), "tasks/evil.md", "--to", "codex", "--worktree", "--dry-run")
+            self.assertNotEqual(rc_bad, 0)
+            self.assertIn("Invalid task ID", res_bad["error"])
+
+            rc_ref, res_ref = run_script("dispatch.py", "review", str(p), "--to", "claude", "--base", "nonexistent-ref", "--dry-run")
+            self.assertNotEqual(rc_ref, 0)
+            self.assertIn("Invalid --base", res_ref["error"])
 
 
 if __name__ == "__main__":

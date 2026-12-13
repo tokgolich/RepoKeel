@@ -22,7 +22,12 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+from _common import ensure_utf8_stdio, infer_coord_ref  # noqa: E402
 
 SKIP_WALK_DIRS = {"node_modules", "target", ".git", ".worktrees", "dist", "build", "__pycache__", ".venv", "venv"}
 
@@ -78,9 +83,11 @@ def parse_write_scopes(task_file: Path) -> tuple[str, str, list[str]]:
 
 
 def scopes_overlap(a: str, b: str) -> bool:
-    if a == b:
+    na = a.replace("\\", "/").lstrip("./").rstrip("/")
+    nb = b.replace("\\", "/").lstrip("./").rstrip("/")
+    if na == nb:
         return True
-    return a.startswith(b + "/") or b.startswith(a + "/")
+    return na.startswith(nb + "/") or nb.startswith(na + "/")
 
 
 def collect_sample_sources(root: Path, limit: int = 12) -> list[str]:
@@ -137,17 +144,15 @@ def check_append_only_logs(root: Path, since_ref: str = "") -> list[str]:
     return list(dict.fromkeys(violations))
 
 
-def check_merged_worktrees(root: Path) -> list[str]:
-    r = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=str(root), capture_output=True, text=True)
+def check_merged_worktrees(root: Path, done_task_ids: set[str]) -> list[str]:
+    r = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode != 0:
         return []
-    coord = None
-    for cand in ("main", "master"):
-        if subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{cand}"], cwd=str(root)).returncode == 0:
-            coord = cand
-            break
+    coord = infer_coord_ref(root)
     if not coord:
         return []
+    r_csha = subprocess.run(["git", "rev-parse", coord], cwd=str(root), capture_output=True, text=True)
+    coord_sha = r_csha.stdout.strip() if r_csha.returncode == 0 else ""
 
     leftovers: list[str] = []
     cur_wt = None
@@ -161,11 +166,15 @@ def check_merged_worktrees(root: Path) -> list[str]:
         elif line == "":
             if cur_wt and cur_branch and "/.worktrees/" in cur_wt.replace("\\", "/"):
                 if cur_branch != coord:
+                    wt_tid = Path(cur_wt).name
+                    r_bsha = subprocess.run(["git", "rev-parse", cur_branch], cwd=str(root), capture_output=True, text=True)
+                    branch_sha = r_bsha.stdout.strip() if r_bsha.returncode == 0 else ""
                     anc = subprocess.run(
                         ["git", "merge-base", "--is-ancestor", cur_branch, coord],
                         cwd=str(root), capture_output=True
                     )
-                    if anc.returncode == 0:
+                    # Only flag as leftover if task is marked done OR branch is strictly behind coord (merged into a newer main)
+                    if anc.returncode == 0 and (wt_tid in done_task_ids or (branch_sha and coord_sha and branch_sha != coord_sha)):
                         leftovers.append(f"{cur_wt} ({cur_branch})")
             cur_wt = None
             cur_branch = None
@@ -265,7 +274,13 @@ def validate_workspace(root: Path, strict: bool = False, since_ref: str = "") ->
         if log_deletions:
             errors.append(f"Append-only handoff/ log has deleted lines: {log_deletions}")
 
-        leftover_wt = check_merged_worktrees(root)
+        done_ids: set[str] = set()
+        if (root / "tasks").is_dir():
+            for tf in (root / "tasks").glob("T*.md"):
+                tid, st, _ = parse_write_scopes(tf)
+                if st == "done":
+                    done_ids.add(tid)
+        leftover_wt = check_merged_worktrees(root, done_ids)
         checks["merged_worktrees"] = leftover_wt
         if leftover_wt:
             msg = f"Merged worktrees not cleaned up: {leftover_wt}"
@@ -310,6 +325,7 @@ def validate_workspace(root: Path, strict: bool = False, since_ref: str = "") ->
 
 
 def main() -> int:
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Validate RepoKeel workspace governance skeleton.")
     parser.add_argument("target_dir", nargs="?", default=".", help="Target project directory")
     parser.add_argument("--strict", action="store_true", help="Promote governance warnings to errors (for CI)")

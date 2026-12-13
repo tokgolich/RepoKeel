@@ -27,6 +27,10 @@ import tempfile
 import time
 from pathlib import Path
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+from _common import ensure_utf8_stdio  # noqa: E402
+
 VALID_STATUSES = {"todo", "claimed", "in-progress", "review", "blocked", "done"}
 ALLOWED_TRANSITIONS = {
     "todo": {"claimed", "blocked"},
@@ -200,6 +204,7 @@ def atomic_commit_single_file(repo: Path, rel_path: str, identity: str, agent_ty
 
 
 def main() -> int:
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Atomic task card claim/renew/status/release tool.")
     parser.add_argument("action", choices=["claim", "renew", "status", "release"])
     parser.add_argument("repo", help="Repository or project directory")

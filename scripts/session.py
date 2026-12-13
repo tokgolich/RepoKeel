@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Session resume (read-only) & append-only handoff helper for RepoKeel (v2.2.0).
+"""Session resume (read-only) & append-only handoff helper for RepoKeel (v2.2.1).
 
 - `resume`: Strictly read-only. Summarizes HANDOFF.md, recent logs, claimed tasks,
   git status, and active worktrees so any AI agent can pick up seamlessly.
-- `handoff`: Appends a structured session entry to handoff/YYYY-MM-DD-<agent>.md.
+- `handoff`: Appends a structured session entry to handoff/YYYY-MM-DD-<agent>.md
+  with symlink-escape and agent-name validation.
   NEVER modifies HANDOFF.md unless `--as-lead` is explicitly passed.
 """
 
@@ -17,22 +18,36 @@ import subprocess
 import sys
 from pathlib import Path
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+from _common import assert_safe_write_path, ensure_utf8_stdio, validate_agent_name  # noqa: E402
 
-def run_git(cwd: Path, *args: str) -> tuple[int, str]:
+
+def run_git(cwd: Path, *args: str, strip_output: bool = True) -> tuple[int, str]:
     try:
-        r = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, timeout=5)
-        return r.returncode, r.stdout.strip()
+        r = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+        )
+        out = r.stdout.strip() if strip_output else r.stdout.rstrip("\r\n")
+        return r.returncode, out
     except Exception:
         return 1, ""
+
+
+def owner_matches(owner: str, agent: str) -> bool:
+    if not owner or not agent:
+        return False
+    return owner == agent or owner.startswith(agent + "#")
 
 
 def parse_handoff_summary(handoff_path: Path) -> dict:
     if not handoff_path.is_file():
         return {"exists": False}
     txt = handoff_path.read_text(encoding="utf-8", errors="ignore")
-    stage = re.search(r"当前阶段[：:]\*\*?\s*(.+)", txt)
-    lead = re.search(r"当前\s*Lead[：:]\*\*?\s*(.+)", txt)
-    tier = re.search(r"治理等级[：:]\*\*?\s*(.+)", txt)
+    stage = re.search(r"当前阶段\**[：:]\**\s*(.+)", txt)
+    lead = re.search(r"当前\s*Lead\**[：:]\**\s*(.+)", txt)
+    tier = re.search(r"治理等级\**[：:]\**\s*(.+)", txt)
 
     decisions: list[str] = []
     in_dec = False
@@ -72,14 +87,14 @@ def parse_tasks(root: Path, agent: str = "") -> list[dict]:
                 k, v = line.split(":", 1)
                 meta[k.strip()] = re.sub(r"\s+#.*$", "", v).strip().strip("'\"")
         item = {
-            "file": str(tf.relative_to(root)),
+            "file": tf.relative_to(root).as_posix(),
             "id": meta.get("id", tf.stem),
             "title": meta.get("title", ""),
             "status": meta.get("status", "todo"),
             "owner": meta.get("owner", ""),
             "lease_until": meta.get("lease_until", ""),
         }
-        if agent and item["owner"] and not item["owner"].startswith(agent):
+        if agent and item["owner"] and not owner_matches(item["owner"], agent):
             item["owned_by_other"] = True
         result.append(item)
     return result
@@ -98,7 +113,7 @@ def recent_logs(root: Path, limit: int = 3) -> list[dict]:
     for p in logs:
         lines = [l.strip() for l in p.read_text(encoding="utf-8", errors="ignore").splitlines() if l.strip()]
         items.append({
-            "file": str(p.relative_to(root)),
+            "file": p.relative_to(root).as_posix(),
             "tail_preview": lines[-6:] if lines else [],
         })
     return items
@@ -116,7 +131,8 @@ def cmd_resume(args: argparse.Namespace) -> dict:
     worktrees: list[str] = []
     if is_git:
         _, branch = run_git(root, "symbolic-ref", "--short", "HEAD")
-        _, st = run_git(root, "status", "--porcelain")
+        # Preserve leading space in porcelain lines like " M foo.py"
+        _, st = run_git(root, "status", "--porcelain", strip_output=False)
         dirty_files = [l for l in st.splitlines() if l.strip()]
         _, wt = run_git(root, "worktree", "list")
         worktrees = [l for l in wt.splitlines() if l.strip()]
@@ -124,7 +140,7 @@ def cmd_resume(args: argparse.Namespace) -> dict:
     handoff_info = parse_handoff_summary(root / "HANDOFF.md")
     tasks = parse_tasks(root, agent=args.agent)
     active_tasks = [t for t in tasks if t["status"] not in ("done",)]
-    my_tasks = [t for t in active_tasks if args.agent and t["owner"].startswith(args.agent)] if args.agent else []
+    my_tasks = [t for t in active_tasks if owner_matches(t["owner"], args.agent)] if args.agent else []
 
     next_hint = "查看 HANDOFF.md 与未完成任务卡，选择或续跑下一步任务。"
     if my_tasks:
@@ -149,9 +165,10 @@ def cmd_resume(args: argparse.Namespace) -> dict:
     }
 
 
-def update_handoff_index_as_lead(handoff_path: Path, index_line: str) -> bool:
+def update_handoff_index_as_lead(root: Path, handoff_path: Path, index_line: str) -> bool:
     if not handoff_path.is_file():
         return False
+    assert_safe_write_path(root, handoff_path)
     lines = handoff_path.read_text(encoding="utf-8").splitlines()
     out: list[str] = []
     in_sec = False
@@ -196,18 +213,21 @@ def cmd_handoff(args: argparse.Namespace) -> dict:
     root = Path(args.repo).resolve()
     if not root.exists():
         raise FileNotFoundError(f"Repository not found: {root}")
+    agent = validate_agent_name(args.agent)
 
     today = datetime.date.today().isoformat()
     now_hm = datetime.datetime.now().strftime("%H:%M")
     hdir = root / "handoff"
+    assert_safe_write_path(root, hdir)
     hdir.mkdir(parents=True, exist_ok=True)
-    log_path = hdir / f"{today}-{args.agent}.md"
+    log_path = hdir / f"{today}-{agent}.md"
+    assert_safe_write_path(root, log_path)
 
     changed = args.files
     if not changed:
-        rc, st = run_git(root, "status", "--porcelain")
+        rc, st = run_git(root, "status", "--porcelain", strip_output=False)
         if rc == 0 and st:
-            changed = ", ".join(f"`{l[3:].strip()}`" for l in st.splitlines()[:8])
+            changed = ", ".join(f"`{l[3:].strip()}`" for l in st.splitlines()[:8] if len(l) > 3)
         else:
             changed = "（无未提交改动）"
 
@@ -226,15 +246,15 @@ def cmd_handoff(args: argparse.Namespace) -> dict:
         with log_path.open("a", encoding="utf-8") as f:
             f.write(entry)
     else:
-        log_path.write_text(f"# {today}｜{args.agent} 交接日志\n" + entry, encoding="utf-8")
+        log_path.write_text(f"# {today}｜{agent} 交接日志\n" + entry, encoding="utf-8")
 
-    rel_log = str(log_path.relative_to(root))
+    rel_log = log_path.relative_to(root).as_posix()
     summary_one = args.done.replace("\n", " ")[:60]
-    index_line = f"- {today}｜{args.agent}｜{summary_one} → `{rel_log}`"
+    index_line = f"- {today}｜{agent}｜{summary_one} → `{rel_log}`"
 
     handoff_updated = False
     if args.as_lead:
-        handoff_updated = update_handoff_index_as_lead(root / "HANDOFF.md", index_line)
+        handoff_updated = update_handoff_index_as_lead(root, root / "HANDOFF.md", index_line)
 
     return {
         "ok": True,
@@ -246,6 +266,7 @@ def cmd_handoff(args: argparse.Namespace) -> dict:
 
 
 def main() -> int:
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="RepoKeel session resume & append-only handoff helper.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 

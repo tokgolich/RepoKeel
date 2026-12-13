@@ -27,6 +27,7 @@ SKILL_DIR = SCRIPT_DIR.parent
 TEMPLATES_DIR = SKILL_DIR / "templates"
 
 sys.path.insert(0, str(SCRIPT_DIR))
+from _common import ensure_utf8_stdio  # noqa: E402
 from detect import CURRENT_VERSION, detect_workspace  # noqa: E402
 
 PROFILE_REDLINES = {
@@ -398,8 +399,17 @@ def run_bootstrap(args: argparse.Namespace) -> dict:
     # 9. .gitignore & OSS exclude handling
     # In OSS exclude mode, keep public .gitignore untouched and write ALL local ignores to .git/info/exclude
     if oss_exclude:
-        git_dir = Path(info["git_root"]) / ".git"
-        exclude_path = git_dir / "info" / "exclude"
+        r_exc = subprocess.run(
+            ["git", "rev-parse", "--git-path", "info/exclude"],
+            cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        if r_exc.returncode == 0 and r_exc.stdout.strip():
+            ep = Path(r_exc.stdout.strip())
+            exclude_path = ep if ep.is_absolute() else (root / ep).resolve()
+            git_dir = exclude_path.parent.parent
+        else:
+            git_dir = Path(info["git_root"]) / ".git"
+            exclude_path = git_dir / "info" / "exclude"
         oss_snippet = (TEMPLATES_DIR / "oss-exclude.snippet").read_text(encoding="utf-8")
         append_unique_lines(root, exclude_path, oss_snippet, args.dry_run, actions, allow_git_dir=git_dir)
     else:
@@ -469,6 +479,7 @@ def run_bootstrap(args: argparse.Namespace) -> dict:
 
 
 def main() -> int:
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Bootstrap or upgrade workspace governance skeleton.")
     parser.add_argument("target_dir", nargs="?", default=".", help="Target project directory")
     parser.add_argument("--name", default="", help="Project name")

@@ -18,8 +18,12 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+from _common import ensure_utf8_stdio  # noqa: E402
+
 CURRENT_VERSION = "2026-12-13"
-SKILL_VERSION = "2.2.0"
+SKILL_VERSION = "2.2.1"
 
 PUBLIC_GIT_HOSTS = {
     "github.com", "gitlab.com", "gitee.com", "codeberg.org", "bitbucket.org",
@@ -71,15 +75,14 @@ def read_text_safe(path: Path, limit: int = 8192) -> str:
 
 
 def sanitize_remote_url(url: str) -> str:
-    """Strip embedded credentials from https://user:token@host/... URLs."""
+    """Strip embedded credentials, query strings, and fragments from remote URLs."""
     if not url or "://" not in url:
         return url
     try:
         parts = urlsplit(url)
-        if parts.username or parts.password:
-            host = parts.hostname or ""
-            netloc = f"{host}:{parts.port}" if parts.port else host
-            return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+        host = parts.hostname or ""
+        netloc = f"{host}:{parts.port}" if parts.port else host
+        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
     except Exception:
         pass
     return url
@@ -362,6 +365,7 @@ def detect_workspace(target: Path, summary: str = "", include_guide: bool = Fals
 
 
 def main() -> int:
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Read-only workspace detector for RepoKeel.")
     parser.add_argument("target_dir", nargs="?", default=".", help="Target workspace directory")
     parser.add_argument("--summary", default="", help="Optional one-line project summary from user")

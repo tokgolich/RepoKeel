@@ -1,5 +1,16 @@
 # Changelog
 
+## v2.2.1 (2026-12-13)
+- **Dispatch Security & Real CLI Execution (`scripts/dispatch.py`, `scripts/_common.py`)**:
+  - Switched prompt delivery to `stdin` (eliminating Windows `.cmd` truncation/injection risks) and removed hidden `--command-override` flag from the public CLI.
+  - Added explicit write flags in `work` mode (`codex --sandbox workspace-write`, `claude --permission-mode acceptEdits`, `gemini --yolo`).
+  - Enforced strict task ID validation, repo-boundary checks, `git worktree list` verification, automatic pre-work claiming, and post-work `write_scope` violation detection.
+  - Fixed `review` to use `git diff HEAD` + untracked file list + strict `--base` validation, and upgraded read-only verification to SHA256 file tree hashing.
+- **Session & Validation Fixes (`scripts/session.py`, `scripts/validate.py`, `scripts/detect.py`)**:
+  - Fixed `HANDOFF.md` bold-colon regex and `git status --porcelain` leading-space truncation in `session.py`, plus added symlink-escape & agent-name checks.
+  - Fixed `validate.py` false positive on newly created active worktrees and normalized `./` prefixes in `write_scope` overlap checks.
+  - Unified UTF-8 stdio handling across all scripts and expanded GitHub Actions CI to Ubuntu / macOS / Windows × Python 3.10 & 3.11 (30 regression scenarios).
+
 ## v2.2.0 (2026-12-13)
 - **Lightweight Multi-Agent Dispatch (`scripts/dispatch.py` + `agents.json`)**:
   - Native zero-dependency bridge for **Codex CLI**, **Claude Code**, and **Gemini CLI** (user-extensible via `~/.config/repokeel/agents.json`).
