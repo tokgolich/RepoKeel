@@ -2621,25 +2621,50 @@ class TestRepoKeel(unittest.TestCase):
             for cmd, env in calls:
                 self.assertEqual(cmd[:3], ["git", "--no-optional-locks", "--no-replace-objects"], cmd)
                 self.assertEqual((env.get("GIT_NO_LAZY_FETCH"), env.get("GIT_NO_REPLACE_OBJECTS")), ("1", "1"), cmd)
-            # A partial clone on Git < 2.44 is refused before anything is read
-            git_(p, "config", "remote.origin.promisor", "true")
+            # A partial clone is refused, before any object-reading query, unless Git honours GIT_NO_LAZY_FETCH
+            # (2.45+); simulated versions, so the outcome never depends on the host's git
+            refused = ("Partial clone: reading committed files could fetch from the network; use Git 2.45+ "
+                       "(GIT_NO_LAZY_FETCH) or a full clone")
             real_git = rel.git
 
-            def old_git(root_, *args):
-                if args == ("--version",):
-                    return subprocess.CompletedProcess(["git"], 0, "git version 2.39.5\n", "")
-                return real_git(root_, *args)
+            def run_as(version: str, fail_config: bool = False) -> tuple[dict, list]:
+                seen: list = []
 
-            rel.git = old_git
-            try:
-                res3 = rel.check(p.resolve(), "2.3.0")
-            finally:
-                rel.git = real_git
-            self.assertIsNone(res3["commit"])
-            self.assertEqual(res3["version_files"], [])
-            self.assertIn("Partial clone: reading committed files could fetch from the network; use Git 2.44+ "
-                          "(GIT_NO_LAZY_FETCH) or a full clone", res3["errors"])
-            self.assertIsNotNone(rel.check(p.resolve(), "2.3.0")["commit"])  # current git: allowed
+                def fake_git(root_, *args):
+                    seen.append(args)
+                    if args == ("--version",):
+                        return subprocess.CompletedProcess(["git"], 0, f"git version {version}\n", "")
+                    if fail_config and args[:1] == ("config",):
+                        return subprocess.CompletedProcess(["git"], 128, "", "fatal: bad config")
+                    return real_git(root_, *args)
+
+                rel.git = fake_git
+                try:
+                    return rel.check(p.resolve(), "2.3.0"), seen
+                finally:
+                    rel.git = real_git
+
+            def assert_refused(res: dict, seen: list, msg: str) -> None:
+                self.assertIsNone(res["commit"])
+                self.assertEqual(res["version_files"], [])
+                self.assertEqual(res["errors"], [msg])
+                read_queries = [a for a in seen if a and a[0] in ("rev-parse", "ls-tree", "status")
+                                and a[:2] not in (("rev-parse", "--is-inside-work-tree"), ("rev-parse", "--show-toplevel"))]
+                self.assertEqual(read_queries, [], seen)  # nothing after the refusal (no tags, no status)
+
+            for key in ("remote.origin.promisor", "remote.origin.partialclonefilter"):
+                git_(p, "config", key, "true" if key.endswith("promisor") else "blob:none")
+                for version in ("2.39.5", "2.44.0"):
+                    res3, seen3 = run_as(version)
+                    assert_refused(res3, seen3, refused)
+                res4, _ = run_as("2.45.0")
+                self.assertIsNotNone(res4["commit"])
+                self.assertNotIn(refused, res4["errors"])
+                git_(p, "config", "--unset", key)
+            res5, seen5 = run_as("2.39.5", fail_config=True)
+            assert_refused(res5, seen5, "Cannot tell whether this is a partial clone (git config failed); refusing to read objects")
+            res6, _ = run_as("2.39.5")  # not a partial clone: any git version is fine
+            self.assertIsNotNone(res6["commit"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

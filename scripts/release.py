@@ -197,7 +197,7 @@ def load_config(root: Path, commit: str | None) -> tuple[list[dict], str, list[s
 
 
 # Every git call: no optional index refresh, no replacement objects (the pinned commit's real content), and no
-# on-demand fetch of missing objects in a partial clone (no network, no writes to the object store; Git 2.44+)
+# on-demand fetch of missing objects in a partial clone (no network, no writes to the object store; Git 2.45+)
 GIT_ARGS = ["git", "--no-optional-locks", "--no-replace-objects"]
 
 
@@ -213,15 +213,25 @@ def git(root: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
-def lazy_fetch_unsafe(root: Path) -> bool:
-    """A partial clone on Git older than 2.44 could fetch missing objects from the network while reading."""
-    partial = git(root, "config", "--get", "extensions.partialClone").returncode == 0 or bool(
-        git(root, "config", "--get-regexp", r"^remote\..*\.promisor$").stdout.strip()
-    )
-    if not partial:
-        return False
+LAZY_FETCH_SAFE_GIT = (2, 45)  # GIT_NO_LAZY_FETCH is honoured from Git 2.45 on
+
+
+def lazy_fetch_problem(root: Path) -> str | None:
+    """Why reading objects could fetch from the network (partial clone on Git without GIT_NO_LAZY_FETCH), or None.
+
+    Any doubt (a config query that fails, an unreadable git version) counts as a problem.
+    """
+    ext = git(root, "config", "--get", "extensions.partialClone")
+    remotes = git(root, "config", "--get-regexp", r"^remote\..*\.(promisor|partialclonefilter)$")
+    if ext.returncode not in (0, 1) or remotes.returncode not in (0, 1):
+        return "Cannot tell whether this is a partial clone (git config failed); refusing to read objects"
+    if ext.returncode == 1 and remotes.returncode == 1:
+        return None
     m = re.search(r"(\d+)\.(\d+)", git(root, "--version").stdout)
-    return not m or (int(m.group(1)), int(m.group(2))) < (2, 44)
+    if m and (int(m.group(1)), int(m.group(2))) >= LAZY_FETCH_SAFE_GIT:
+        return None
+    return ("Partial clone: reading committed files could fetch from the network; use Git 2.45+ "
+            "(GIT_NO_LAZY_FETCH) or a full clone")
 
 
 def changelog_has_heading(text: str, version: str) -> bool:
@@ -316,11 +326,26 @@ def check(root: Path, raw_version: str) -> dict:
     git_ok = is_git and is_repo_root(root)
     if is_git and not git_ok:
         errors.append("Run the check on the repository root (git rev-parse --show-toplevel), not a subdirectory")
+
+    def result() -> dict:
+        return {
+            "ok": not errors,
+            "version": version,
+            "tag": tag,
+            "commit": commit,
+            "checked": ["version_files", "changelog", "tag", "worktree"],
+            "version_files": files_report,
+            "changelog": changelog,
+            "errors": errors,
+        }
+
     commit: str | None = None  # every file is read from this one commit
-    if git_ok and lazy_fetch_unsafe(root):
-        errors.append("Partial clone: reading committed files could fetch from the network; use Git 2.44+ "
-                      "(GIT_NO_LAZY_FETCH) or a full clone")
-    elif git_ok:
+    changelog = DEFAULT_CHANGELOG
+    lazy = lazy_fetch_problem(root) if git_ok else None
+    if lazy:  # stop before any query that could read (and so fetch) objects
+        errors.append(lazy)
+        return result()
+    if git_ok:
         head = git(root, "rev-parse", "-q", "--verify", "HEAD^{commit}")
         if head.returncode == 0 and head.stdout.strip():
             commit = head.stdout.strip()
@@ -382,16 +407,7 @@ def check(root: Path, raw_version: str) -> dict:
             dirty = [l[3:] for l in st.stdout.splitlines() if l.strip()]
             errors.append(f"Working tree is not clean ({len(dirty)} paths, e.g. {dirty[:3]}); commit or stash first")
 
-    return {
-        "ok": not errors,
-        "version": version,
-        "tag": tag,
-        "commit": commit,
-        "checked": ["version_files", "changelog", "tag", "worktree"],
-        "version_files": files_report,
-        "changelog": changelog,
-        "errors": errors,
-    }
+    return result()
 
 
 def main() -> int:
