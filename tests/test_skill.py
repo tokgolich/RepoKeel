@@ -2095,7 +2095,12 @@ class TestRepoKeel(unittest.TestCase):
                 f.write_text(re.sub(pattern, r"\g<1>99.0.0\g<2>", f.read_text(encoding="utf-8"), count=1, flags=re.M),
                              encoding="utf-8")
             self.assertIn('SKILL_VERSION = "99.0.0"', (mirror / "scripts" / "detect.py").read_text(encoding="utf-8"))
-            self._assert_release_self_check(mirror)
+            import detect as detect_mod
+            from unittest import mock
+            # The imported module also says 99.0.0 (as during a real bump), so neither the working-tree file nor
+            # `from detect import SKILL_VERSION` can stand in for the committed version
+            with mock.patch.object(detect_mod, "SKILL_VERSION", "99.0.0"):
+                self._assert_release_self_check(mirror)
 
             # Bumped in the working tree but not committed yet: the check reports HEAD's version and a dirty tree
             b = self._release_repo(td, "Bump")
