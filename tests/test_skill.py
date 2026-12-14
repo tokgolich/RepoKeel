@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -683,6 +684,436 @@ class TestRepoKeel(unittest.TestCase):
             rc_ref, res_ref = run_script("dispatch.py", "review", str(p), "--to", "claude", "--base", "nonexistent-ref", "--dry-run")
             self.assertNotEqual(rc_ref, 0)
             self.assertIn("Invalid --base", res_ref["error"])
+
+    def test_31_oss_docs_internal_stays_local_while_public_docs_are_visible(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "OssDocs"
+            p.mkdir()
+            init_git(p)
+            (p / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=str(p), check=True)
+
+            rc_b, res = run_script("bootstrap.py", str(p), "--summary", "开源工具")
+            self.assertEqual(rc_b, 0, res)
+            self.assertTrue((p / "docs" / "internal").is_dir())
+            self.assertIn("docs/internal/", (p / "AGENTS.md").read_text(encoding="utf-8"))
+
+            # Process docs (research / design drafts / PRD / prototypes) never show up in git status
+            (p / "docs" / "internal" / "20261214-调研.md").write_text("# 调研\n", encoding="utf-8")
+            (p / "docs" / "internal" / "proto").mkdir()
+            (p / "docs" / "internal" / "proto" / "index.html").write_text("<html></html>\n", encoding="utf-8")
+            st = subprocess.check_output(["git", "status", "--porcelain"], cwd=str(p), text=True).strip()
+            self.assertEqual(st, "", f"docs/internal leaked into git status:\n{st}")
+
+            # Finalized public docs under docs/ are still visible and committable
+            (p / "docs" / "ARCHITECTURE.md").write_text("# Arch\n", encoding="utf-8")
+            st2 = subprocess.check_output(
+                ["git", "status", "--porcelain", "--untracked-files=all"], cwd=str(p), text=True
+            ).strip()
+            self.assertEqual(st2, "?? docs/ARCHITECTURE.md")
+
+            rc_v, vres = run_script("validate.py", str(p))
+            self.assertEqual(rc_v, 0, vres)
+            self.assertTrue(vres["checks"]["docs_internal_ignored"])
+
+    def test_32_validate_flags_legacy_oss_repo_missing_docs_internal_rule(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "LegacyOss"
+            p.mkdir()
+            init_git(p)
+            (p / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            rc_b, res = run_script("bootstrap.py", str(p), "--summary", "旧版开源仓")
+            self.assertEqual(rc_b, 0, res)
+
+            # Simulate a repo bootstrapped before docs/internal/ existed
+            exc = p / ".git" / "info" / "exclude"
+            exc.write_text(
+                "".join(l for l in exc.read_text(encoding="utf-8").splitlines(keepends=True)
+                        if l.strip() != "/docs/internal/"),
+                encoding="utf-8",
+            )
+            shutil.rmtree(p / "docs" / "internal")
+            rc_w, vw = run_script("validate.py", str(p))
+            self.assertEqual(rc_w, 0, vw)
+            self.assertTrue(any("docs/internal/" in w for w in vw["warnings"]))
+
+            (p / "docs" / "internal").mkdir()
+            (p / "docs" / "internal" / "draft.md").write_text("# draft\n", encoding="utf-8")
+            rc_e, ve = run_script("validate.py", str(p))
+            self.assertNotEqual(rc_e, 0)
+            self.assertTrue(any("docs/internal/" in e for e in ve["errors"]))
+
+            # --upgrade appends the missing rule and the repo is clean again
+            rc_u, ru = run_script("bootstrap.py", str(p), "--upgrade")
+            self.assertEqual(rc_u, 0, ru)
+            self.assertIn("/docs/internal/", exc.read_text(encoding="utf-8"))
+            rc_ok, vok = run_script("validate.py", str(p))
+            self.assertEqual(rc_ok, 0, vok)
+
+    def test_33_tracked_docs_internal_files_fail_validate_and_upgrade_never_untracks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "TrackedInternal"
+            p.mkdir()
+            init_git(p)
+            (p / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            (p / "docs" / "internal").mkdir(parents=True)
+            leaked = p / "docs" / "internal" / "旧方案.md"
+            leaked.write_text("# 已提交的旧方案\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "legacy internal doc"], cwd=str(p), check=True)
+
+            rc_b, res = run_script("bootstrap.py", str(p), "--summary", "旧开源仓")
+            self.assertEqual(rc_b, 0, res)
+            self.assertTrue(any("docs/internal/旧方案.md" in w for w in res["warnings"]), res)
+            # Never auto-untrack or delete
+            self.assertTrue(leaked.is_file())
+            tracked = subprocess.check_output(
+                ["git", "-c", "core.quotePath=false", "ls-files", "--", "docs/internal"], cwd=str(p), text=True
+            ).strip()
+            self.assertEqual(tracked, "docs/internal/旧方案.md")
+
+            rc_v, vres = run_script("validate.py", str(p))
+            self.assertNotEqual(rc_v, 0, vres)
+            self.assertEqual(vres["checks"]["docs_internal_tracked"], ["docs/internal/旧方案.md"])
+            self.assertFalse(vres["checks"]["docs_internal_ignored"])
+
+            subprocess.run(["git", "rm", "-q", "--cached", "docs/internal/旧方案.md"], cwd=str(p), check=True)
+            rc_ok, vok = run_script("validate.py", str(p))
+            self.assertEqual(rc_ok, 0, vok)
+
+    def test_34_upgrade_keeps_recorded_gitignore_and_tracked_oss_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # gitignore mode: rule must go to .gitignore again, never silently to .git/info/exclude
+            p = Path(td) / "GiMode"
+            p.mkdir()
+            init_git(p)
+            (p / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            rc_b, res = run_script("bootstrap.py", str(p), "--oss-mode", "gitignore", "--summary", "gi")
+            self.assertEqual(rc_b, 0, res)
+            gi = p / ".gitignore"
+            gi.write_text(
+                "".join(l for l in gi.read_text(encoding="utf-8").splitlines(keepends=True)
+                        if l.strip() != "/docs/internal/"),
+                encoding="utf-8",
+            )
+            rc_u, ru = run_script("bootstrap.py", str(p), "--upgrade")
+            self.assertEqual(rc_u, 0, ru)
+            self.assertEqual(ru["oss_mode"], "gitignore")
+            self.assertIn("/docs/internal/", gi.read_text(encoding="utf-8"))
+            self.assertNotIn("/docs/internal/", (p / ".git" / "info" / "exclude").read_text(encoding="utf-8"))
+            rc_v, vres = run_script("validate.py", str(p))
+            self.assertEqual(rc_v, 0, vres)
+
+            # tracked mode: stays tracked, no local-only docs/internal/
+            q = Path(td) / "TrMode"
+            q.mkdir()
+            init_git(q)
+            (q / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            rc_t, rt = run_script("bootstrap.py", str(q), "--oss-mode", "tracked", "--summary", "tr")
+            self.assertEqual(rc_t, 0, rt)
+            rc_tu, rtu = run_script("bootstrap.py", str(q), "--upgrade")
+            self.assertEqual(rc_tu, 0, rtu)
+            self.assertEqual(rtu["oss_mode"], "tracked")
+            self.assertFalse((q / "docs" / "internal").exists())
+            self.assertNotIn("/docs/internal/", (q / ".git" / "info" / "exclude").read_text(encoding="utf-8"))
+
+    def test_35_negation_rule_leak_and_gate_hint_only_for_oss(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "NegRule"
+            p.mkdir()
+            init_git(p)
+            (p / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            rc_b, res = run_script("bootstrap.py", str(p), "--summary", "neg")
+            self.assertEqual(rc_b, 0, res)
+            agents = (p / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("必落盘 `docs/`（过程稿放 `docs/internal/`", agents)
+
+            exc = p / ".git" / "info" / "exclude"
+            kept = "".join(l for l in exc.read_text(encoding="utf-8").splitlines(keepends=True)
+                           if l.strip() != "/docs/internal/")
+            exc.write_text(kept + "/docs/internal/*\n!/docs/internal/draft.md\n", encoding="utf-8")
+            (p / "docs" / "internal" / "draft.md").write_text("# draft\n", encoding="utf-8")
+            (p / "docs" / "internal" / "safe.md").write_text("# safe\n", encoding="utf-8")
+            rc_v, vres = run_script("validate.py", str(p))
+            self.assertNotEqual(rc_v, 0, vres)
+            joined = " ".join(vres["errors"])
+            self.assertIn("docs/internal/draft.md", joined)
+            self.assertNotIn("safe.md", joined)
+
+            # Private (non-OSS) repos get neither the directory nor the gate hint
+            q = Path(td) / "Private"
+            q.mkdir()
+            init_git(q)
+            rc_q, rq = run_script("bootstrap.py", str(q), "--summary", "私有")
+            self.assertEqual(rc_q, 0, rq)
+            self.assertNotIn("docs/internal/", (q / "AGENTS.md").read_text(encoding="utf-8"))
+            self.assertFalse((q / "docs" / "internal").exists())
+
+    def test_36_tracked_internal_docs_with_mixed_case_and_unreadable_index(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "CaseIdx"
+            p.mkdir()
+            init_git(p)
+            subprocess.run(["git", "config", "core.ignorecase", "true"], cwd=str(p), check=True)
+            (p / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            (p / "Docs" / "Internal").mkdir(parents=True)
+            (p / "Docs" / "Internal" / "draft.md").write_text("# draft\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "mixed case internal"], cwd=str(p), check=True)
+
+            rc_b, res = run_script("bootstrap.py", str(p), "--summary", "大小写")
+            self.assertEqual(rc_b, 0, res)
+            self.assertTrue(any("Docs/Internal/draft.md" in w for w in res["warnings"]), res)
+            rc_v, vres = run_script("validate.py", str(p))
+            self.assertNotEqual(rc_v, 0, vres)
+            self.assertEqual(vres["checks"]["docs_internal_tracked"], ["Docs/Internal/draft.md"])
+
+            subprocess.run(["git", "rm", "-q", "-r", "--cached", "Docs"], cwd=str(p), check=True)
+            rc_ok, vok = run_script("validate.py", str(p))
+            self.assertEqual(rc_ok, 0, vok)
+
+            # An unreadable index must fail validation, never be read as "nothing tracked"
+            bad_index = Path(td) / "not-an-index"
+            bad_index.write_text("garbage\n", encoding="utf-8")
+            rc_bad, vbad = run_script("validate.py", str(p), env_extra={"GIT_INDEX_FILE": str(bad_index)})
+            self.assertNotEqual(rc_bad, 0, vbad)
+            self.assertTrue(any("cannot read the Git index" in e for e in vbad["errors"]), vbad)
+            self.assertFalse(vbad["checks"]["docs_internal_ignored"])
+            rc_bu, rbu = run_script("bootstrap.py", str(p), "--upgrade", "--dry-run",
+                                    env_extra={"GIT_INDEX_FILE": str(bad_index)})
+            self.assertEqual(rc_bu, 0, rbu)
+            self.assertTrue(any("无法读取 Git 索引" in w for w in rbu["warnings"]), rbu)
+
+    def test_37_explicit_oss_mode_switch_is_recorded_for_next_upgrade(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "SwitchMode"
+            p.mkdir()
+            init_git(p)
+            (p / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            rc_b, res = run_script("bootstrap.py", str(p), "--summary", "切换")
+            self.assertEqual(rc_b, 0, res)
+            self.assertEqual(res["oss_mode"], "exclude")
+
+            rc_s, rs = run_script("bootstrap.py", str(p), "--upgrade", "--oss-mode", "tracked")
+            self.assertEqual(rc_s, 0, rs)
+            self.assertIn("OSS 模式：tracked", (p / "AGENTS.md").read_text(encoding="utf-8")[:500])
+            # Stale exclude rules are reported with their location, never auto-removed
+            exc = p / ".git" / "info" / "exclude"
+            self.assertTrue(any("/AGENTS.md" in w and "exclude" in w for w in rs["warnings"]), rs)
+            self.assertIn("/AGENTS.md", exc.read_text(encoding="utf-8"))
+            rc_vs, vs = run_script("validate.py", str(p))
+            self.assertNotEqual(rc_vs, 0, vs)
+            self.assertTrue(any("NOT to be git-ignored" in e for e in vs["errors"]), vs)
+
+            rc_n, rn = run_script("bootstrap.py", str(p), "--upgrade")
+            self.assertEqual(rc_n, 0, rn)
+            self.assertEqual(rn["oss_mode"], "tracked")
+
+            # After the user removes the stale collaboration rules, git really tracks them and validate passes
+            collab_rules = {"/AGENTS.md", "/CLAUDE.md", "/GEMINI.md", "/HANDOFF.md", "/handoff/", "/tasks/",
+                            "/docs/AGENT-PROTOCOL.md"}
+            exc.write_text(
+                "".join(l for l in exc.read_text(encoding="utf-8").splitlines(keepends=True)
+                        if l.strip() not in collab_rules),
+                encoding="utf-8",
+            )
+            r_ci = subprocess.run(["git", "check-ignore", "-q", "--no-index", "AGENTS.md"], cwd=str(p))
+            self.assertNotEqual(r_ci.returncode, 0)
+            rc_c, rcl = run_script("bootstrap.py", str(p), "--upgrade")
+            self.assertEqual(rc_c, 0, rcl)
+            self.assertEqual(rcl["warnings"], [])
+            rc_vt, vt = run_script("validate.py", str(p))
+            self.assertEqual(rc_vt, 0, vt)
+            self.assertEqual(vt["checks"]["oss_mode"], "tracked")
+
+            # none -> exclude: validate must then enforce docs/internal/ checks
+            q = Path(td) / "NoneToExclude"
+            q.mkdir()
+            init_git(q)
+            rc_q, rq = run_script("bootstrap.py", str(q), "--summary", "私有转开源")
+            self.assertEqual(rc_q, 0, rq)
+            self.assertEqual(rq["oss_mode"], "none")
+            (q / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            rc_x, rx = run_script("bootstrap.py", str(q), "--upgrade", "--oss-mode", "exclude")
+            self.assertEqual(rc_x, 0, rx)
+            rc_y, ry = run_script("bootstrap.py", str(q), "--upgrade")
+            self.assertEqual(rc_y, 0, ry)
+            self.assertEqual(ry["oss_mode"], "exclude")
+            rc_v, vres = run_script("validate.py", str(q))
+            self.assertEqual(rc_v, 0, vres)
+            self.assertEqual(vres["checks"]["oss_mode"], "exclude")
+            self.assertTrue(vres["checks"]["docs_internal_ignored"])
+
+    def test_38_header_metadata_only_body_examples_never_parsed_or_rewritten(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "LegacyHeader"
+            p.mkdir()
+            init_git(p)
+            (p / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            rc_b, res = run_script("bootstrap.py", str(p), "--summary", "旧文首")
+            self.assertEqual(rc_b, 0, res)
+
+            # Legacy header without the OSS field; an OSS example appears after line 10 in the body
+            agents = p / "AGENTS.md"
+            lines = agents.read_text(encoding="utf-8").splitlines(keepends=True)
+            hdr_idx = next(i for i, l in enumerate(lines) if "框架版本" in l)
+            lines[hdr_idx] = f"> 框架版本：{CURRENT_VERSION}｜治理等级：Standard｜已启用扩展包：Core\n"
+            body_example = "- 旧版示例 OSS 模式：none（仅为说明）\n"
+            lines.append(body_example)
+            agents.write_text("".join(lines), encoding="utf-8")
+
+            rc_d, dres = run_script("detect.py", str(p))
+            self.assertEqual(rc_d, 0, dres)
+            self.assertIsNone(dres["existing_oss_mode"])
+            rc_w, vw = run_script("validate.py", str(p))
+            self.assertTrue(any("no 'OSS 模式：' field" in w for w in vw["warnings"]), vw)
+
+            rc_u, ru = run_script("bootstrap.py", str(p), "--upgrade", "--oss-mode", "exclude")
+            self.assertEqual(rc_u, 0, ru)
+            txt = agents.read_text(encoding="utf-8")
+            self.assertIn(body_example, txt)  # body example untouched
+            hdr_line = txt.splitlines()[hdr_idx]
+            self.assertIn("OSS 模式：exclude", hdr_line)
+            self.assertIn("已启用扩展包：Core", hdr_line)
+
+            rc_n, rn = run_script("bootstrap.py", str(p), "--upgrade")
+            self.assertEqual(rc_n, 0, rn)
+            self.assertEqual(rn["oss_mode"], "exclude")
+
+            # Strict validate must actually run the docs/internal/ protection
+            (p / "docs" / "internal").mkdir(exist_ok=True)
+            (p / "docs" / "internal" / "草稿.md").write_text("# 草稿\n", encoding="utf-8")
+            rc_v, vres = run_script("validate.py", str(p), "--strict")
+            self.assertEqual(rc_v, 0, vres)
+            self.assertEqual(vres["checks"]["oss_mode"], "exclude")
+            self.assertTrue(vres["checks"]["docs_internal_ignored"])
+            self.assertEqual(vres["checks"]["docs_internal_tracked"], [])
+
+    def test_39_header_anchoring_conflicts_long_lines_and_negation_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "Anchored"
+            p.mkdir()
+            init_git(p)
+            (p / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            rc_b, res = run_script("bootstrap.py", str(p), "--summary", "锚定")
+            self.assertEqual(rc_b, 0, res)
+            agents = p / "AGENTS.md"
+            orig = agents.read_text(encoding="utf-8")
+            lines = orig.splitlines(keepends=True)
+            hdr_idx = next(i for i, l in enumerate(lines) if l.startswith("> 框架版本"))
+
+            # 1) Inline-code example BEFORE the real header is never metadata
+            example = f"- 旧版示例：`框架版本：{CURRENT_VERSION}｜OSS 模式：none`\n"
+            agents.write_text("".join(lines[:hdr_idx]) + example + "".join(lines[hdr_idx:]), encoding="utf-8")
+            rc_d, dres = run_script("detect.py", str(p))
+            self.assertEqual(dres["existing_oss_mode"], "exclude")
+            self.assertIsNone(dres["agents_header_conflict"])
+            (p / "docs" / "internal" / "草稿.md").write_text("# 草稿\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-f", "docs/internal/草稿.md"], cwd=str(p), check=True)
+            rc_v, vres = run_script("validate.py", str(p), "--strict")
+            self.assertNotEqual(rc_v, 0, vres)  # docs/internal checks really ran
+            self.assertEqual(vres["checks"]["oss_mode"], "exclude")
+            self.assertEqual(vres["checks"]["docs_internal_tracked"], ["docs/internal/草稿.md"])
+            subprocess.run(["git", "rm", "-q", "--cached", "docs/internal/草稿.md"], cwd=str(p), check=True)
+            rc_u, ru = run_script("bootstrap.py", str(p), "--upgrade", "--oss-mode", "gitignore")
+            self.assertEqual(rc_u, 0, ru)
+            self.assertIn(example, agents.read_text(encoding="utf-8"))  # example untouched
+            self.assertEqual(run_script("detect.py", str(p))[1]["existing_oss_mode"], "gitignore")
+
+            # 2) Two real metadata lines: refuse to guess
+            two = "".join(lines[:hdr_idx]) + lines[hdr_idx].replace("exclude", "none") + "".join(lines[hdr_idx:])
+            agents.write_text(two, encoding="utf-8")
+            rc_c, vc = run_script("validate.py", str(p))
+            self.assertNotEqual(rc_c, 0, vc)
+            self.assertTrue(any("multiple '框架版本：'" in e for e in vc["errors"]), vc)
+            rc_cu, rcu = run_script("bootstrap.py", str(p), "--upgrade")
+            self.assertNotEqual(rc_cu, 0, rcu)
+            self.assertEqual(agents.read_text(encoding="utf-8"), two)
+
+            # 3) Very long single line before the header: all three scripts agree
+            long_txt = lines[0] + "<!-- " + "x" * 9000 + " -->\n" + lines[hdr_idx].replace("exclude", "gitignore")
+            agents.write_text(long_txt, encoding="utf-8")
+            self.assertEqual(run_script("detect.py", str(p))[1]["existing_oss_mode"], "gitignore")
+            self.assertEqual(run_script("validate.py", str(p))[1]["checks"]["oss_mode"], "gitignore")
+            self.assertEqual(run_script("bootstrap.py", str(p), "--upgrade", "--dry-run")[1]["oss_mode"], "gitignore")
+
+        with tempfile.TemporaryDirectory() as td:
+            # 4) tracked mode: a '!' re-include rule is not a stale rule and must not be reported
+            q = Path(td) / "Negation"
+            q.mkdir()
+            init_git(q)
+            (q / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            rc_t, rt = run_script("bootstrap.py", str(q), "--oss-mode", "tracked", "--summary", "tr")
+            self.assertEqual(rc_t, 0, rt)
+            exc = q / ".git" / "info" / "exclude"
+            exc.write_text(exc.read_text(encoding="utf-8") + "/*.md\n!/AGENTS.md\n!/CLAUDE.md\n!/GEMINI.md\n!/HANDOFF.md\n",
+                           encoding="utf-8")
+            rc_u, ru = run_script("bootstrap.py", str(q), "--upgrade")
+            self.assertEqual(rc_u, 0, ru)
+            self.assertEqual(ru["warnings"], [], ru)
+            rc_v, vres = run_script("validate.py", str(q))
+            self.assertEqual(rc_v, 0, vres)
+
+    def test_40_header_bom_same_line_examples_and_conflicts_on_all_bootstrap_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "FieldParse"
+            p.mkdir()
+            init_git(p)
+            (p / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            rc_b, res = run_script("bootstrap.py", str(p), "--oss-mode", "gitignore", "--summary", "字段")
+            self.assertEqual(rc_b, 0, res)
+            agents = p / "AGENTS.md"
+            body = agents.read_text(encoding="utf-8").splitlines(keepends=True)
+            hdr_idx = next(i for i, l in enumerate(body) if l.startswith("> 框架版本"))
+            rest = "".join(body[hdr_idx + 1:])
+
+            # 1) UTF-8 BOM + header on the very first line: recorded mode is kept, no header re-inserted
+            agents.write_bytes(("﻿" + body[hdr_idx] + rest).encode("utf-8"))
+            self.assertEqual(run_script("detect.py", str(p))[1]["existing_oss_mode"], "gitignore")
+            rc_v, vres = run_script("validate.py", str(p), "--strict")
+            self.assertEqual(rc_v, 0, vres)
+            self.assertEqual(vres["checks"]["oss_mode"], "gitignore")
+            self.assertIn("docs_internal_ignored", vres["checks"])
+            rc_u, ru = run_script("bootstrap.py", str(p), "--upgrade", "--dry-run")
+            self.assertEqual(rc_u, 0, ru)
+            self.assertEqual(ru["oss_mode"], "gitignore")
+            self.assertNotIn("upgrade_header:AGENTS.md", ru["actions"])
+
+            # 2) Example embedded in another field of the same line is not a field
+            hdr = (f"> 框架版本：{CURRENT_VERSION}｜治理等级：Standard｜旧版示例：`OSS 模式：none`｜OSS 模式：exclude\n")
+            agents.write_text(hdr + rest, encoding="utf-8")
+            self.assertEqual(run_script("detect.py", str(p))[1]["existing_oss_mode"], "exclude")
+            (p / "docs" / "internal").mkdir(exist_ok=True)
+            (p / "docs" / "internal" / "a.md").write_text("# a\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-f", "docs/internal/a.md"], cwd=str(p), check=True)
+            rc_t, vt = run_script("validate.py", str(p), "--strict")
+            self.assertNotEqual(rc_t, 0, vt)  # internal-doc index check really ran
+            self.assertEqual(vt["checks"]["docs_internal_tracked"], ["docs/internal/a.md"])
+            subprocess.run(["git", "rm", "-q", "--cached", "docs/internal/a.md"], cwd=str(p), check=True)
+            rc_x, rx = run_script("bootstrap.py", str(p), "--upgrade", "--oss-mode", "gitignore")
+            self.assertEqual(rc_x, 0, rx)
+            new_hdr = agents.read_text(encoding="utf-8").splitlines()[0]
+            self.assertIn("旧版示例：`OSS 模式：none`", new_hdr)
+            self.assertTrue(new_hdr.endswith("｜OSS 模式：gitignore"), new_hdr)
+
+            # 3) A field given twice / two metadata lines: every bootstrap path refuses before writing
+            for ambiguous in (
+                f"> 框架版本：{CURRENT_VERSION}｜治理等级：Standard｜OSS 模式：none｜OSS 模式：exclude\n" + rest,
+                f"> 框架版本：{CURRENT_VERSION}｜治理等级：Standard｜OSS 模式：none\n"
+                f"> 框架版本：{CURRENT_VERSION}｜治理等级：Standard｜OSS 模式：exclude\n" + rest,
+            ):
+                agents.write_text(ambiguous, encoding="utf-8")
+                rc_vc, vc = run_script("validate.py", str(p))
+                self.assertNotEqual(rc_vc, 0, vc)
+                self.assertTrue(any("header is ambiguous" in e for e in vc["errors"]), vc)
+                gi_before = (p / ".gitignore").read_text(encoding="utf-8")
+                for extra in ((), ("--upgrade",)):
+                    rc_bc, rbc = run_script("bootstrap.py", str(p), *extra)
+                    self.assertNotEqual(rc_bc, 0, rbc)
+                    self.assertIn("文首有歧义", rbc["error"])
+                self.assertEqual(agents.read_text(encoding="utf-8"), ambiguous)
+                self.assertEqual((p / ".gitignore").read_text(encoding="utf-8"), gi_before)
 
 
 if __name__ == "__main__":

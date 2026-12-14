@@ -20,10 +20,10 @@ from urllib.parse import urlsplit, urlunsplit
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from _common import ensure_utf8_stdio  # noqa: E402
+from _common import ensure_utf8_stdio, parse_agents_header  # noqa: E402
 
 CURRENT_VERSION = "2026-12-13"
-SKILL_VERSION = "2.2.1"
+SKILL_VERSION = "2.2.2"
 
 PUBLIC_GIT_HOSTS = {
     "github.com", "gitlab.com", "gitee.com", "codeberg.org", "bitbucket.org",
@@ -225,14 +225,14 @@ def detect_workspace(target: Path, summary: str = "", include_guide: bool = Fals
     agents_file = root / "AGENTS.md"
     existing_version = None
     existing_tier = None
+    existing_oss_mode = None
+    header_conflict = None
     if agents_file.is_file():
-        head = read_text_safe(agents_file, 2000)
-        m_ver = re.search(r"框架版本[：:]\s*([0-9]{4}-[0-9]{2}-[0-9]{2})", head)
-        if m_ver:
-            existing_version = m_ver.group(1)
-        m_tier = re.search(r"治理等级[：:]\s*(Lite|Standard|Parallel)", head, re.I)
-        if m_tier:
-            existing_tier = m_tier.group(1).lower()
+        hdr = parse_agents_header(agents_file.read_text(encoding="utf-8", errors="ignore"))
+        header_conflict = hdr["conflict"]
+        existing_version = hdr["version"]
+        existing_tier = hdr["tier"]
+        existing_oss_mode = hdr["oss_mode"]
 
     has_existing_governance = (
         agents_file.is_file()
@@ -262,6 +262,9 @@ def detect_workspace(target: Path, summary: str = "", include_guide: bool = Fals
     elif "public_remote" in oss_signals:
         oss_confidence = "low"
     recommended_oss_mode = "exclude" if (is_oss and is_git) else "none"
+    # Upgrades keep the OSS mode already recorded in AGENTS.md (never silently switch gitignore/tracked -> exclude)
+    if existing_oss_mode:
+        recommended_oss_mode = existing_oss_mode
 
     # Weighted Profile detection
     stack, cmds, deps = detect_tech_stack(root)
@@ -346,6 +349,8 @@ def detect_workspace(target: Path, summary: str = "", include_guide: bool = Fals
         "oss_signals": oss_signals,
         "oss_confidence": oss_confidence,
         "remote_url": remote_url,
+        "existing_oss_mode": existing_oss_mode,
+        "agents_header_conflict": header_conflict,
         "recommended_oss_mode": recommended_oss_mode,
         "symlinks_supported": symlinks_supported,
         "has_existing_governance": has_existing_governance,

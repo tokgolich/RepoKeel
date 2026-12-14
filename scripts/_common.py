@@ -75,3 +75,94 @@ def infer_coord_ref(repo: Path) -> str | None:
         if chk.returncode == 0:
             return cand
     return None
+
+
+def git_tracked_under(root: Path, rel_dir: str) -> tuple[list[str], str | None]:
+    """Return (index entries under rel_dir, error). Ignore rules never apply to tracked/staged files.
+
+    On case-insensitive repos (core.ignorecase=true, default on macOS/Windows) the pathspec uses
+    ':(icase)' so that e.g. 'Docs/Internal/x.md' is still found. A failing git call is reported as
+    an error instead of being treated as "nothing tracked".
+    """
+    r_case = subprocess.run(
+        ["git", "config", "--bool", "core.ignorecase"],
+        cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    pathspec = f":(icase){rel_dir}" if r_case.stdout.strip() == "true" else rel_dir
+    r = subprocess.run(
+        ["git", "-c", "core.quotePath=false", "ls-files", "--cached", "-z", "--", pathspec],
+        cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if r.returncode != 0:
+        return [], (r.stderr.strip() or f"git ls-files exited {r.returncode}")
+    return [x for x in r.stdout.split("\0") if x], None
+
+
+# ---- AGENTS.md framework header (single source for detect / bootstrap / validate) ----
+HEADER_SCAN_LINES = 10
+# Metadata line must START with the field (optionally after a UTF-8 BOM and as a blockquote:
+# "> 框架版本：..."); list items, headings and inline-code examples are never metadata.
+HEADER_LINE_RE = re.compile(r"^\ufeff?\s*(?:>\s*)?框架版本[：:]")
+DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+# Each metadata field is one '｜'-separated segment that must START with its key; text such as
+# "旧版示例：`OSS 模式：none`" inside another segment is never read as a field.
+HEADER_FIELD_RES = {
+    "version": re.compile(r"^\ufeff?\s*(?:>\s*)?框架版本[：:]\s*(?P<v>[^｜|\s]*)"),
+    "tier": re.compile(r"^\s*治理等级[：:]\s*(?P<v>Lite|Standard|Parallel)(?![A-Za-z])", re.I),
+    "oss_mode": re.compile(r"^\s*OSS\s*模式[：:]\s*(?P<v>none|exclude|gitignore|tracked)(?![A-Za-z])", re.I),
+}
+
+
+def header_fields(line: str) -> dict[str, list[tuple[int, int, str]]]:
+    """Map field -> [(value_start, value_end, value)] with absolute offsets in line, one entry per segment."""
+    out: dict[str, list[tuple[int, int, str]]] = {k: [] for k in HEADER_FIELD_RES}
+    pos = 0
+    for seg in re.split(r"[｜|]", line):
+        for key, rx in HEADER_FIELD_RES.items():
+            m = rx.match(seg)
+            if m:
+                out[key].append((pos + m.start("v"), pos + m.end("v"), m.group("v")))
+        pos += len(seg) + 1
+    return out
+
+
+def find_header_lines(lines: list[str]) -> list[int]:
+    """Indexes of all line-anchored metadata lines within the first HEADER_SCAN_LINES physical lines."""
+    return [i for i, line in enumerate(lines[:HEADER_SCAN_LINES]) if HEADER_LINE_RE.search(line)]
+
+
+def find_header_line(lines: list[str]) -> int | None:
+    """Index of the framework metadata line within the first HEADER_SCAN_LINES lines (body text is never metadata)."""
+    found = find_header_lines(lines)
+    return found[0] if found else None
+
+
+def parse_agents_header(text: str) -> dict:
+    """Parse version / tier / oss_mode from the AGENTS.md metadata line only.
+
+    Callers pass the full file text; only the first HEADER_SCAN_LINES physical lines are inspected,
+    so detect / bootstrap / validate always see exactly the same header. Ambiguity (several metadata
+    lines, or a field given twice) is reported in 'conflict' and values are left unset: never guess,
+    since a wrong pick could silently disable OSS checks.
+    """
+    lines = text.splitlines()
+    found = find_header_lines(lines)
+    idx = found[0] if found else None
+    res: dict = {"line_index": idx, "version": None, "tier": None, "oss_mode": None, "conflict": None}
+    if idx is None:
+        return res
+    if len(found) > 1:
+        res["conflict"] = f"multiple '框架版本：' metadata lines (lines {[i + 1 for i in found]})"
+        return res
+    fields = header_fields(lines[idx])
+    dup = [k for k, v in fields.items() if len(v) > 1]
+    if dup:
+        res["conflict"] = f"duplicate header fields {dup} on line {idx + 1}"
+        return res
+    if fields["version"] and DATE_RE.match(fields["version"][0][2]):
+        res["version"] = fields["version"][0][2]
+    if fields["tier"]:
+        res["tier"] = fields["tier"][0][2].lower()
+    if fields["oss_mode"]:
+        res["oss_mode"] = fields["oss_mode"][0][2].lower()
+    return res

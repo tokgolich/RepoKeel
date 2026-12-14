@@ -4,7 +4,7 @@ description: >-
   让多个 AI 编程助手（Claude Code / Codex / Gemini / Antigravity / Cursor）在同一个仓库里接得上彼此的活、并行不撞车、开源仓不弄脏：一键初始化或升级协作骨架（AGENTS.md 单源软链/降级、三档治理、开源仓零污染 OSS 模式），一键接手/交接（resume/handoff），以及一句话派活/独立审查（原生调用本机 Codex / Claude / Gemini 并在隔离 worktree 里协作）。Use when 用户说「初始化项目规范」「升级协作规范」「接手昨天没干完的活」「帮我写交接」「把这块交给 Codex 做」「让 Claude 审一下改动」「检查仓库规范」或显式调用 /repokeel。仅讨论或评审时严格只读零写入。
 ---
 
-# RepoKeel（v2.2.1）
+# RepoKeel（v2.2.2）
 
 - **当前框架版本**：`2026-12-13`（版本迁移见 [MIGRATIONS.md](./MIGRATIONS.md)）
 - **交互铁律**：所有底层 Python 脚本由你自动在后台运行，**用自然聊天的口吻向用户汇报结果，不要照念命令或堆砌术语**；Windows 若无 `python3`，自动改用 `py -3`。
@@ -22,7 +22,7 @@ description: >-
 | `claim` | 原子认领/流转任务卡 | `python3 <skill>/scripts/claim.py <claim\|renew\|status\|release> "<dir>" <card> --agent <me>` |
 
 - **反过度询问**：进入 `init` 后直接侦察并落地，禁止反问填表；仅当目录完全为空且用户未说明项目定位时，只问一句 *“这个项目准备做什么？”*。
-- **开源仓（OSS）门禁**：检测到含 `LICENSE` 或公开托管 remote 时，默认走 `--oss-mode exclude`（协作文件写 `.git/info/exclude`，**绝不改公开 `README.md`**）；可选 `--oss-mode tracked`（公开协作规范但不改 README）。
+- **开源仓（OSS）门禁**：检测到含 `LICENSE` 或公开托管 remote 时，默认走 `--oss-mode exclude`（协作文件与过程文档目录 `docs/internal/` 写 `.git/info/exclude`，**绝不改公开 `README.md`**；调研/方案/设计/原型等过程文档一律落 `docs/internal/`，定稿可公开的才放 `docs/`）；可选 `--oss-mode tracked`（公开协作规范但不改 README）。
 - **只读边界**：`inspect` / `resume` / `ask` / `review` 严禁改写目标仓库文件。
 
 ## 1. 常用脚本调用速查

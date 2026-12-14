@@ -66,7 +66,7 @@ ln -s ~/.skills/repokeel ~/.gemini/config/skills/repokeel
   - **常规工程（`Standard`）**：按需建 `tasks/` 任务卡与高风险复查；
   - **多 Agent 并行（`Parallel`）**：启用入仓精简协议 `docs/AGENT-PROTOCOL.md`（≤ 80 行）+ `claim.py` 并发认领 + `.worktrees/` 隔离 + `dispatch.py` 派活/审查。
 - **四种开源仓模式（`--oss-mode`）**：
-  - `exclude`（开源仓默认）：协作文件写入 `.git/info/exclude`，不改公开 `.gitignore` 和 `README.md`，公开仓零污染；
+  - `exclude`（开源仓默认）：协作文件写入 `.git/info/exclude`，不改公开 `.gitignore` 和 `README.md`，公开仓零污染；调研、预研、方案草稿、技术/需求设计、原型等过程文档放 `docs/internal/`（同样只留本地），定稿且可公开的再移到 `docs/` 提交；
   - `tracked`：希望公开协作规范共享给社区，但不改写现有 `README.md`；
   - `gitignore`：显式写入 `.gitignore`；
   - `none`：私有仓默认模式。
@@ -90,7 +90,7 @@ python3 scripts/dispatch.py review /path/to/repo --to claude
 
 ### 运行回归测试
 
-内置 **30 场景** 回归测试（含三平台 GitHub Actions CI 与文档-参数一致性 lint）：
+内置 **40 场景** 回归测试（含三平台 GitHub Actions CI 与文档-参数一致性 lint）：
 
 ```bash
 python3 tests/test_skill.py

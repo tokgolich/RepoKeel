@@ -8,7 +8,7 @@
 4.  Required governance files/dirs exist (HANDOFF.md, docs/, handoff/, tmp/)
 5.  .gitignore does not accidentally ignore source files (os.walk + --no-index)
 6.  tasks/*.md write_scope entries (block or inline list, LF/CRLF) do not overlap
-7.  OSS exclude/gitignore mode verifies AGENTS.md and HANDOFF.md are git-ignored
+7.  OSS exclude/gitignore mode verifies AGENTS.md, HANDOFF.md and docs/internal/ are git-ignored
 8.  OSS tracked mode verifies AGENTS.md is NOT git-ignored
 9.  Append-only log check: handoff/ has no deleted lines (git diff --numstat -M)
 10. HANDOFF.md recent index entries <= 10 (warning by default; error under --strict)
@@ -27,7 +27,7 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from _common import ensure_utf8_stdio, infer_coord_ref  # noqa: E402
+from _common import ensure_utf8_stdio, git_tracked_under, infer_coord_ref, parse_agents_header  # noqa: E402
 
 SKIP_WALK_DIRS = {"node_modules", "target", ".git", ".worktrees", "dist", "build", "__pycache__", ".venv", "venv"}
 
@@ -194,21 +194,27 @@ def validate_workspace(root: Path, strict: bool = False, since_ref: str = "") ->
     if not agents.is_file():
         errors.append("Missing AGENTS.md")
     else:
-        lines = agents.read_text(encoding="utf-8", errors="ignore").splitlines()
+        agents_txt = agents.read_text(encoding="utf-8", errors="ignore")
+        lines = agents_txt.splitlines()
         checks["agents_lines"] = len(lines)
         if len(lines) > 200:
             errors.append(f"AGENTS.md exceeds 200 lines ({len(lines)})")
-        head = "\n".join(lines[:10])
-        if "框架版本" not in head:
+        hdr = parse_agents_header(agents_txt)
+        if hdr["conflict"]:
+            errors.append(
+                f"AGENTS.md header is ambiguous: {hdr['conflict']}; keep exactly one header line with each field once "
+                "(OSS checks cannot run)"
+            )
+        if hdr["line_index"] is None:
             warnings.append("AGENTS.md missing '框架版本：' header in first 10 lines")
-        m_tier = re.search(r"治理等级[：:]\s*(Lite|Standard|Parallel)", head, re.I)
-        if m_tier:
-            tier = m_tier.group(1).lower()
+        if hdr["tier"]:
+            tier = hdr["tier"]
             checks["tier"] = tier
-        m_oss = re.search(r"OSS\s*模式[：:]\s*(none|exclude|gitignore|tracked)", head, re.I)
-        if m_oss:
-            oss_mode = m_oss.group(1).lower()
+        if hdr["oss_mode"]:
+            oss_mode = hdr["oss_mode"]
             checks["oss_mode"] = oss_mode
+        elif hdr["line_index"] is not None:
+            warnings.append("AGENTS.md header has no 'OSS 模式：' field; OSS checks skipped (run bootstrap.py --upgrade)")
 
     # 2. docs/AGENT-PROTOCOL.md & Parallel requirements
     proto = root / "docs" / "AGENT-PROTOCOL.md"
@@ -261,6 +267,51 @@ def validate_workspace(root: Path, strict: bool = False, since_ref: str = "") ->
                 )
                 if r_ign.returncode != 0:
                     errors.append(f"OSS mode '{oss_mode}' expects '{f}' to be git-ignored")
+            # Local-only process docs (research, design drafts, PRD, prototypes) must never leak into the public repo
+            internal_dir = root / "docs" / "internal"
+            # H1: ignore rules never apply to index entries, so check tracked/staged files explicitly
+            tracked_internal, idx_err = git_tracked_under(root, "docs/internal")
+            checks["docs_internal_tracked"] = tracked_internal
+            if idx_err:
+                errors.append(
+                    f"OSS mode '{oss_mode}': cannot read the Git index to verify 'docs/internal/' ({idx_err})"
+                )
+            if tracked_internal:
+                errors.append(
+                    f"OSS mode '{oss_mode}': files under 'docs/internal/' are tracked by Git and will leak: "
+                    f"{tracked_internal[:10]} (confirm with the user, then 'git rm --cached' or move them out)"
+                )
+            # M2: check every real file (handles '*' + '!' negation rules), plus a probe for future files
+            probe_paths = ["docs/internal/.repokeel-probe.md"]
+            if internal_dir.is_dir():
+                for dp, dns, fns in os.walk(internal_dir):
+                    for fn in fns:
+                        probe_paths.append(Path(dp, fn).relative_to(root).as_posix())
+            r_int = subprocess.run(
+                ["git", "check-ignore", "--no-index", "--stdin", "-z"],
+                input="\0".join(probe_paths) + "\0",
+                cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace"
+            )
+            ignored = {x for x in r_int.stdout.split("\0") if x}
+            not_ignored = [x for x in probe_paths if x not in ignored]
+            checks["docs_internal_ignored"] = not not_ignored and not tracked_internal and not idx_err
+            real_leaks = [x for x in not_ignored if x != probe_paths[0]]
+            if real_leaks:
+                errors.append(
+                    f"OSS mode '{oss_mode}' expects 'docs/internal/' to be git-ignored, but these files are not: "
+                    f"{real_leaks[:10]} (run bootstrap.py --upgrade and remove negation rules)"
+                )
+            elif probe_paths[0] in not_ignored:
+                if internal_dir.is_dir():
+                    errors.append(
+                        f"OSS mode '{oss_mode}' expects 'docs/internal/' to be git-ignored "
+                        "(run bootstrap.py --upgrade to add the rule)"
+                    )
+                else:
+                    warnings.append(
+                        "OSS mode: 'docs/internal/' is not git-ignored yet; "
+                        "run bootstrap.py --upgrade before writing internal process docs"
+                    )
         elif oss_mode == "tracked":
             r_ign = subprocess.run(
                 ["git", "check-ignore", "-q", "--no-index", "AGENTS.md"],

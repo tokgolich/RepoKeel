@@ -27,7 +27,13 @@ SKILL_DIR = SCRIPT_DIR.parent
 TEMPLATES_DIR = SKILL_DIR / "templates"
 
 sys.path.insert(0, str(SCRIPT_DIR))
-from _common import ensure_utf8_stdio  # noqa: E402
+from _common import (  # noqa: E402
+    DATE_RE,
+    ensure_utf8_stdio,
+    find_header_line,
+    git_tracked_under,
+    header_fields,
+)
 from detect import CURRENT_VERSION, detect_workspace  # noqa: E402
 
 PROFILE_REDLINES = {
@@ -52,6 +58,11 @@ PROFILE_REDLINES = {
 }
 
 README_QUICKREF_MARKER = "## 跨 Agent 交接速查"
+DOCS_INTERNAL_LINE = (
+    "- `docs/internal/`：内部过程文档（调研/预研/方案草稿/技术与需求设计/原型，已本地忽略、不入公开仓；"
+    "定稿且可公开的再移到 `docs/` 提交）\n"
+)
+
 README_QUICKREF = """
 ## 跨 Agent 交接速查
 
@@ -178,42 +189,62 @@ def setup_entry_alias(root: Path, alias_name: str, use_symlink: bool, oss_exclud
             alias.write_text("@AGENTS.md\n", encoding="utf-8")
 
 
-def upgrade_agents_header(root: Path, agents_path: Path, tier: str, oss_mode: str, explicit_tier: bool, dry_run: bool, actions: list[str]) -> None:
+def upgrade_agents_header(root: Path, agents_path: Path, tier: str, oss_mode: str, explicit_tier: bool, dry_run: bool, actions: list[str], explicit_oss: bool = False) -> None:
+    """Incrementally upgrade the AGENTS.md metadata line only; body text (examples, notes) is never touched.
+
+    Callers must have rejected ambiguous headers (parse_agents_header()['conflict']) beforehand.
+    """
     assert_safe_write_path(root, agents_path)
     txt = agents_path.read_text(encoding="utf-8")
-    new_txt = txt
-    m_ver = re.search(r"框架版本[：:]\s*([0-9]{4}-[0-9]{2}-[0-9]{2})", new_txt)
-    if m_ver:
-        if m_ver.group(1) < CURRENT_VERSION:
-            new_txt = re.sub(
-                r"(框架版本[：:]\s*)[0-9]{4}-[0-9]{2}-[0-9]{2}",
-                rf"\g<1>{CURRENT_VERSION}",
-                new_txt,
-                count=1,
-            )
-    else:
-        header = f"> 框架版本：{CURRENT_VERSION}｜治理等级：{tier.capitalize()}｜OSS 模式：{oss_mode}\n\n"
-        lines = new_txt.splitlines(keepends=True)
-        if lines and lines[0].startswith("# "):
-            new_txt = lines[0] + "\n" + header + "".join(lines[1:])
-        else:
-            new_txt = header + new_txt
+    lines = txt.splitlines(keepends=True)
+    idx = find_header_line([l.rstrip("\r\n") for l in lines])
 
-    if "治理等级" not in new_txt[:500]:
-        new_txt = re.sub(
-            r"(框架版本[：:]\s*[0-9]{4}-[0-9]{2}-[0-9]{2})",
-            rf"\1｜治理等级：{tier.capitalize()}",
-            new_txt,
-            count=1,
-        )
-    elif explicit_tier:
-        new_txt = re.sub(
-            r"(治理等级[：:]\s*)(Lite|Standard|Parallel)",
-            rf"\g<1>{tier.capitalize()}",
-            new_txt,
-            count=1,
-            flags=re.I,
-        )
+    if idx is None:
+        header = f"> 框架版本：{CURRENT_VERSION}｜治理等级：{tier.capitalize()}｜OSS 模式：{oss_mode}\n\n"
+        bom = "\ufeff" if txt.startswith("\ufeff") else ""
+        rest = txt[len(bom):]
+        rlines = rest.splitlines(keepends=True)
+        if rlines and rlines[0].startswith("# "):
+            new_txt = bom + rlines[0] + "\n" + header + "".join(rlines[1:])
+        else:
+            new_txt = bom + header + rest
+    else:
+        raw = lines[idx]
+        line = raw.rstrip("\r\n")
+        eol = raw[len(line):]
+
+        def put(start: int, end: int, value: str) -> None:
+            nonlocal line
+            line = line[:start] + value + line[end:]
+
+        # Edit right-to-left via fresh spans so earlier offsets stay valid
+        f = header_fields(line)
+        if f["oss_mode"]:
+            s0, e0, v0 = f["oss_mode"][0]
+            if explicit_oss and v0.lower() != oss_mode:
+                put(s0, e0, oss_mode)
+        f = header_fields(line)
+        if f["tier"]:
+            s0, e0, v0 = f["tier"][0]
+            if explicit_tier and v0.lower() != tier:
+                put(s0, e0, tier.capitalize())
+        f = header_fields(line)
+        s0, e0, v0 = f["version"][0]
+        if not DATE_RE.match(v0) or v0 < CURRENT_VERSION:
+            put(s0, e0, CURRENT_VERSION)
+
+        # Fill missing fields after the version / tier value
+        f = header_fields(line)
+        if not f["tier"]:
+            e_ver = f["version"][0][1]
+            put(e_ver, e_ver, f"｜治理等级：{tier.capitalize()}")
+            f = header_fields(line)
+        if not f["oss_mode"]:
+            e_tier = f["tier"][0][1]
+            put(e_tier, e_tier, f"｜OSS 模式：{oss_mode}")
+
+        lines[idx] = line + eol
+        new_txt = "".join(lines)
 
     if new_txt != txt:
         actions.append("upgrade_header:AGENTS.md")
@@ -224,6 +255,11 @@ def upgrade_agents_header(root: Path, agents_path: Path, tier: str, oss_mode: st
 def run_bootstrap(args: argparse.Namespace) -> dict:
     root = Path(args.target_dir).resolve()
     info = detect_workspace(root, summary=args.summary)
+    if info.get("agents_header_conflict"):
+        raise RuntimeError(
+            f"AGENTS.md 文首有歧义（{info['agents_header_conflict']}），无法确定治理等级/OSS 模式；"
+            "请保留唯一一行文首且每个字段只出现一次后再运行（未做任何写入）"
+        )
 
     project_name = args.name or info["project_name"]
     summary = args.summary or "[待补充：一句话说明项目定位]"
@@ -232,6 +268,8 @@ def run_bootstrap(args: argparse.Namespace) -> dict:
     oss_mode = args.oss_mode or info["recommended_oss_mode"]
     oss_exclude = oss_mode == "exclude" and info["is_git"]
     oss_tracked = oss_mode == "tracked"
+    # OSS exclude/gitignore: process docs (research/design drafts/PRD/prototypes) live in local-only docs/internal/
+    docs_internal = oss_exclude or oss_mode == "gitignore"
     profiles = (
         [p.strip().upper() for p in args.profiles.split(",") if p.strip()]
         if args.profiles
@@ -243,9 +281,12 @@ def run_bootstrap(args: argparse.Namespace) -> dict:
     now_hm = datetime.datetime.now().strftime("%H:%M")
 
     actions: list[str] = []
+    warnings: list[str] = []
 
     # 1. Directories (Standard only creates tasks/ when explicitly given --tasks; Parallel always creates tasks/)
     needed_dirs = [root / "docs", root / "tmp", root / "handoff", root / "handoff" / "archive"]
+    if docs_internal:
+        needed_dirs.append(root / "docs" / "internal")
     if tier == "parallel" or args.tasks:
         needed_dirs.append(root / "tasks")
     for d in needed_dirs:
@@ -329,6 +370,8 @@ def run_bootstrap(args: argparse.Namespace) -> dict:
         "SUMMARY": summary,
         "TECH_STACK": ", ".join(info["tech_stack"]),
         "BUSINESS_DIRS": business_dirs_str,
+        "DOCS_INTERNAL_LINE": DOCS_INTERNAL_LINE if docs_internal else "",
+        "DOCS_GATE_HINT": "（过程稿放 `docs/internal/`，定稿可公开的才放 `docs/`）" if docs_internal else "",
         "COMMANDS_BLOCK": commands_block,
         "PROFILE_REDLINES": profile_redlines,
         "LEAD": args.lead,
@@ -347,7 +390,7 @@ def run_bootstrap(args: argparse.Namespace) -> dict:
         if not args.dry_run:
             agents_path.write_text(render("AGENTS.md", ctx), encoding="utf-8")
     elif args.upgrade:
-        upgrade_agents_header(root, agents_path, tier, oss_mode, bool(args.tier), args.dry_run, actions)
+        upgrade_agents_header(root, agents_path, tier, oss_mode, bool(args.tier), args.dry_run, actions, explicit_oss=bool(args.oss_mode))
 
     # 4. CLAUDE.md & GEMINI.md entry aliases
     setup_entry_alias(root, "CLAUDE.md", use_symlink, oss_exclude, info["is_git"], args.dry_run, actions)
@@ -419,6 +462,40 @@ def run_bootstrap(args: argparse.Namespace) -> dict:
             oss_snippet = (TEMPLATES_DIR / "oss-exclude.snippet").read_text(encoding="utf-8")
             append_unique_lines(root, root / ".gitignore", oss_snippet, args.dry_run, actions)
 
+    # 9a. tracked mode: stale local-only rules (e.g. left in .git/info/exclude by a previous exclude-mode run)
+    # would keep collaboration files ignored. Report exact rule locations; never auto-edit ignore files.
+    if oss_tracked and info["is_git"]:
+        collab = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", "HANDOFF.md", "handoff/", "tasks/", "docs/AGENT-PROTOCOL.md"]
+        r_ci = subprocess.run(
+            ["git", "check-ignore", "-v", "--no-index", "--stdin", "-z"],
+            input="\0".join(collab) + "\0",
+            cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        parts = r_ci.stdout.split("\0")
+        stale = [
+            f"{parts[i]}:{parts[i + 1]} `{parts[i + 2]}` → {parts[i + 3]}"
+            for i in range(0, len(parts) - 3, 4)
+            if parts[i] and not parts[i + 2].startswith("!")  # '!' rule = file is re-included, not ignored
+        ]
+        if stale:
+            warnings.append(
+                "OSS 模式为 tracked，但以下忽略规则仍让协作文件被忽略（可能是之前 exclude/gitignore 模式遗留）："
+                f"{stale}。请用户确认后手动删除这些规则行，再运行 validate.py（脚本不会自动修改忽略文件）。"
+            )
+
+    # 9b. Already-tracked internal docs are NOT protected by ignore rules: report, never auto-untrack or delete
+    if docs_internal and info["is_git"]:
+        tracked_internal, idx_err = git_tracked_under(root, "docs/internal")
+        if idx_err:
+            warnings.append(
+                f"无法读取 Git 索引，未能确认 docs/internal/ 下是否有已跟踪文件（{idx_err}）；请修复后运行 validate.py。"
+            )
+        if tracked_internal:
+            warnings.append(
+                "docs/internal/ 下已有被 Git 跟踪的文件，忽略规则对其无效、后续修改仍会入公开仓："
+                f"{tracked_internal[:10]}。请用户确认后自行 `git rm --cached` 或移出该目录（脚本不会自动处理）。"
+            )
+
     # 10. .env.example (Profile A only, skip in OSS exclude/tracked mode to keep public repo clean)
     if "A" in profiles and not oss_exclude and not oss_tracked and not (root / ".env.example").exists():
         env_ex = root / ".env.example"
@@ -452,7 +529,7 @@ def run_bootstrap(args: argparse.Namespace) -> dict:
     # 12. .gitkeep only in empty dirs (skip in OSS exclude mode to avoid polluting public working tree)
     if not oss_exclude:
         for d in needed_dirs:
-            if d.name == "tmp":
+            if d.name == "tmp" or d == root / "docs" / "internal":
                 continue
             is_empty_dir = (not d.exists()) or (d.is_dir() and not any(d.iterdir()))
             will_receive_file = any(
@@ -475,6 +552,7 @@ def run_bootstrap(args: argparse.Namespace) -> dict:
         "use_symlink": use_symlink,
         "dry_run": args.dry_run,
         "actions": actions,
+        "warnings": warnings,
     }
 
 

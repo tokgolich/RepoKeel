@@ -51,7 +51,7 @@ ln -s ~/.skills/repokeel ~/.gemini/config/skills/repokeel
 
 - **Native 3-CLI Dispatch + Extensible `agents.json`**: Built-in support for **Codex CLI**, **Claude Code**, and **Gemini CLI**; extend with any custom local CLI via `~/.config/repokeel/agents.json`.
 - **3 Orthogonal Tiers**: `Lite` (solo relay), `Standard` (regular engineering), and `Parallel` (multi-agent worktrees + `docs/AGENT-PROTOCOL.md` + `claim.py` + `dispatch.py`).
-- **4 OSS Modes (`--oss-mode`)**: `exclude` (default for OSS — writes root-anchored rules to `.git/info/exclude`, keeping public `git status` and `README.md` 100% clean), `tracked` (share rules publicly without touching `README.md`), `gitignore`, and `none`.
+- **4 OSS Modes (`--oss-mode`)**: `exclude` (default for OSS — writes root-anchored rules to `.git/info/exclude`, keeping public `git status` and `README.md` 100% clean; process docs such as research, design drafts, PRDs and prototypes go to local-only `docs/internal/`, and only finalized public docs are committed under `docs/`), `tracked` (share rules publicly without touching `README.md`), `gitignore`, and `none`.
 - **Weighted Industry Profiles**: Automatically matches `Profile A` (Engineering), `B` (FinTech/Quant), `C` (Content/Media), and `D` (AI/Automation) from code & dependency signals.
 - **Git & File Safety**: `claim.py` never runs `git reset --hard`, syncs main index after isolated `GIT_INDEX_FILE` commits, enforces `--coord-ref`, and uses cross-worktree locks; `bootstrap.py` blocks symlink-escape writes; Windows auto-falls back to `@AGENTS.md`.
 
@@ -70,7 +70,7 @@ python3 scripts/dispatch.py review /path/to/repo --to claude
 
 ### Regression Tests
 
-Run all **30 scenarios** (tested on Ubuntu, macOS, and Windows via GitHub Actions, including docs-to-CLI consistency lint):
+Run all **40 scenarios** (tested on Ubuntu, macOS, and Windows via GitHub Actions, including docs-to-CLI consistency lint):
 
 ```bash
 python3 tests/test_skill.py

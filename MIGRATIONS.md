@@ -4,6 +4,20 @@
 
 ---
 
+## v2.2.2（Skill 增量，不改框架版本号 `2026-12-13`：开源仓本地过程文档目录 `docs/internal/`）
+
+### 新增机制
+- 开源仓 `exclude` / `gitignore` 模式新增本地专用过程文档目录 `docs/internal/`（调研、预研、方案草稿、技术/需求设计、原型），根锚定写入忽略规则；`docs/` 其余位置只放定稿可公开文档。
+
+### 增量升级检查项
+- [ ] 运行 `bootstrap.py <dir> --upgrade`（自动沿用 `AGENTS.md` 已记录的 OSS 模式；如需切换，显式加 `--oss-mode <mode>`，新模式会回写到文首）。从 `exclude` / `gitignore` 切到 `tracked` 时，按升级输出的 `warnings` 手动删除遗留的协作文件忽略规则，确认 `.git/info/exclude`（`gitignore` 模式为 `.gitignore`）已追加 `/docs/internal/`。
+- [ ] 若升级输出 `warnings` 提示 `docs/internal/` 下已有被跟踪文件：经用户确认后 `git rm --cached` 或移出该目录（脚本不会自动处理）。
+- [ ] 在本地 `AGENTS.md` 目录结构中补一行 `docs/internal/` 说明，并在 B 档门禁注明过程稿放 `docs/internal/`（升级不会改写已有 `AGENTS.md` 正文）。
+- [ ] 把已在 `docs/` 中、尚未提交且不打算公开的过程文档 `mv` 到 `docs/internal/`；提交前用 `git status --ignored --short` 核对。
+- [ ] 运行 `scripts/validate.py` 验收通过（无 `docs/internal/` 相关警告）。
+
+---
+
 ## `2026-12-13`（v2.2.0：三档治理 + OSS 模式 + 轻量派活/接手引擎 + 防丢红线）
 
 > 注：Skill 升级至 v2.2.0 时，目标项目框架版本保持 `2026-12-13` 不变，已初始化项目无需迁移；若开源仓希望公开协作规范但不改动 README，可使用 `--upgrade --oss-mode tracked` 切换。

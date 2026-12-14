@@ -1,5 +1,19 @@
 # Changelog
 
+## v2.2.2 (2026-12-14)
+- **OSS local-only process docs (`docs/internal/`)**:
+  - `exclude` / `gitignore` modes now ignore `/docs/internal/` and `bootstrap.py` creates it, so research, design drafts, PRDs and prototypes stay local while finalized public docs under `docs/` remain committable.
+  - Rendered `AGENTS.md` documents the split; `validate.py` warns when the rule is missing and errors when `docs/internal/` exists but is not ignored; `bootstrap.py --upgrade` appends the rule to existing repos.
+  - `validate.py` also fails when files under `docs/internal/` are already tracked/staged (ignore rules never apply to the index) and checks every real file, so `*` + `!` negation rules cannot leak drafts; non-ASCII paths handled via `-z` / `core.quotePath=false`.
+  - `bootstrap.py` reports already-tracked internal docs as `warnings` and never auto-untracks or deletes them.
+  - `--upgrade` now keeps the OSS mode recorded in `AGENTS.md` (`gitignore` / `tracked` are no longer silently switched to `exclude`); `detect.py` exposes `existing_oss_mode`.
+  - The B-gate line in generated `AGENTS.md` points OSS process drafts to `docs/internal/` (private repos unchanged).
+  - Tracked-file lookup is shared in `_common.git_tracked_under`: uses `:(icase)` on case-insensitive repos (`Docs/Internal/` is caught) and treats an unreadable index as a validation error instead of "nothing tracked".
+  - An explicit `--upgrade --oss-mode <mode>` is written back to the `AGENTS.md` header (and a missing `OSS 模式` field is filled in), so the next default upgrade and `validate.py` use the new mode.
+  - `AGENTS.md` metadata parsing is shared in `_common.parse_agents_header`: `detect.py`, `bootstrap.py` and `validate.py` read (and upgrades rewrite) only a line-anchored `> 框架版本：` metadata line within the first 10 physical lines (UTF-8 BOM tolerated; no character truncation; fields are `｜`-separated segments that must start with their key, so list items and inline-code examples are ignored; several metadata lines or a duplicated field are rejected by `validate.py` and by every `bootstrap.py` path before any write), so body examples like `OSS 模式：none` are never parsed or modified; `validate.py` warns when the header lacks the OSS field.
+  - Switching to `--oss-mode tracked` reports stale ignore rules that still hide collaboration files (with file:line, skipping `!` re-include rules) instead of silently claiming success; ignore files are never auto-edited.
+  - Added 10 regression scenarios (40 total).
+
 ## v2.2.1 (2026-12-13)
 - **Dispatch Security & Real CLI Execution (`scripts/dispatch.py`, `scripts/_common.py`)**:
   - Switched prompt delivery to `stdin` (eliminating Windows `.cmd` truncation/injection risks) and removed hidden `--command-override` flag from the public CLI.
