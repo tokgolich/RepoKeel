@@ -1115,6 +1115,27 @@ class TestRepoKeel(unittest.TestCase):
                 self.assertEqual(agents.read_text(encoding="utf-8"), ambiguous)
                 self.assertEqual((p / ".gitignore").read_text(encoding="utf-8"), gi_before)
 
+    def test_41_tracked_mode_crlf_gitignore_blank_lines_are_not_stale_rules(self) -> None:
+        # Windows writes .gitignore with CRLF; blank lines must not be reported as rules hiding handoff/ or tasks/
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "CrlfTracked"
+            p.mkdir()
+            init_git(p)
+            (p / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            rc_b, res = run_script("bootstrap.py", str(p), "--oss-mode", "tracked", "--summary", "crlf")
+            self.assertEqual(rc_b, 0, res)
+            gi = p / ".gitignore"
+            gi.write_bytes(gi.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+            self.assertIn(b"\r\n\r\n", gi.read_bytes())
+            rc_u, ru = run_script("bootstrap.py", str(p), "--upgrade")
+            self.assertEqual(rc_u, 0, ru)
+            self.assertEqual(ru["warnings"], [], ru)
+            (p / "handoff" / "note.md").write_text("# n\n", encoding="utf-8")
+            st = subprocess.check_output(
+                ["git", "status", "--porcelain", "--untracked-files=all", "--", "handoff"], cwd=str(p), text=True
+            )
+            self.assertIn("handoff/note.md", st)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

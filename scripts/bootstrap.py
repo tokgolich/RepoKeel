@@ -465,7 +465,10 @@ def run_bootstrap(args: argparse.Namespace) -> dict:
     # 9a. tracked mode: stale local-only rules (e.g. left in .git/info/exclude by a previous exclude-mode run)
     # would keep collaboration files ignored. Report exact rule locations; never auto-edit ignore files.
     if oss_tracked and info["is_git"]:
-        collab = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", "HANDOFF.md", "handoff/", "tasks/", "docs/AGENT-PROTOCOL.md"]
+        # Probe directories through a file inside them: querying 'handoff/' with a trailing slash makes git
+        # report false matches (e.g. a blank CRLF line in a Windows .gitignore), while real files are not ignored.
+        collab = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", "HANDOFF.md", "handoff/.repokeel-probe.md",
+                  "tasks/.repokeel-probe.md", "docs/AGENT-PROTOCOL.md"]
         r_ci = subprocess.run(
             ["git", "check-ignore", "-v", "--no-index", "--stdin", "-z"],
             input="\0".join(collab) + "\0",
