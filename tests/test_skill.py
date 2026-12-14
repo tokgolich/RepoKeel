@@ -2067,11 +2067,28 @@ class TestRepoKeel(unittest.TestCase):
             self.assertTrue(any("No version locations registered" in x for x in re_["errors"]), re_)
             self.assertTrue(any("Not a git repository" in x for x in re_["errors"]), re_)
 
-            # This repository registers its own version locations
-            from detect import SKILL_VERSION
+            # This repository registers its own version locations; the expected version comes from the same
+            # commit the check reads (HEAD), so the release flow "bump, run tests, then commit" is not blocked
             rc_s, rs = run_script("release.py", "check", str(SKILL_DIR), "0.0.1")
             self.assertEqual([f["path"] for f in rs["version_files"]], ["SKILL.md", "scripts/detect.py"])
-            self.assertEqual({f["found"] for f in rs["version_files"]}, {SKILL_VERSION})
+            committed_detect = subprocess.run(["git", "show", f"{rs['commit']}:scripts/detect.py"], cwd=str(SKILL_DIR),
+                                              check=True, capture_output=True, text=True, encoding="utf-8").stdout
+            head_version = re.search(r'^SKILL_VERSION = "([^"]+)"', committed_detect, re.M).group(1)
+            self.assertEqual({f["found"] for f in rs["version_files"]}, {head_version})
+
+            # Bumped in the working tree but not committed yet: the check reports HEAD's version and a dirty tree
+            b = self._release_repo(td, "Bump")
+            (b / "VERSION.txt").write_text("__version__ = '2.4.0'\n", encoding="utf-8")
+            (b / "lib.py").write_text("VERSION = \"2.4.0\"\n", encoding="utf-8")
+            rc_b, rb = run_script("release.py", "check", str(b), "2.4.0")
+            self.assertEqual(rc_b, 1, rb)
+            self.assertEqual([f["found"] for f in rb["version_files"]], ["2.3.0", "2.3.0"])
+            self.assertIn("Working tree is not clean", "\n".join(rb["errors"]))
+            subprocess.run(["git", "commit", "-qam", "bump"], cwd=str(b), check=True)
+            (b / "CHANGELOG.md").write_text("## v2.4.0\n", encoding="utf-8")
+            subprocess.run(["git", "commit", "-qam", "changelog"], cwd=str(b), check=True)
+            rc_b2, rb2 = run_script("release.py", "check", str(b), "2.4.0")
+            self.assertEqual((rc_b2, rb2["errors"]), (0, []), rb2)
 
     def test_61_release_intent_and_checklist(self) -> None:
         skill = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
