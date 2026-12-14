@@ -1860,5 +1860,57 @@ class TestRepoKeel(unittest.TestCase):
             self.assertNotEqual(rc_x, 0, rx)
             self.assertIn("missing in the main checkout", rx["error"])
 
+    def test_58_fifth_review_round_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "Round5"
+            p.mkdir()
+            init_git(p)
+            (p / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            (p / "app.py").write_text("print(1)\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+            run_script("bootstrap.py", str(p), "--summary", "r5", "--tier", "parallel")
+            self._write_card(p, "T002", "in-progress", "", scope="src/")
+            (p / "tasks" / "T002-login.md").rename(p / "tasks" / "T002-other.md")
+
+            # H1: a '----' line or an exotic line break must not end the front matter early for some parsers
+            card = p / "tasks" / "T001-login.md"
+            rel = card.relative_to(p).as_posix()
+            variants = {
+                "dash-line": "---\nid: T001\nstatus: in-progress\nowner: codex\n----\nspec: docs/absent\nwrite_scope: [src/]\n---\n\nbody\n",
+                "u2028": "---\nid: T001\nstatus: in-progress\nowner: codex\u2028spec: docs/absent\nwrite_scope: [src/]\n---\n\nbody\n",
+            }
+            for name, text in variants.items():
+                card.write_text(text, encoding="utf-8")
+                rc_v, vres = run_script("validate.py", str(p), "--strict")
+                self.assertNotEqual(rc_v, 0, (name, vres))
+                reason = "ambiguous '---' line" if name == "dash-line" else "unsupported line-break"
+                self.assertTrue(any(reason in e for e in vres["errors"]), (name, vres))
+                rc_w, rw = run_script("dispatch.py", "work", str(p), rel, "--to", "codex", "--dry-run")
+                self.assertNotEqual(rc_w, 0, (name, rw))
+                self.assertIn(reason, rw["error"])
+                rc_r, rr = run_script("dispatch.py", "review", str(p), "--to", "claude", "--card", rel, "--dry-run")
+                self.assertNotEqual(rc_r, 0, (name, rr))
+                self.assertIn(reason, rr["error"])
+                rc_c, rcl = run_script("claim.py", "claim", str(p), rel, "--agent", "codex", "--no-commit")
+                self.assertNotEqual(rc_c, 0, (name, rcl))
+                self.assertIn(reason, rcl["error"])
+            card.unlink()
+
+            # M1: a differently-cased path to a registered worktree is still matched to that worktree
+            rc_n, rn = run_script("spec.py", "new", str(p), "Login", "--slug", "login")
+            ref = rn["spec_ref"]
+            self._fill_spec(p / ref)
+            self._write_card(p, "T001", "in-progress", ref, scope="app.py")
+            wt = p / ".worktrees" / "T001"
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "agent/codex/T001", str(wt)], cwd=str(p), check=True)
+            self._write_card(wt, "T001", "in-progress", "", scope="app.py")
+            if not (p / ".worktrees" / "t001").exists():
+                self.skipTest("case-sensitive filesystem: differently-cased paths are different directories")
+            for given in (".worktrees/t001/tasks/T001-login.md", str(p / ".worktrees" / "t001" / "tasks" / "T001-login.md")):
+                rc_m, rm = run_script("dispatch.py", "review", str(p), "--to", "claude", "--card", given, "--dry-run")
+                self.assertNotEqual(rc_m, 0, (given, rm))
+                self.assertIn("disagrees between checkouts", rm["error"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

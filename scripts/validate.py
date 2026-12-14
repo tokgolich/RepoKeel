@@ -39,6 +39,7 @@ from _common import (  # noqa: E402
     load_spec_bundle,
     parse_agents_header,
     parse_card_field,
+    split_card,
 )
 
 SKIP_WALK_DIRS = {"node_modules", "target", ".git", ".worktrees", "dist", "build", "__pycache__", ".venv", "venv"}
@@ -62,11 +63,13 @@ def check_alias(root: Path, name: str) -> tuple[bool, str]:
 
 
 def parse_write_scopes(task_file: Path) -> tuple[str, str, list[str]]:
-    txt = task_file.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
-    m = re.match(r"^---\n(.*?)\n---", txt, re.S)
-    if not m:
+    try:
+        parts = split_card(task_file.read_text(encoding="utf-8", errors="ignore"), task_file.name)
+    except CardFieldError:
+        return task_file.stem, "invalid", []  # reported as an error by the spec gate (check 12)
+    if parts is None:
         return task_file.stem, "unknown", []
-    fm = m.group(1)
+    fm = parts[0]
     tid = re.search(r"^id[ \t]*:[ \t]*(.*)$", fm, re.M)
     status = re.search(r"^status[ \t]*:[ \t]*(.*)$", fm, re.M)
     scopes: list[str] = []

@@ -32,10 +32,10 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from _common import (  # noqa: E402
     SPEC_EMBED_LIMIT,
     CardFieldError,
-    assert_no_duplicate_keys,
     clean_scalar,
     ensure_utf8_stdio,
     load_spec_bundle,
+    split_card,
     parse_card_field,
     validate_task_id,
 )
@@ -120,16 +120,15 @@ def build_command(agent_cfg: dict, binary: str, readonly: bool, model: str = "")
 
 
 def parse_card(card_path: Path) -> dict:
-    txt = card_path.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
-    m = re.match(r"^---\n(.*?)\n---\n(.*)$", txt, re.S)
+    txt = card_path.read_text(encoding="utf-8", errors="ignore")
     meta: dict[str, object] = {"scopes": [], "body": txt}
-    if not m:
-        return meta
-    fm, body = m.group(1), m.group(2)
     try:
-        assert_no_duplicate_keys(fm, card_path.name)  # same rule as validate.py / claim.py
+        parts = split_card(txt, card_path.name)  # same extractor and key rules as validate.py / claim.py
     except CardFieldError as exc:
         raise RuntimeError(str(exc)) from exc
+    if parts is None:
+        return meta
+    fm, body = parts
     meta["body"] = body.strip()
     in_scope = False
     scopes: list[str] = []
@@ -220,12 +219,20 @@ def review_card_and_spec(repo: Path, card: str) -> str:
     # '.worktrees/T001/tasks/T001.md' given from the main checkout is compared with 'tasks/T001.md'
     raw = Path(card)
     abs_card = (raw if raw.is_absolute() else repo / raw).resolve()
-    candidates = {main_root, repo, *get_registered_worktrees(repo).keys()}
-    owners = [r for r in candidates if abs_card.is_relative_to(r)]
-    if not owners:
+    candidates = list(dict.fromkeys([main_root, repo, *get_registered_worktrees(repo).keys()]))
+    # Match by filesystem identity, deepest directory first: on case-insensitive filesystems
+    # '.worktrees/t001' and the registered '.worktrees/T001' are the same directory
+    owner: Path | None = None
+    rel: Path | None = None
+    for parent in abs_card.parents:
+        if not parent.is_dir():
+            continue
+        hit = next((r for r in candidates if r.is_dir() and os.path.samefile(parent, r)), None)
+        if hit is not None:
+            owner, rel = hit, abs_card.relative_to(parent)
+            break
+    if owner is None or rel is None:
         raise RuntimeError(f"Task card must reside inside the repository: {card}")
-    owner = max(owners, key=lambda r: len(r.parts))
-    rel = abs_card.relative_to(owner)
     roots = list(dict.fromkeys([main_root, repo, owner]))
     found: dict[Path, Path] = {}
     for root in roots:

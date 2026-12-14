@@ -288,14 +288,43 @@ def assert_no_duplicate_keys(frontmatter: str, card_name: str) -> None:
         raise CardFieldError(f"{card_name}: front-matter fields appear more than once: {dups}")
 
 
+# Characters str.splitlines() treats as line breaks besides '\n': a parser splitting on '\n' and one using
+# splitlines() would see different lines, so cards containing them in the front matter are refused.
+_EXOTIC_LINE_BREAKS = "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+
+
+def split_card(text: str, card_name: str = "task card") -> tuple[str, str] | None:
+    """The single front-matter extractor used by claim, dispatch and validate: (front matter, body).
+
+    The card must start with a line '---' and the front matter ends at the first line that is exactly '---'.
+    Returns None when the card has no front matter at all. Raises CardFieldError when the result could be
+    read differently by another parser (a line starting with '---' that is not the closing fence, exotic
+    line breaks, malformed or duplicated keys).
+    """
+    norm = text.replace("\r\n", "\n")
+    lines = norm.split("\n")
+    if not lines or lines[0] != "---":
+        return None
+    try:
+        end = lines.index("---", 1)
+    except ValueError:
+        raise CardFieldError(f"{card_name}: front matter is not closed by a '---' line") from None
+    fm_lines = lines[1:end]
+    fm = "\n".join(fm_lines)
+    if any(ch in fm for ch in _EXOTIC_LINE_BREAKS):
+        raise CardFieldError(f"{card_name}: front matter contains unsupported line-break characters")
+    if any(l.startswith("---") for l in fm_lines):
+        raise CardFieldError(f"{card_name}: ambiguous '---' line inside the front matter")
+    assert_no_duplicate_keys(fm, card_name)
+    return fm, "\n".join(lines[end + 1:])
+
+
 def parse_card_field(card_path: Path, key: str) -> str:
     """Read one scalar front-matter field (e.g. 'spec') from a task card; '' when absent or empty."""
-    txt = card_path.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
-    m = re.match(r"^---\n(.*?)\n---", txt, re.S)
-    if not m:
+    parts = split_card(card_path.read_text(encoding="utf-8", errors="ignore"), card_path.name)
+    if parts is None:
         return ""
-    assert_no_duplicate_keys(m.group(1), card_path.name)
-    hit = re.search(rf"^{re.escape(key)}[ \t]*:[ \t]*(.*)$", m.group(1), re.M)
+    hit = re.search(rf"^{re.escape(key)}[ \t]*:[ \t]*(.*)$", parts[0], re.M)
     return clean_scalar(hit.group(1)) if hit else ""
 
 
