@@ -31,6 +31,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from _common import (  # noqa: E402
     SPEC_DRAFT_OK_STATUSES,
+    CardFieldError,
     ensure_utf8_stdio,
     git_tracked_under,
     infer_coord_ref,
@@ -372,10 +373,18 @@ def validate_workspace(root: Path, strict: bool = False, since_ref: str = "") ->
     spec_issues: list[str] = []
     if tasks_dir.is_dir():
         for tf in sorted(tasks_dir.glob("T*.md")):
-            spec_ref = parse_card_field(tf, "spec")
+            tid = tf.stem
+            try:
+                # Same parser as dispatch.py, so the gate and dispatching can never disagree on a card
+                spec_ref = parse_card_field(tf, "spec")
+                st = parse_card_field(tf, "status") or "todo"
+                tid = parse_card_field(tf, "id") or tid
+            except CardFieldError as exc:
+                errors.append(f"Task card {tf.name}: {exc}")
+                spec_issues.append(tid)
+                continue
             if not spec_ref:
                 continue
-            tid, st, _ = parse_write_scopes(tf)
             b = load_spec_bundle(root, spec_ref)
             if b["error"]:
                 errors.append(f"Task {tid}: {b['error']}")

@@ -176,7 +176,8 @@ SPEC_FILES = ("spec.md", "design.md")
 SPEC_EMBED_LIMIT = 50000
 # Task statuses (claim.py state machine) in which a referenced spec may still be a draft
 SPEC_DRAFT_OK_STATUSES = frozenset({"todo"})
-SPEC_PROBE = "docs/internal/.repokeel-probe.md"
+# Non-hidden probe: a global "." rule ignoring dotfiles must not make an unprotected docs/internal/ look safe
+SPEC_PROBE = "docs/internal/repokeel-probe.md"
 
 
 def process_docs_root(root: Path) -> Path:
@@ -205,16 +206,47 @@ def process_docs_root(root: Path) -> Path:
     )
 
 
+def assert_local_only(root: Path, docs_root: Path, targets: list[Path]) -> None:
+    """When process docs go to docs/internal/, every real target path must be git-ignored (checked one by one,
+    so dotfile-only or negation rules cannot leak a spec into the public repo). No-op for public docs/."""
+    if docs_root.name != "internal":
+        return
+    is_git = subprocess.run(
+        ["git", "rev-parse", "--is-inside-work-tree"], cwd=str(root), capture_output=True, text=True
+    ).returncode == 0
+    if not is_git:
+        return
+    rels = [t.relative_to(root).as_posix() for t in targets]
+    r = subprocess.run(
+        ["git", "check-ignore", "--no-index", "--stdin", "-z"],
+        input="\0".join(rels) + "\0",
+        cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    ignored = {x for x in r.stdout.split("\0") if x}
+    leaks = [x for x in rels if x not in ignored]
+    if leaks:
+        raise RuntimeError(
+            f"Refusing to write local-only process docs that git would NOT ignore: {leaks}; "
+            "add '/docs/internal/' to the ignore rules (bootstrap.py --upgrade) and remove negation rules"
+        )
+
+
+class CardFieldError(ValueError):
+    """A task card front-matter field is duplicated, so scripts could disagree on its value."""
+
+
 def parse_card_field(card_path: Path, key: str) -> str:
     """Read one scalar front-matter field (e.g. 'spec') from a task card; '' when absent or empty."""
     txt = card_path.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
     m = re.match(r"^---\n(.*?)\n---", txt, re.S)
     if not m:
         return ""
-    m_k = re.search(rf"^{re.escape(key)}\s*:[ \t]*(.*)$", m.group(1), re.M)
-    if not m_k:
+    hits = re.findall(rf"^{re.escape(key)}[ \t]*:[ \t]*(.*)$", m.group(1), re.M)
+    if not hits:
         return ""
-    return re.sub(r"\s+#.*$", "", m_k.group(1)).strip().strip("'\"")
+    if len(hits) > 1:
+        raise CardFieldError(f"{card_path.name}: front-matter field '{key}' appears {len(hits)} times")
+    return re.sub(r"\s+#.*$", "", hits[0]).strip().strip("'\"")
 
 
 def load_spec_bundle(repo: Path, spec_ref: str) -> dict:
