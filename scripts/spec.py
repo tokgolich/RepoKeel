@@ -16,8 +16,11 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
 import re
+import shutil
 import sys
+import time
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -42,13 +45,48 @@ def render(template_name: str, ctx: dict[str, str]) -> str:
     return txt
 
 
+ADR_LOCK_STALE_SECONDS = 60
+
+
 def write_new(root: Path, path: Path, content: str, dry_run: bool) -> None:
+    """Create a file that must not exist yet; 'x' mode makes the existence check and creation atomic."""
     assert_safe_write_path(root, path)
     if path.exists() or path.is_symlink():
         raise FileExistsError(f"Refusing to overwrite existing file: {path.relative_to(root).as_posix()}")
     if not dry_run:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8", newline="\n")
+        with path.open("x", encoding="utf-8", newline="\n") as f:
+            f.write(content)
+
+
+class DirLock:
+    """Cross-process lock via atomic mkdir (works on every OS); stale locks are reclaimed."""
+
+    def __init__(self, path: Path, timeout: float = 10.0) -> None:
+        self.path = path
+        self.timeout = timeout
+
+    def __enter__(self) -> "DirLock":
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                self.path.mkdir()
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - self.path.stat().st_mtime > ADR_LOCK_STALE_SECONDS:
+                        os.rmdir(self.path)
+                        continue
+                except OSError:
+                    pass
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"Timed out waiting for lock {self.path}")
+                time.sleep(0.05)
+
+    def __exit__(self, *exc: object) -> None:
+        try:
+            os.rmdir(self.path)
+        except OSError:
+            pass
 
 
 def cmd_new(args: argparse.Namespace) -> dict:
@@ -59,10 +97,18 @@ def cmd_new(args: argparse.Namespace) -> dict:
     if folder.exists():
         raise FileExistsError(f"Spec folder already exists: {spec_ref}")
     ctx = {"TITLE": args.title, "DATE": today.isoformat(), "SPEC_REF": spec_ref}
-    created = []
-    for tpl, name in (("SPEC.md", "spec.md"), ("DESIGN.md", "design.md")):
-        write_new(root, folder / name, render(tpl, ctx), args.dry_run)
-        created.append(f"{spec_ref}/{name}")
+    files = [("SPEC.md", "spec.md"), ("DESIGN.md", "design.md")]
+    created = [f"{spec_ref}/{name}" for _, name in files]
+    assert_safe_write_path(root, folder / "spec.md")
+    if not args.dry_run:
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        folder.mkdir()  # atomic claim: a concurrent run with the same title fails here
+        try:
+            for tpl, name in files:
+                write_new(root, folder / name, render(tpl, ctx), False)
+        except BaseException:
+            shutil.rmtree(folder, ignore_errors=True)  # never leave a half-created spec behind
+            raise
     return {
         "ok": True,
         "action": "new",
@@ -76,15 +122,27 @@ def cmd_new(args: argparse.Namespace) -> dict:
 def cmd_adr(args: argparse.Namespace) -> dict:
     root = Path(args.repo).resolve()
     adr_dir = process_docs_root(root) / "adr"
-    used = [
-        int(m.group(1))
-        for p in (adr_dir.iterdir() if adr_dir.is_dir() else [])
-        if (m := re.match(r"^ADR-(\d{4})-", p.name))
-    ]
-    num = f"{(max(used) + 1) if used else 1:04d}"
-    path = adr_dir / f"ADR-{num}-{make_slug(args.title, args.slug)}.md"
-    ctx = {"TITLE": args.title, "DATE": datetime.date.today().isoformat(), "ADR_ID": f"ADR-{num}"}
-    write_new(root, path, render("ADR.md", ctx), args.dry_run)
+    slug = make_slug(args.title, args.slug)
+    assert_safe_write_path(root, adr_dir / "x.md")
+
+    def allocate() -> Path:
+        used = [
+            int(m.group(1))
+            for p in (adr_dir.iterdir() if adr_dir.is_dir() else [])
+            if (m := re.match(r"^ADR-(\d{4})-", p.name))
+        ]
+        return adr_dir / f"ADR-{(max(used) + 1) if used else 1:04d}-{slug}.md"
+
+    if args.dry_run:
+        path = allocate()
+    else:
+        adr_dir.mkdir(parents=True, exist_ok=True)
+        with DirLock(adr_dir / ".adr.lock"):  # numbering + creation are one critical section
+            path = allocate()
+            num = path.name[4:8]
+            ctx = {"TITLE": args.title, "DATE": datetime.date.today().isoformat(), "ADR_ID": f"ADR-{num}"}
+            write_new(root, path, render("ADR.md", ctx), False)
+    num = path.name[4:8]
     return {"ok": True, "action": "adr", "dry_run": args.dry_run, "adr_id": f"ADR-{num}",
             "created": [path.relative_to(root).as_posix()]}
 

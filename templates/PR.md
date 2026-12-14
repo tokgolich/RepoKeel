@@ -11,7 +11,7 @@
 [待填写：影响范围、兼容性、回滚方式；没有就写「无」]
 
 ## 自查清单
-- [ ] 提交信息符合 Conventional Commits（`feat:` / `fix:` / `docs:` / `refactor:` / `test:` / `chore:`）
+- [ ] 提交信息符合 Conventional Commits（`feat:` / `fix:` / `docs:` / `refactor:` / `test:` / `perf:` / `chore:` / `ci:`；破坏性变更加 `!`）
 - [ ] 改动限定在任务范围内（最小改动，未顺手重构无关代码）
 - [ ] 新增或修改的逻辑有测试，全部测试通过
 - [ ] 相关文档已同步（活文档、CHANGELOG、AGENTS.md / HANDOFF.md 按需）

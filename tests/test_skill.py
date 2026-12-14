@@ -1181,7 +1181,7 @@ class TestRepoKeel(unittest.TestCase):
                 self.assertEqual(rc_b, 0, res)
                 handoff = (p / "HANDOFF.md").read_text(encoding="utf-8")
                 agents = (p / "AGENTS.md").read_text(encoding="utf-8")
-                self.assertNotIn("**本文件仅 Lead 改写**", handoff)
+                self.assertNotIn("**本文件仅 Lead", handoff)
                 self.assertIn("视为受托", handoff)
                 self.assertIn("已敲定的关键决策」须用户确认", handoff)
                 self.assertIn("视为受托可直接刷新", agents)
@@ -1195,10 +1195,21 @@ class TestRepoKeel(unittest.TestCase):
             self.assertEqual(rc_q, 0, rq)
             handoff_p = (q / "HANDOFF.md").read_text(encoding="utf-8")
             agents_p = (q / "AGENTS.md").read_text(encoding="utf-8")
-            self.assertIn("**本文件仅 Lead 改写**", handoff_p)
+            self.assertIn("**本文件仅 Lead（用户）改写**", handoff_p)
             self.assertNotIn("受托", handoff_p + agents_p)
-            self.assertIn("由 Lead 执行，Worker 只在任务卡提议", agents_p)
+            self.assertIn("由 Lead 执行，其他 Agent 只在任务卡提议", agents_p)
             self.assertNotIn("{{", handoff_p + agents_p)
+
+            # Standard with an agent as Lead: no delegation either (only that Lead edits)
+            r = Path(td) / "Tier-agent-lead"
+            r.mkdir()
+            init_git(r)
+            rc_r, rr = run_script("bootstrap.py", str(r), "--tier", "standard", "--lead", "claude", "--summary", "al")
+            self.assertEqual(rc_r, 0, rr)
+            handoff_r = (r / "HANDOFF.md").read_text(encoding="utf-8")
+            agents_r = (r / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("**本文件仅 Lead（claude）改写**", handoff_r)
+            self.assertNotIn("受托", handoff_r + agents_r)
 
 
     def _fill_spec(self, folder: Path) -> None:
@@ -1299,15 +1310,16 @@ class TestRepoKeel(unittest.TestCase):
 
             rc_n, rn = run_script("spec.py", "new", str(p), "Login", "--slug", "login")
             ref = rn["spec_ref"]
-            # Unfilled spec: warning while todo, error once doing
+            # Unfilled spec: warning while todo, error once the task leaves todo (real claim.py statuses)
             self._write_card(p, "T001", "todo", ref)
             rc3, v3 = run_script("validate.py", str(p))
             self.assertEqual(rc3, 0, v3)
             self.assertTrue(any("[待填写" in w for w in v3["warnings"]), v3)
-            self._write_card(p, "T001", "doing", ref)
-            rc4, v4 = run_script("validate.py", str(p))
-            self.assertNotEqual(rc4, 0, v4)
-            self.assertEqual(v4["checks"]["spec_gate_issues"], ["T001"])
+            for started in ("claimed", "in-progress", "review", "done"):
+                self._write_card(p, "T001", started, ref)
+                rc4, v4 = run_script("validate.py", str(p))
+                self.assertNotEqual(rc4, 0, (started, v4))
+                self.assertEqual(v4["checks"]["spec_gate_issues"], ["T001"])
             # design.md removed -> error
             self._fill_spec(p / ref)
             (p / ref / "design.md").rename(p / ref / "design.bak")
@@ -1380,6 +1392,158 @@ class TestRepoKeel(unittest.TestCase):
                 self.assertIn(section, pr)
             rc_v, vres = run_script("validate.py", str(p))
             self.assertEqual(rc_v, 0, vres)
+
+    def test_48_spec_templates_guidance_never_trips_the_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "Guidance"
+            p.mkdir()
+            init_git(p)
+            run_script("bootstrap.py", str(p), "--summary", "g", "--tier", "standard")
+            rc_n, rn = run_script("spec.py", "new", str(p), "Login", "--slug", "login")
+            self.assertEqual(rc_n, 0, rn)
+            folder = p / rn["spec_ref"]
+            for name in ("spec.md", "design.md"):
+                lines = (folder / name).read_text(encoding="utf-8").splitlines()
+                # Guidance (blockquote) lines keep no marker: filling only the real fields must pass the gate
+                self.assertFalse([l for l in lines if l.startswith(">") and "[待填写" in l], name)
+                body = "\n".join(l if l.startswith(">") else re.sub(r"\[待填写[^\]]*\]", "已填写", l) for l in lines)
+                (folder / name).write_text(body + "\n", encoding="utf-8")
+            card = self._write_card(p, "T001", "in-progress", rn["spec_ref"])
+            rc_v, vres = run_script("validate.py", str(p), "--strict")
+            self.assertEqual(rc_v, 0, vres)
+            rc_w, rw = run_script("dispatch.py", "work", str(p), card.relative_to(p).as_posix(), "--to", "codex", "--dry-run")
+            self.assertEqual(rc_w, 0, rw)
+
+    def test_49_spec_symlink_escape_and_oversized_specs_are_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "Escape"
+            p.mkdir()
+            init_git(p)
+            run_script("bootstrap.py", str(p), "--summary", "e", "--tier", "standard")
+            rc_n, rn = run_script("spec.py", "new", str(p), "Login", "--slug", "login")
+            ref = rn["spec_ref"]
+            self._fill_spec(p / ref)
+            card = self._write_card(p, "T001", "todo", ref)
+            rel = card.relative_to(p).as_posix()
+
+            # Oversized spec: rejected (never truncated) for work and review, error in validate once started
+            big = p / ref / "spec.md"
+            orig = big.read_text(encoding="utf-8")
+            big.write_text(orig + "\n" + "x" * 50001 + "\n- **AC-99**：尾部验收标准\n", encoding="utf-8")
+            rc_w, rw = run_script("dispatch.py", "work", str(p), rel, "--to", "codex", "--dry-run")
+            self.assertNotEqual(rc_w, 0, rw)
+            self.assertIn("exceed", rw["error"])
+            rc_r, rr = run_script("dispatch.py", "review", str(p), "--to", "claude", "--card", rel, "--dry-run")
+            self.assertNotEqual(rc_r, 0, rr)
+            self._write_card(p, "T001", "in-progress", ref)
+            rc_v, vres = run_script("validate.py", str(p))
+            self.assertTrue(any("too long" in e for e in vres["errors"]), vres)
+            big.write_text(orig, encoding="utf-8")
+
+            if not probe_symlink():
+                self.skipTest("symlinks not supported on this runner")
+            secret = Path(td) / "outside-secret.txt"
+            secret.write_text("TOP-SECRET-OUTSIDE\n", encoding="utf-8")
+            (p / ref / "design.md").unlink()
+            os.symlink(secret, p / ref / "design.md")
+            rc_s, rs = run_script("dispatch.py", "work", str(p), rel, "--to", "codex", "--dry-run")
+            self.assertNotEqual(rc_s, 0, rs)
+            self.assertIn("escapes the repository via symlink", rs["error"])
+            self.assertNotIn("TOP-SECRET-OUTSIDE", json.dumps(rs, ensure_ascii=False))
+            rc_sv, sv = run_script("validate.py", str(p))
+            self.assertTrue(any("via symlink" in e for e in sv["errors"]), sv)
+
+    def test_50_process_docs_root_never_falls_back_to_public_docs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "OssRoot"
+            p.mkdir()
+            init_git(p)
+            (p / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            run_script("bootstrap.py", str(p), "--summary", "oss")
+            agents = p / "AGENTS.md"
+            orig = agents.read_text(encoding="utf-8")
+            # Ambiguous header (duplicated field): refuse, write nothing
+            agents.write_text(orig.replace("OSS 模式：exclude", "OSS 模式：exclude｜OSS 模式：exclude", 1), encoding="utf-8")
+            rc_c, rc = run_script("spec.py", "new", str(p), "Login", "--slug", "login")
+            self.assertNotEqual(rc_c, 0, rc)
+            self.assertIn("ambiguous", rc["error"])
+            self.assertFalse((p / "docs" / "specs").exists())
+            self.assertFalse((p / "docs" / "internal" / "specs").exists())
+            # AGENTS.md missing (e.g. fresh worktree) but docs/internal/ is git-ignored: still internal
+            agents.unlink()
+            rc_m, rm = run_script("spec.py", "adr", str(p), "Decision", "--slug", "decision")
+            self.assertEqual(rc_m, 0, rm)
+            self.assertEqual(rm["created"], ["docs/internal/adr/ADR-0001-decision.md"])
+
+            # Uninitialised repo with no recorded mode and no ignore rule: refuse instead of guessing docs/
+            q = Path(td) / "Bare"
+            q.mkdir()
+            init_git(q)
+            rc_q, rq = run_script("spec.py", "new", str(q), "Login", "--slug", "login")
+            self.assertNotEqual(rc_q, 0, rq)
+            self.assertIn("Cannot determine the OSS mode", rq["error"])
+            self.assertFalse((q / "docs").exists())
+
+    def test_51_review_from_task_worktree_reads_card_and_spec_from_main_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "WtReview"
+            p.mkdir()
+            init_git(p)
+            (p / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            (p / "app.py").write_text("print(1)\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+            run_script("bootstrap.py", str(p), "--summary", "wt", "--tier", "parallel")
+            rc_n, rn = run_script("spec.py", "new", str(p), "Login", "--slug", "login")
+            ref = rn["spec_ref"]
+            self._fill_spec(p / ref)
+            (p / ref / "spec.md").write_text(
+                (p / ref / "spec.md").read_text(encoding="utf-8") + "\n- **AC-7**：MAIN-CHECKOUT-SPEC\n", encoding="utf-8")
+            card = self._write_card(p, "T001", "in-progress", ref, scope="app.py")
+            rel = card.relative_to(p).as_posix()
+            wt = Path(td) / "wt-T001"
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "agent/codex/T001", str(wt)], cwd=str(p), check=True)
+            self.assertFalse((wt / rel).exists())  # tasks/ and docs/internal/ are ignored: absent in the worktree
+            (wt / "app.py").write_text("print(2)\n", encoding="utf-8")
+
+            rc_r, rr = run_script("dispatch.py", "review", str(wt), "--to", "claude", "--card", rel, "--dry-run")
+            self.assertEqual(rc_r, 0, rr)
+            self.assertIn("读取自主工作区", rr["prompt"])
+            self.assertIn("MAIN-CHECKOUT-SPEC", rr["prompt"])
+            self.assertIn("逐条对照 spec.md 的验收标准", rr["prompt"])
+            # An explicitly requested card that exists nowhere is an error, never silently skipped
+            rc_x, rx = run_script("dispatch.py", "review", str(wt), "--to", "claude", "--card", "tasks/T999-x.md", "--dry-run")
+            self.assertNotEqual(rc_x, 0, rx)
+            self.assertIn("Task card not found", rx["error"])
+
+    def test_52_concurrent_spec_and_adr_creation_never_overwrite_or_duplicate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "Concurrent"
+            p.mkdir()
+            init_git(p)
+            run_script("bootstrap.py", str(p), "--summary", "c", "--tier", "standard")
+            env = os.environ.copy()
+            env["PYTHONUTF8"] = "1"
+            procs = [
+                subprocess.Popen([PYTHON, str(SCRIPTS_DIR / "spec.py"), "adr", str(p), f"Decision {i}", "--slug", f"d{i}"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+                for i in range(6)
+            ]
+            outs = [json.loads(pr.communicate()[0].decode("utf-8")) for pr in procs]
+            self.assertTrue(all(o["ok"] for o in outs), outs)
+            ids = sorted(o["adr_id"] for o in outs)
+            self.assertEqual(ids, [f"ADR-{i:04d}" for i in range(1, 7)])
+            self.assertFalse((p / "docs" / "adr" / ".adr.lock").exists())
+
+            procs = [
+                subprocess.Popen([PYTHON, str(SCRIPTS_DIR / "spec.py"), "new", str(p), "Same", "--slug", "same"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+                for _ in range(4)
+            ]
+            outs = [json.loads(pr.communicate()[0].decode("utf-8")) for pr in procs]
+            self.assertEqual(sum(1 for o in outs if o["ok"]), 1, outs)
+            folder = p / next(o["spec_ref"] for o in outs if o["ok"])
+            self.assertEqual(sorted(x.name for x in folder.iterdir()), ["design.md", "spec.md"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

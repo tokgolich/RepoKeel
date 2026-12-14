@@ -171,16 +171,38 @@ def parse_agents_header(text: str) -> dict:
 # ---- Spec-driven development (SPEC -> DESIGN -> task cards) ----
 UNFILLED_MARK = "[待填写"
 SPEC_FILES = ("spec.md", "design.md")
-SPEC_EMBED_LIMIT = 8000
+# Specs are embedded whole into dispatch briefs (a fresh worktree may not contain ignored docs/internal/),
+# so nothing may be cut off: anything larger is rejected and must be split, never truncated.
+SPEC_EMBED_LIMIT = 50000
+# Task statuses (claim.py state machine) in which a referenced spec may still be a draft
+SPEC_DRAFT_OK_STATUSES = frozenset({"todo"})
+SPEC_PROBE = "docs/internal/.repokeel-probe.md"
 
 
 def process_docs_root(root: Path) -> Path:
-    """Where process docs (specs, designs, ADRs) live: docs/internal/ in OSS exclude/gitignore mode, else docs/."""
+    """Where process docs (specs, designs, ADRs) go: docs/internal/ in OSS exclude/gitignore mode, else docs/.
+
+    Never guesses towards the public docs/: an ambiguous AGENTS.md header raises; when the OSS mode is not
+    recorded (e.g. AGENTS.md is missing in a fresh worktree because it is git-ignored), docs/internal/ is used
+    if git already ignores it, otherwise the caller must initialise the repo first.
+    """
     agents = root / "AGENTS.md"
-    mode = None
     if agents.is_file():
-        mode = parse_agents_header(agents.read_text(encoding="utf-8", errors="ignore"))["oss_mode"]
-    return root / "docs" / ("internal" if mode in ("exclude", "gitignore") else "")
+        hdr = parse_agents_header(agents.read_text(encoding="utf-8", errors="ignore"))
+        if hdr["conflict"]:
+            raise RuntimeError(f"AGENTS.md header is ambiguous ({hdr['conflict']}); cannot decide where process docs go")
+        if hdr["oss_mode"]:
+            return root / "docs" / ("internal" if hdr["oss_mode"] in ("exclude", "gitignore") else "")
+    r = subprocess.run(
+        ["git", "check-ignore", "-q", "--no-index", SPEC_PROBE],
+        cwd=str(root), capture_output=True, text=True,
+    )
+    if r.returncode == 0:
+        return root / "docs" / "internal"
+    raise RuntimeError(
+        "Cannot determine the OSS mode (AGENTS.md missing or without 'OSS 模式'); "
+        "run bootstrap.py first or work from the main checkout"
+    )
 
 
 def parse_card_field(card_path: Path, key: str) -> str:
@@ -198,10 +220,11 @@ def parse_card_field(card_path: Path, key: str) -> str:
 def load_spec_bundle(repo: Path, spec_ref: str) -> dict:
     """Resolve a task card's `spec:` folder (relative to repo) and read spec.md / design.md.
 
-    Returns {"dir", "files": {name: text}, "missing": [...], "unfilled": [...], "error"}; never raises.
-    The folder must stay inside the repo (no '..' or symlink escape).
+    Returns {"dir", "files": {name: text}, "missing", "unfilled", "too_long", "error"}; never raises.
+    The folder AND every file must resolve inside the repo (no '..', absolute path or symlink escape),
+    because the content is sent to other agents.
     """
-    res: dict = {"dir": None, "files": {}, "missing": [], "unfilled": [], "error": None}
+    res: dict = {"dir": None, "files": {}, "missing": [], "unfilled": [], "too_long": [], "error": None}
     ref = spec_ref.strip().rstrip("/")
     if not ref:
         res["error"] = "empty spec reference"
@@ -217,6 +240,13 @@ def load_spec_bundle(repo: Path, spec_ref: str) -> dict:
         return res
     for name in SPEC_FILES:
         f = target / name
+        if not (f.exists() or f.is_symlink()):
+            res["missing"].append(name)
+            continue
+        if not f.resolve().is_relative_to(repo_res):
+            res["error"] = f"spec file escapes the repository via symlink: {spec_ref}/{name}"
+            res["files"] = {}
+            return res
         if not f.is_file():
             res["missing"].append(name)
             continue
@@ -224,4 +254,6 @@ def load_spec_bundle(repo: Path, spec_ref: str) -> dict:
         res["files"][name] = txt
         if UNFILLED_MARK in txt:
             res["unfilled"].append(name)
+        if len(txt) > SPEC_EMBED_LIMIT:
+            res["too_long"].append(name)
     return res

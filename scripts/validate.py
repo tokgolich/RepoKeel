@@ -14,7 +14,7 @@
 10. HANDOFF.md recent index entries <= 10 (warning by default; error under --strict)
 11. No leftover merged worktrees under .worktrees/ (warning by default; error under --strict)
 12. Spec gate: task cards with `spec:` point to an in-repo folder holding spec.md + design.md;
-    unfilled '[待填写' markers are an error once the task is doing/review/done (warning while todo)
+    unfilled '[待填写' markers or over-long files are an error once the task leaves 'todo' (warning while todo)
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from _common import (  # noqa: E402
+    SPEC_DRAFT_OK_STATUSES,
     ensure_utf8_stdio,
     git_tracked_under,
     infer_coord_ref,
@@ -383,9 +384,14 @@ def validate_workspace(root: Path, strict: bool = False, since_ref: str = "") ->
             if b["missing"]:
                 errors.append(f"Task {tid}: spec folder {spec_ref} is missing {b['missing']}")
                 spec_issues.append(tid)
+            draft_ok = st in SPEC_DRAFT_OK_STATUSES
             if b["unfilled"]:
                 msg = f"Task {tid} ({st}): {b['unfilled']} under {spec_ref} still contain '[待填写' markers"
-                (errors if st in ("doing", "review", "done") else warnings).append(msg)
+                (warnings if draft_ok else errors).append(msg)
+                spec_issues.append(tid)
+            if b["too_long"]:
+                msg = f"Task {tid} ({st}): {b['too_long']} under {spec_ref} are too long to embed; split the requirement"
+                (warnings if draft_ok else errors).append(msg)
                 spec_issues.append(tid)
     checks["spec_gate_issues"] = sorted(set(spec_issues))
 

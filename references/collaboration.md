@@ -6,7 +6,8 @@
 
 ## 1. 角色分工（Roles）
 - **Lead（负责人）**：用户本人或用户指定的唯一 Agent（委托时在 `HANDOFF.md` 写明委托范围）。独占写权限：`AGENTS.md`、`HANDOFF.md`、`docs/AGENT-PROTOCOL.md`、共享契约（`shared/` 与已锁定 `docs/`）、任务拆分与主干合并。
-  - **受托更新（`Lite` / `Standard`）**：Lead 为用户本人时，按用户指令工作的 Agent 视为受托，可按收尾 DoD 增量刷新 `HANDOFF.md`（当前阶段、目录状态、待办、日志索引、最后更新）与 `AGENTS.md`，并须在自己的 `handoff/` 日志注明「受托更新了哪些段落」；「已敲定的关键决策」仍须用户确认后才能改，`session.py handoff` 用 `--as-lead` 执行。
+  - **受托更新（`Lite` / `Standard`，且 Lead 为用户本人）**：Lead 为用户本人时（`bootstrap.py --lead` 为默认的「用户」），按用户指令工作的 Agent 视为受托，可按收尾 DoD 增量刷新 `HANDOFF.md`（当前阶段、目录状态、待办、日志索引、最后更新）与 `AGENTS.md`，并须在自己的 `handoff/` 日志注明「受托更新了哪些段落」；「已敲定的关键决策」仍须用户确认后才能改，`session.py handoff` 用 `--as-lead` 执行。
+  - **用户指定某个 Agent 为 Lead 时不适用受托**：只有该 Lead 改写，其他 Agent 在任务卡提议。
   - **`Parallel` 档不适用受托**：Worker 一律不改 `HANDOFF.md` / `AGENTS.md`，只在任务卡留言区提议，由 Lead 汇总刷新。
 - **Worker（执行者）**：只做自己认领的任务，只写任务卡 `write_scope` 内路径。
 - **Reviewer（复查者）**：

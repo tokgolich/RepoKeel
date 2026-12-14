@@ -36,6 +36,8 @@ from _common import (  # noqa: E402
 )
 from detect import CURRENT_VERSION, detect_workspace  # noqa: E402
 
+USER_LEAD_NAMES = {"用户", "user", "用户本人"}
+
 PROFILE_REDLINES = {
     "A": (
         "- **软件研发（Profile A）**：独立分支开发、最小改动、禁未经确认 `push --force`/`reset --hard`；"
@@ -360,6 +362,9 @@ def run_bootstrap(args: argparse.Namespace) -> dict:
         else "| （暂无，待拆卡） | — | — | — |"
     )
 
+    # Delegated HANDOFF updates (collaboration.md §1) only when the Lead is the user AND tier is Lite/Standard
+    delegated_lead = tier != "parallel" and args.lead.strip().lower() in USER_LEAD_NAMES
+
     ctx = {
         "PROJECT_NAME": project_name,
         "FRAMEWORK_VERSION": CURRENT_VERSION,
@@ -370,14 +375,14 @@ def run_bootstrap(args: argparse.Namespace) -> dict:
         "PROTOCOL_READ_STEP": "`docs/AGENT-PROTOCOL.md` → " if need_protocol else "",
         "HANDOFF_PROTO_HINT": " 与 `docs/AGENT-PROTOCOL.md`，" if need_protocol else "，",
         "HANDOFF_WRITE_RULE": (
-            "**本文件仅 Lead 改写**；Worker 的日志写在 `handoff/`，诉求写在任务卡留言区。"
-            if tier == "parallel"
+            f"**本文件仅 Lead（{args.lead}）改写**；其他 Agent 的日志写在 `handoff/`，诉求写在任务卡留言区。"
+            if not delegated_lead
             else "**本文件由 Lead（用户）改写；按用户指令收尾的 Agent 视为受托，可增量刷新当前阶段、目录状态、待办与日志索引，"
             "并须在自己的 `handoff/` 日志注明**；「已敲定的关键决策」须用户确认后才能改。"
         ),
         "DOD_HANDOFF_HINT": (
-            "（由 Lead 执行，Worker 只在任务卡提议）"
-            if tier == "parallel"
+            "（由 Lead 执行，其他 Agent 只在任务卡提议）"
+            if not delegated_lead
             else "（按用户指令收尾的 Agent 视为受托可直接刷新，须在 `handoff/` 日志注明）"
         ),
         "COLLAB_SUMMARY": collab_summary,

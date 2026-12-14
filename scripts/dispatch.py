@@ -156,6 +156,11 @@ def spec_brief(repo: Path, spec_ref: str, for_review: bool) -> str:
         raise RuntimeError(f"Task card spec is invalid: {b['error']}")
     if b["missing"]:
         raise RuntimeError(f"Spec folder {spec_ref} is missing {b['missing']} (run spec.py new first)")
+    if b["too_long"]:
+        raise RuntimeError(
+            f"Spec files {b['too_long']} under {spec_ref} exceed {SPEC_EMBED_LIMIT} characters; "
+            "split the requirement instead of sending a truncated spec"
+        )
     if b["unfilled"] and not for_review:
         raise RuntimeError(
             f"Spec not ready: {b['unfilled']} under {spec_ref} still contain '[待填写' markers; "
@@ -163,8 +168,7 @@ def spec_brief(repo: Path, spec_ref: str, for_review: bool) -> str:
         )
     parts = []
     for name, txt in b["files"].items():
-        body = txt if len(txt) <= SPEC_EMBED_LIMIT else txt[:SPEC_EMBED_LIMIT] + "\n…（已截断）"
-        parts.append(f"--- {spec_ref}/{name} ---\n{body}\n")
+        parts.append(f"--- {spec_ref}/{name} ---\n{txt}\n")
     head = (
         "【关联规格】请逐条对照 spec.md 的验收标准（AC-1、AC-2…）审查，并为每条 AC 给出「满足 / 不满足 / 无法验证」及依据。\n"
         if for_review
@@ -172,6 +176,42 @@ def spec_brief(repo: Path, spec_ref: str, for_review: bool) -> str:
         "如发现规格或设计有问题，停下来回报，不要自行改动规格。\n"
     )
     return head + "".join(parts)
+
+
+def main_worktree_root(repo: Path) -> Path | None:
+    """The main checkout of this repository (first entry of `git worktree list`), or None."""
+    r = subprocess.run(
+        ["git", "worktree", "list", "--porcelain"],
+        cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if r.returncode != 0:
+        return None
+    for line in r.stdout.splitlines():
+        if line.startswith("worktree "):
+            return Path(line[len("worktree "):].strip()).resolve()
+    return None
+
+
+def resolve_review_card(repo: Path, card: str) -> tuple[Path, Path]:
+    """Find an explicitly requested task card: in the reviewed checkout, else in the main checkout.
+
+    OSS mode ignores tasks/ and docs/internal/, so an isolated task worktree usually lacks the card and
+    its spec; they are then read from the main (coordination) checkout. Returns (card_path, card_root).
+    A requested card that cannot be found is an error, never silently skipped.
+    """
+    roots = [repo]
+    main_root = main_worktree_root(repo)
+    if main_root and main_root != repo:
+        roots.append(main_root)
+    for root in roots:
+        cp = (root / card).resolve()
+        if not cp.is_relative_to(root):
+            raise RuntimeError(f"Task card must reside inside repo: {cp}")
+        if cp.is_file():
+            return cp, root
+    raise FileNotFoundError(
+        f"Task card not found: {card} (looked in {', '.join(str(r) for r in roots)})"
+    )
 
 
 def path_in_scopes(rel_path: str, scopes: list[str]) -> bool:
@@ -431,16 +471,12 @@ def cmd_review(args: argparse.Namespace) -> dict:
     rubric = REVIEW_TEMPLATE.read_text(encoding="utf-8") if REVIEW_TEMPLATE.is_file() else ""
     card_note = ""
     if args.card:
-        cp = (repo / args.card).resolve()
-        try:
-            cp.relative_to(repo)
-        except ValueError as exc:
-            raise RuntimeError(f"Task card must reside inside repo: {cp}") from exc
-        if cp.is_file():
-            card_note = f"\n关联任务卡（{args.card}）：\n{cp.read_text(encoding='utf-8', errors='ignore')[:4000]}\n"
-            spec_ref = str(parse_card(cp).get("spec") or "").strip()
-            if spec_ref:
-                card_note += "\n" + spec_brief(repo, spec_ref, for_review=True)
+        cp, card_root = resolve_review_card(repo, args.card)
+        origin = "" if card_root == repo else f"，读取自主工作区 {card_root}"
+        card_note = f"\n关联任务卡（{args.card}{origin}）：\n{cp.read_text(encoding='utf-8', errors='ignore')[:4000]}\n"
+        spec_ref = str(parse_card(cp).get("spec") or "").strip()
+        if spec_ref:
+            card_note += "\n" + spec_brief(card_root, spec_ref, for_review=True)
 
     untracked_block = ""
     if untracked_files:
