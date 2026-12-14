@@ -1170,6 +1170,36 @@ class TestRepoKeel(unittest.TestCase):
             self.assertNotIn(b"\r", data[len(user):])
             self.assertIn(b"\n.worktrees/\n", data)
 
+    def test_43_handoff_write_rule_is_consistent_with_dod_per_tier(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # Lite / Standard: the user is Lead; an agent closing out on the user's instruction acts for the Lead
+            for tier in ("lite", "standard"):
+                p = Path(td) / f"Tier-{tier}"
+                p.mkdir()
+                init_git(p)
+                rc_b, res = run_script("bootstrap.py", str(p), "--tier", tier, "--summary", tier)
+                self.assertEqual(rc_b, 0, res)
+                handoff = (p / "HANDOFF.md").read_text(encoding="utf-8")
+                agents = (p / "AGENTS.md").read_text(encoding="utf-8")
+                self.assertNotIn("**本文件仅 Lead 改写**", handoff)
+                self.assertIn("视为受托", handoff)
+                self.assertIn("已敲定的关键决策」须用户确认", handoff)
+                self.assertIn("视为受托可直接刷新", agents)
+                self.assertNotIn("{{", handoff + agents)
+
+            # Parallel: Lead-only, Workers only propose on task cards (no delegation)
+            q = Path(td) / "Tier-parallel"
+            q.mkdir()
+            init_git(q)
+            rc_q, rq = run_script("bootstrap.py", str(q), "--tier", "parallel", "--summary", "par")
+            self.assertEqual(rc_q, 0, rq)
+            handoff_p = (q / "HANDOFF.md").read_text(encoding="utf-8")
+            agents_p = (q / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("**本文件仅 Lead 改写**", handoff_p)
+            self.assertNotIn("受托", handoff_p + agents_p)
+            self.assertIn("由 Lead 执行，Worker 只在任务卡提议", agents_p)
+            self.assertNotIn("{{", handoff_p + agents_p)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

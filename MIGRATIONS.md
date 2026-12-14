@@ -4,6 +4,17 @@
 
 ---
 
+## 未发布（Skill 增量，不改框架版本号 `2026-12-13`：HANDOFF 受托更新规则）
+
+### 新增机制
+- 消除「收尾 DoD 要求刷新 `HANDOFF.md`」与「`HANDOFF.md` 仅 Lead 改写」的冲突：`Lite` / `Standard` 下按用户指令收尾的 Agent 视为受托可增量刷新，并在 `handoff/` 日志注明；`Parallel` 保持仅 Lead（见 `references/collaboration.md` §1）。
+
+### 增量升级检查项
+- [ ] `Lite` / `Standard` 项目：手动把 `HANDOFF.md` 文首「**本文件仅 Lead 改写**…」一句替换为受托规则，并在 `AGENTS.md` 收尾 DoD 第 3 项后补「（按用户指令收尾的 Agent 视为受托可直接刷新，须在 `handoff/` 日志注明）」（升级不会改写已有正文）。
+- [ ] `Parallel` 项目无需改动。
+
+---
+
 ## v2.2.2（Skill 增量，不改框架版本号 `2026-12-13`：开源仓本地过程文档目录 `docs/internal/`）
 
 ### 新增机制

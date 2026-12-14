@@ -1,6 +1,6 @@
 # 项目状态与交接看板（HANDOFF.md）
 
-> 先读 `AGENTS.md`{{HANDOFF_PROTO_HINT}}再读本文件。**本文件仅 Lead 改写**；其他 Agent 的日志写在 `handoff/`，诉求写在任务卡。
+> 先读 `AGENTS.md`{{HANDOFF_PROTO_HINT}}再读本文件。{{HANDOFF_WRITE_RULE}}
 
 - **最后更新**：{{DATE}}（{{AGENT}}）
 - **当前 Lead**：{{LEAD}}

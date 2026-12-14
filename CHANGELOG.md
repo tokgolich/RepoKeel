@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- **Resolve the HANDOFF.md write-permission conflict**: the closing DoD asked agents to refresh `HANDOFF.md` while the file said "Lead only". `collaboration.md` §1 now defines delegated updates: in `Lite` / `Standard` (user is Lead) an agent closing out on the user's instruction may incrementally refresh `HANDOFF.md` / `AGENTS.md` and must note it in its `handoff/` log; locked decisions still need user confirmation. `Parallel` stays Lead-only. Generated `HANDOFF.md` / `AGENTS.md` render the rule per tier. Added regression scenario 43 (43 total).
+
 ## v2.2.4 (2026-12-14)
 - **Ignore files always use LF (`scripts/bootstrap.py`)**: `.gitignore` and `.git/info/exclude` are appended with `newline="\n"`, so Windows no longer writes CRLF; existing user lines (including CRLF ones) are kept byte-for-byte. Added regression scenario 42 (42 total).
 

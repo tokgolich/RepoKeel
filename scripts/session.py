@@ -5,7 +5,8 @@
   git status, and active worktrees so any AI agent can pick up seamlessly.
 - `handoff`: Appends a structured session entry to handoff/YYYY-MM-DD-<agent>.md
   with symlink-escape and agent-name validation.
-  NEVER modifies HANDOFF.md unless `--as-lead` is explicitly passed.
+  NEVER modifies HANDOFF.md unless `--as-lead` is explicitly passed (the Lead, or in Lite/Standard
+  an agent acting for the user-Lead per collaboration.md §1; never a Parallel-tier Worker).
 """
 
 from __future__ import annotations
@@ -284,7 +285,7 @@ def main() -> int:
     p_ho.add_argument("--verified", default="", help="Commands/checks actually verified")
     p_ho.add_argument("--risks", default="", help="Unverified parts or risks")
     p_ho.add_argument("--blocked", default="", help="Decisions needed from Lead")
-    p_ho.add_argument("--as-lead", action="store_true", help="Also update HANDOFF.md recent index (Lead only)")
+    p_ho.add_argument("--as-lead", action="store_true", help="Also update HANDOFF.md recent index (Lead, or Lite/Standard agent acting for the user-Lead)")
 
     args = parser.parse_args()
     try:
