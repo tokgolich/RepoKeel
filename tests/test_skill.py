@@ -2385,7 +2385,8 @@ class TestRepoKeel(unittest.TestCase):
             self.assertEqual(rc_s, 1, rs)
             self.assertIn("Run the check on the repository root (git rev-parse --show-toplevel), not a subdirectory", rs["errors"])
             self.assertEqual(rs["version_files"], [])
-            self.assertIn("release.json: cannot verify that it is committed (not a git repository root, or git failed)", rs["errors"])
+            self.assertEqual(rs["errors"], ["Run the check on the repository root (git rev-parse --show-toplevel), not a subdirectory"])
+            self.assertEqual(rs["checked"], [])
             shutil.rmtree(sub)
 
             # H3: the changelog goes through the same gate; an ignored file is never read, by any config path
@@ -2665,6 +2666,59 @@ class TestRepoKeel(unittest.TestCase):
             assert_refused(res5, seen5, "Cannot tell whether this is a partial clone (git config failed); refusing to read objects")
             res6, _ = run_as("2.39.5")  # not a partial clone: any git version is fine
             self.assertIsNotNone(res6["commit"])
+
+    def test_71_release_check_refusals_stop_all_queries_and_report_checked(self) -> None:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        import importlib
+        rel = importlib.import_module("release")
+        real_git = rel.git
+        with tempfile.TemporaryDirectory() as td:
+            p = self._release_repo(td)
+            sub = p / "sub"
+            sub.mkdir()
+            (sub / "keep.txt").write_text("x\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-qm", "sub"], cwd=str(p), check=True)
+            subprocess.run(["git", "config", "remote.origin.promisor", "true"], cwd=str(p), check=True)
+
+            def run_as(target: Path, version: str = "2.44.0", fail_config: bool = False) -> tuple[dict, list]:
+                seen: list = []
+
+                def fake_git(root_, *args):
+                    seen.append(args)
+                    if args == ("--version",):
+                        return subprocess.CompletedProcess(["git"], 0, f"git version {version}\n", "")
+                    if fail_config and args[:1] == ("config",):
+                        return subprocess.CompletedProcess(["git"], 128, "", "fatal: bad config")
+                    return real_git(root_, *args)
+
+                rel.git = fake_git
+                try:
+                    return rel.check(target.resolve(), "2.3.0"), seen
+                finally:
+                    rel.git = real_git
+
+            only_location = [("rev-parse", "--is-inside-work-tree"), ("rev-parse", "--show-toplevel")]
+            # H1: a subdirectory of an old-Git partial clone: refused, and nothing but locating the root runs
+            res, seen = run_as(sub)
+            self.assertEqual(seen, only_location)
+            self.assertEqual(res["errors"], ["Run the check on the repository root (git rev-parse --show-toplevel), not a subdirectory"])
+            self.assertEqual((res["checked"], res["commit"]), ([], None))
+            # M1: early refusals report no checks as done
+            for kwargs in ({}, {"fail_config": True}):
+                res2, seen2 = run_as(p, **kwargs)
+                self.assertFalse(res2["ok"])
+                self.assertEqual(res2["checked"], [], kwargs)
+                self.assertFalse(any(a[:1] in (("status",), ("ls-tree",), ("cat-file",)) for a in seen2), seen2)
+            # A full run still lists all four
+            res3, _ = run_as(p, version="2.45.0")
+            self.assertEqual(res3["checked"], ["version_files", "changelog", "tag", "worktree"])
+            # Outside git: tags and the working tree are reported as not checked
+            e = Path(td) / "NoGit"
+            e.mkdir()
+            rc_n, rn = run_script("release.py", "check", str(e), "2.3.0")
+            self.assertEqual(rc_n, 1, rn)
+            self.assertEqual(rn["checked"], ["version_files", "changelog"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

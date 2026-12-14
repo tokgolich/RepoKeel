@@ -324,8 +324,7 @@ def check(root: Path, raw_version: str) -> dict:
     files_report: list[dict] = []
     is_git = git(root, "rev-parse", "--is-inside-work-tree").returncode == 0
     git_ok = is_git and is_repo_root(root)
-    if is_git and not git_ok:
-        errors.append("Run the check on the repository root (git rev-parse --show-toplevel), not a subdirectory")
+    checked: list[str] = []  # only the checks that actually ran
 
     def result() -> dict:
         return {
@@ -333,7 +332,7 @@ def check(root: Path, raw_version: str) -> dict:
             "version": version,
             "tag": tag,
             "commit": commit,
-            "checked": ["version_files", "changelog", "tag", "worktree"],
+            "checked": checked,
             "version_files": files_report,
             "changelog": changelog,
             "errors": errors,
@@ -341,6 +340,9 @@ def check(root: Path, raw_version: str) -> dict:
 
     commit: str | None = None  # every file is read from this one commit
     changelog = DEFAULT_CHANGELOG
+    if is_git and not git_ok:  # refuse at once: nothing else is queried from a subdirectory
+        errors.append("Run the check on the repository root (git rev-parse --show-toplevel), not a subdirectory")
+        return result()
     lazy = lazy_fetch_problem(root) if git_ok else None
     if lazy:  # stop before any query that could read (and so fetch) objects
         errors.append(lazy)
@@ -382,6 +384,8 @@ def check(root: Path, raw_version: str) -> dict:
         elif values and set(values) != {version}:
             errors.append(f"{loc['path']}: version is {', '.join(values)}, expected {version}")
 
+    checked.append("version_files")
+
     # 2. Changelog heading (same read gate as version files)
     problem, oid = committed_file_problem(root, changelog, commit)
     if problem:
@@ -393,6 +397,8 @@ def check(root: Path, raw_version: str) -> dict:
         except OSError as exc:
             errors.append(f"{changelog}: cannot be read ({exc})")
 
+    checked.append("changelog")
+
     # 3. Tags and 4. working tree (untracked files always count, whatever status.showUntrackedFiles says)
     if not is_git:
         errors.append("Not a git repository: cannot check tags or the working tree")
@@ -400,12 +406,15 @@ def check(root: Path, raw_version: str) -> dict:
         for t in (tag, version):
             if git(root, "rev-parse", "-q", "--verify", f"refs/tags/{t}").returncode == 0:
                 errors.append(f"Tag {t} already exists")
+        checked.append("tag")
         st = git(root, "status", "--porcelain", "--untracked-files=normal")
         if st.returncode != 0:
             errors.append(f"git status failed: {st.stderr.strip()}")
-        elif st.stdout.strip():
-            dirty = [l[3:] for l in st.stdout.splitlines() if l.strip()]
-            errors.append(f"Working tree is not clean ({len(dirty)} paths, e.g. {dirty[:3]}); commit or stash first")
+        else:
+            checked.append("worktree")
+            if st.stdout.strip():
+                dirty = [l[3:] for l in st.stdout.splitlines() if l.strip()]
+                errors.append(f"Working tree is not clean ({len(dirty)} paths, e.g. {dirty[:3]}); commit or stash first")
 
     return result()
 
