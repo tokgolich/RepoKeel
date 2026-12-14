@@ -28,6 +28,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.dont_write_bytecode = True  # read-only also for this checkout: no __pycache__ when importing _common
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from _common import ensure_utf8_stdio  # noqa: E402
@@ -66,16 +67,17 @@ def inside_repo(root: Path, rel: str) -> Path:
 
 
 def toml_section_version(text: str, sections: tuple[str, ...]) -> list[str]:
-    """`version` of the first matching [section] of a TOML file.
+    """`version` values of ALL the given [sections] of a TOML file (several sections may each declare one;
+    the caller then requires them to agree).
 
-    Uses tomllib (Python 3.11+). On 3.10 a conservative line parser is used: it tracks [table] and
-    [[array-of-tables]] headers (array tables never match) and skips multi-line strings, so versions
-    inside descriptions or other tables are not picked up.
+    Uses tomllib (Python 3.11+). On 3.10 a conservative line parser is used; because it cannot track
+    multi-line strings reliably, a file containing triple quotes is refused instead of being guessed.
     """
     try:
         import tomllib  # type: ignore[import-not-found]
     except ModuleNotFoundError:
         tomllib = None
+    found: list[str] = []
     if tomllib is not None:
         try:
             data = tomllib.loads(text)
@@ -85,18 +87,16 @@ def toml_section_version(text: str, sections: tuple[str, ...]) -> list[str]:
             node = data
             for part in sec.split("."):
                 node = node.get(part) if isinstance(node, dict) else None
-            if isinstance(node, dict) and "version" in node:
-                v = node["version"]
-                return [v] if isinstance(v, str) else []
-        return []
-    found: dict[str, list[str]] = {}
+            if isinstance(node, dict) and isinstance(node.get("version"), str):
+                found.append(node["version"])
+        return found
+    if '"""' in text or "'''" in text:
+        raise ValueError(
+            "multi-line TOML strings cannot be parsed reliably without tomllib (Python 3.11+); "
+            "use Python 3.11+ or register the version location in release.json"
+        )
     current = ""
-    in_multiline: str | None = None
     for line in text.split("\n"):
-        if in_multiline:
-            if in_multiline in line:
-                in_multiline = None
-            continue
         s = line.strip()
         if s.startswith("[["):
             current = ""  # array of tables: never a package/project table
@@ -105,19 +105,11 @@ def toml_section_version(text: str, sections: tuple[str, ...]) -> list[str]:
         if m_sec:
             current = m_sec.group(1).strip()
             continue
-        for q in ('"""', "'''"):
-            if q in s and s.count(q) == 1:
-                in_multiline = q
-        if in_multiline:
-            continue
         if current in sections:
             m = re.match(r"""^version\s*=\s*["']([^"']+)["']\s*(?:#.*)?$""", s)
             if m:
-                found.setdefault(current, []).append(m.group(1))
-    for sec in sections:
-        if sec in found:
-            return found[sec]
-    return []
+                found.append(m.group(1))
+    return found
 
 
 def detect_locations(root: Path) -> list[dict]:
@@ -211,17 +203,19 @@ def changelog_has_heading(text: str, version: str) -> bool:
     heading = re.compile(rf"^##[ \t]+(?:\[v?{re.escape(version)}\]|v?{re.escape(version)})(?:[ \t].*)?$")
     fence: str | None = None
     for line in text.split("\n"):
-        m_f = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
-        if m_f:
-            mark = m_f.group(1)
-            if fence is None:
-                fence = mark[0] * len(mark)
+        if fence is None:
+            m_open = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+            # CommonMark: a backtick fence's info string may not contain backticks
+            if m_open and not (m_open.group(1)[0] == "`" and "`" in m_open.group(2)):
+                fence = m_open.group(1)
                 continue
-            if mark[0] == fence[0] and len(mark) >= len(fence):
-                fence = None
+            if heading.match(line):
+                return True
             continue
-        if fence is None and heading.match(line):
-            return True
+        # Inside a fence: only the same character, at least as long, followed by blanks only, closes it
+        m_close = re.match(r"^ {0,3}(`{3,}|~{3,})[ \t]*$", line)
+        if m_close and m_close.group(1)[0] == fence[0] and len(m_close.group(1)) >= len(fence):
+            fence = None
     return False
 
 
@@ -247,18 +241,41 @@ def check(root: Path, raw_version: str) -> dict:
     # 1. Version locations: must be committed files (never ignored or private files), values must be SemVer
     locs, changelog, cfg_errors = load_config(root)
     errors.extend(cfg_errors)
-    tracked = tracked_paths(root, [Path(l["path"]).as_posix() for l in locs]) if is_git else set()
     for loc in locs:
-        rel = Path(loc["path"]).as_posix()
+        # Nothing is read from a version file before it is known to be a committed regular file:
+        # symlinks are refused (the committed link could point at an ignored, uncommitted target)
+        try:
+            target = inside_repo(root, loc["path"])
+        except ValueError as exc:
+            errors.append(str(exc))
+            files_report.append({"path": loc["path"], "found": None})
+            continue
+        lexical = root / loc["path"]
+        if lexical.is_symlink() or target != lexical.absolute().resolve(strict=False) or any(
+            p.is_symlink() for p in lexical.parents if p.is_relative_to(root) and p != root
+        ):
+            errors.append(f"{loc['path']}: version files must be regular files, not symlinks")
+            files_report.append({"path": loc["path"], "found": None})
+            continue
+        if is_git:
+            tracked = tracked_paths(root, [target.relative_to(root).as_posix()])
+            if tracked is None:
+                errors.append(f"{loc['path']}: cannot verify that it is committed (git ls-files failed)")
+                files_report.append({"path": loc["path"], "found": None})
+                continue
+            if not tracked:
+                errors.append(f"{loc['path']}: not tracked by git (version files must be committed)")
+                files_report.append({"path": loc["path"], "found": None})
+                continue
         try:
             found = extract_versions(root, loc)
         except (OSError, ValueError) as exc:
             msg = str(exc) if isinstance(exc, ValueError) else f"{loc['path']}: cannot be read ({exc.strerror or exc})"
+            if not msg.startswith(loc["path"]):
+                msg = f"{loc['path']}: {msg}"
             errors.append(msg)
             files_report.append({"path": loc["path"], "found": None})
             continue
-        if is_git and tracked is not None and rel not in tracked:
-            errors.append(f"{loc['path']}: not tracked by git (version files must be committed)")
         valid = [v for v in found if SEMVER_RE.match(v.removeprefix("v"))]
         invalid = len(found) - len(valid)
         values = sorted({v.removeprefix("v") for v in valid})
@@ -287,8 +304,6 @@ def check(root: Path, raw_version: str) -> dict:
     if not is_git:
         errors.append("Not a git repository: cannot check tags or the working tree")
     else:
-        if tracked is None:
-            errors.append("git ls-files failed: cannot verify that version files are committed")
         for t in (tag, version):
             if git(root, "rev-parse", "-q", "--verify", f"refs/tags/{t}").returncode == 0:
                 errors.append(f"Tag {t} already exists")

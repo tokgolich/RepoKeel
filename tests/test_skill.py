@@ -2056,6 +2056,9 @@ class TestRepoKeel(unittest.TestCase):
         self.assertLess(i_ci, i_merge)
         self.assertLess(i_merge, i_tag)
         self.assertIn("gh pr create", checklist[i_ci:i_merge])
+        # The CI result must be tied to the release commit: exact SHA, and the PR merge tree equals it
+        self.assertIn("gh run list --commit $SHA", checklist[i_ci:i_merge])
+        self.assertIn("git merge-base --is-ancestor origin/<主分支> $SHA", checklist[i_ci:i_merge])
         self.assertIn("同一个 SHA", checklist[i_merge:i_tag])
         # Pre-releases are never marked latest
         self.assertIn("--prerelease", checklist)
@@ -2164,7 +2167,10 @@ class TestRepoKeel(unittest.TestCase):
 
         builtins.__import__ = no_tomllib
         try:
-            self.assertEqual(rel.toml_section_version(toml, ("project",)), ["2.3.0"])
+            with self.assertRaises(ValueError):  # 3.10 fallback refuses multi-line strings instead of guessing
+                rel.toml_section_version(toml, ("project",))
+            self.assertEqual(rel.toml_section_version(
+                '[project]\nversion = "2.3.0"\n[[project.authors]]\nversion = "9.9.9"\n', ("project",)), ["2.3.0"])
         finally:
             builtins.__import__ = real_import
 
@@ -2194,7 +2200,16 @@ class TestRepoKeel(unittest.TestCase):
             self.assertEqual(rc_s, 1, rs)
             self.assertNotIn("SECRET-VALUE-123", json.dumps(rs, ensure_ascii=False))
             self.assertTrue(any("not tracked by git" in e for e in rs["errors"]), rs)
-            self.assertTrue(any("not SemVer" in e for e in rs["errors"]), rs)
+            # A committed file whose capture is not a version: reported, the captured text never echoed
+            (p / "settings.py").write_text("token = 'SECRET-VALUE-456'\n", encoding="utf-8")
+            (p / "release.json").write_text(json.dumps({"version_files": [
+                {"path": "settings.py", "pattern": "^token = '(?P<version>[^']+)'"}]}), encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-qm", "settings"], cwd=str(p), check=True)
+            rc_n, rn = run_script("release.py", "check", str(p), "2.3.0")
+            self.assertEqual(rc_n, 1, rn)
+            self.assertNotIn("SECRET-VALUE-456", json.dumps(rn, ensure_ascii=False))
+            self.assertIn("settings.py: 1 captured value(s) are not SemVer versions", rn["errors"])
             # release.json itself may not point outside the repository
             outside = Path(td) / "outside.json"
             outside.write_text(json.dumps({"version_files": [{"path": "lib.py", "pattern": "(?P<version>.+)"}]}), encoding="utf-8")
@@ -2216,6 +2231,83 @@ class TestRepoKeel(unittest.TestCase):
             rc_m, rm = run_script("release.py", "check", str(Path(td) / "nope"), "2.3.0")
             self.assertEqual(rc_m, 1, rm)
             self.assertIn("not found", rm["error"])
+
+    def test_65_release_check_second_review_round(self) -> None:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        import builtins
+        import importlib
+        rel = importlib.import_module("release")
+        # H2: an info-string line inside an open fence does not close it (CommonMark)
+        for bad in ("## Unreleased\n~~~text\n~~~md\n## v2.3.0\n~~~\n",
+                    "## Unreleased\n```\n``` md\n## v2.3.0\n```\n",
+                    "## Unreleased\n````\n```\n## v2.3.0\n````\n"):
+            self.assertFalse(rel.changelog_has_heading(bad, "2.3.0"), repr(bad))
+        self.assertTrue(rel.changelog_has_heading("~~~\nx\n~~~  \n## v2.3.0\n", "2.3.0"))
+        # H3: every supported table is reported, so conflicting declarations are caught (both parsers)
+        dual = '[project]\nversion = "2.3.0"\n\n[tool.poetry]\nversion = "2.2.0"\n'
+        real_import = builtins.__import__
+
+        def no_tomllib(name, *a, **k):
+            if name == "tomllib":
+                raise ModuleNotFoundError(name)
+            return real_import(name, *a, **k)
+
+        for blocked in (False, True):
+            if blocked:
+                builtins.__import__ = no_tomllib
+            try:
+                self.assertEqual(sorted(rel.toml_section_version(dual, ("project", "tool.poetry"))), ["2.2.0", "2.3.0"])
+                # M1: a commented triple quote never hides the real version
+                tricky = '[project]\n# """\nversion = "2.2.0"\ndescription = """\nversion = "2.3.0"\n"""\n'
+                if blocked:
+                    with self.assertRaises(ValueError):
+                        rel.toml_section_version(tricky, ("project",))
+                else:
+                    self.assertEqual(rel.toml_section_version(tricky, ("project",)), ["2.2.0"])
+            finally:
+                builtins.__import__ = real_import
+
+        with tempfile.TemporaryDirectory() as td:
+            p = self._release_repo(td)
+            q = Path(td) / "Dual"
+            q.mkdir()
+            init_git(q)
+            (q / "pyproject.toml").write_text(dual, encoding="utf-8")
+            (q / "CHANGELOG.md").write_text("## v2.3.0\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(q), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(q), check=True)
+            rc_d, rd = run_script("release.py", "check", str(q), "2.3.0")
+            self.assertEqual(rc_d, 1, rd)
+            self.assertIn("pyproject.toml: version is 2.2.0, 2.3.0, expected 2.3.0", rd["errors"])
+
+            # H1: an untracked or ignored version file is never read, so its value never reaches the output
+            (p / "local-notes.md").write_text("VERSION = \"7.7.7\"\n", encoding="utf-8")
+            (p / "release.json").write_text(json.dumps({"version_files": [
+                {"path": "local-notes.md", "pattern": "^VERSION = \"(?P<version>[^\"]+)\""}]}), encoding="utf-8")
+            subprocess.run(["git", "commit", "-qam", "cfg"], cwd=str(p), check=True)
+            rc_u, ru = run_script("release.py", "check", str(p), "2.3.0")
+            self.assertEqual(rc_u, 1, ru)
+            self.assertNotIn("7.7.7", json.dumps(ru, ensure_ascii=False))
+            self.assertIn("local-notes.md: not tracked by git (version files must be committed)", ru["errors"])
+            # ... and a committed symlink pointing at an ignored file is refused as well
+            if probe_symlink():
+                os.symlink("local-notes.md", p / "ver-link.md")
+                (p / "release.json").write_text(json.dumps({"version_files": [
+                    {"path": "ver-link.md", "pattern": "^VERSION = \"(?P<version>[^\"]+)\""}]}), encoding="utf-8")
+                subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+                subprocess.run(["git", "commit", "-qm", "link"], cwd=str(p), check=True)
+                rc_l, rl = run_script("release.py", "check", str(p), "2.3.0")
+                self.assertEqual(rc_l, 1, rl)
+                self.assertNotIn("7.7.7", json.dumps(rl, ensure_ascii=False))
+                self.assertIn("ver-link.md: version files must be regular files, not symlinks", rl["errors"])
+
+            # M2: running the check never writes __pycache__ next to the scripts (read-only for this checkout too)
+            copy = Path(td) / "skillcopy"
+            shutil.copytree(SKILL_DIR / "scripts", copy / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
+            subprocess.run([PYTHON, str(copy / "scripts" / "release.py"), "check", str(p), "2.3.0"],
+                           capture_output=True, env=env)
+            self.assertFalse((copy / "scripts" / "__pycache__").exists())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

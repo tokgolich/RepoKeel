@@ -23,6 +23,10 @@
 
 ## 5. 先让 CI 验证发版提交（合并前）
 - **CI 全绿才能合并或发版**：先把发版分支推送到远端（向用户确认后），并向主分支开 PR（`gh pr create --base <主分支>`），等 CI 在**这个发版提交**上全部通过。
+- **核对 CI 验证的就是发版提交**（记下 `SHA=$(git rev-parse HEAD)`）：
+  - `gh run list --commit $SHA` 中每个工作流都是 `success`，且结果对应的就是这个 SHA；
+  - PR 工作流默认检出的是 GitHub 生成的合并提交。只有在 `git merge-base --is-ancestor origin/<主分支> $SHA` 成立（主分支是发版提交的祖先，可快进）时，合并提交的内容才与发版提交完全相同，PR 的 CI 结果才可作数；不成立就先 rebase 到最新主分支，回到第 3 步；
+  - 要让结果直接对应发版提交，可在工作流的 checkout 步骤加 `ref: ${{ github.event.pull_request.head.sha || github.sha }}`（改 CI 配置前须向用户说明并获确认）。
 - CI 红了：修复后回到第 3 步；**不合并、不打标签**。
 - 项目没有可在合并前触发的 CI 时，向用户说明，经用户明确同意后才可在合并后补验，且第 7 步打标签前必须等主分支 CI 全绿。
 
