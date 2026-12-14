@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v2.2.5 (2026-12-14)
 - **Spec-driven development workflow (P0 engineering practices)**:
   - New `scripts/spec.py`: `new` creates `<docs>/specs/YYYYMMDD-<slug>/{spec.md, design.md}`, `adr` creates the next numbered `ADR-NNNN`; `<docs>` is `docs/internal/` in OSS exclude/gitignore mode. Never overwrites, stays inside the repo.
   - New templates `SPEC.md` (scope + non-goals, numbered Given/When/Then acceptance criteria), `DESIGN.md` (alternatives, contracts, edge cases, AC-mapped test strategy, rollback, task split), `ADR.md` (immutable once accepted), `PR.md`; task cards gain a `spec:` field.
