@@ -211,18 +211,26 @@ def assert_local_only(root: Path, docs_root: Path, targets: list[Path]) -> None:
     so dotfile-only or negation rules cannot leak a spec into the public repo). No-op for public docs/."""
     if docs_root.name != "internal":
         return
-    is_git = subprocess.run(
-        ["git", "rev-parse", "--is-inside-work-tree"], cwd=str(root), capture_output=True, text=True
-    ).returncode == 0
-    if not is_git:
-        return
+    # docs/internal/ only exists for OSS exclude/gitignore repos, so git must answer; any failure fails closed
     rels = [t.relative_to(root).as_posix() for t in targets]
     r = subprocess.run(
         ["git", "check-ignore", "--no-index", "--stdin", "-z"],
         input="\0".join(rels) + "\0",
         cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
+    if r.returncode not in (0, 1):
+        raise RuntimeError(f"Cannot verify that local-only docs stay out of git: {r.stderr.strip()}")
     ignored = {x for x in r.stdout.split("\0") if x}
+    # Ignore rules never protect files already in the index
+    t = subprocess.run(
+        ["git", "ls-files", "--cached", "-z", "--", *rels],
+        cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if t.returncode != 0:
+        raise RuntimeError(f"Cannot read the git index to protect local-only docs: {t.stderr.strip()}")
+    tracked = {x for x in t.stdout.split("\0") if x}
+    if tracked:
+        raise RuntimeError(f"Refusing to write local-only process docs over paths tracked by git: {sorted(tracked)}")
     leaks = [x for x in rels if x not in ignored]
     if leaks:
         raise RuntimeError(
@@ -235,18 +243,37 @@ class CardFieldError(ValueError):
     """A task card front-matter field is duplicated, so scripts could disagree on its value."""
 
 
+def clean_scalar(value: str) -> str:
+    """Normalise a front-matter scalar: drop a trailing '# comment' (also when the value is only a comment,
+    e.g. `spec:  # optional`), surrounding whitespace and quotes."""
+    return re.sub(r"(?:^|\s+)#.*$", "", value).strip().strip("'\"")
+
+
+def card_duplicate_keys(frontmatter: str) -> list[str]:
+    """Top-level front-matter keys that appear more than once (claim/dispatch/validate must all refuse them)."""
+    seen: dict[str, int] = {}
+    for line in frontmatter.replace("\r\n", "\n").splitlines():
+        m = re.match(r"^([A-Za-z_][\w-]*)[ \t]*:", line)
+        if m:
+            seen[m.group(1)] = seen.get(m.group(1), 0) + 1
+    return sorted(k for k, n in seen.items() if n > 1)
+
+
+def assert_no_duplicate_keys(frontmatter: str, card_name: str) -> None:
+    dups = card_duplicate_keys(frontmatter)
+    if dups:
+        raise CardFieldError(f"{card_name}: front-matter fields appear more than once: {dups}")
+
+
 def parse_card_field(card_path: Path, key: str) -> str:
     """Read one scalar front-matter field (e.g. 'spec') from a task card; '' when absent or empty."""
     txt = card_path.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
     m = re.match(r"^---\n(.*?)\n---", txt, re.S)
     if not m:
         return ""
-    hits = re.findall(rf"^{re.escape(key)}[ \t]*:[ \t]*(.*)$", m.group(1), re.M)
-    if not hits:
-        return ""
-    if len(hits) > 1:
-        raise CardFieldError(f"{card_path.name}: front-matter field '{key}' appears {len(hits)} times")
-    return re.sub(r"\s+#.*$", "", hits[0]).strip().strip("'\"")
+    assert_no_duplicate_keys(m.group(1), card_path.name)
+    hit = re.search(rf"^{re.escape(key)}[ \t]*:[ \t]*(.*)$", m.group(1), re.M)
+    return clean_scalar(hit.group(1)) if hit else ""
 
 
 def load_spec_bundle(repo: Path, spec_ref: str) -> dict:

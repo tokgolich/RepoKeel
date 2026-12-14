@@ -32,6 +32,8 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from _common import (  # noqa: E402
     SPEC_EMBED_LIMIT,
     CardFieldError,
+    assert_no_duplicate_keys,
+    clean_scalar,
     ensure_utf8_stdio,
     load_spec_bundle,
     parse_card_field,
@@ -124,6 +126,10 @@ def parse_card(card_path: Path) -> dict:
     if not m:
         return meta
     fm, body = m.group(1), m.group(2)
+    try:
+        assert_no_duplicate_keys(fm, card_path.name)  # same rule as validate.py / claim.py
+    except CardFieldError as exc:
+        raise RuntimeError(str(exc)) from exc
     meta["body"] = body.strip()
     in_scope = False
     scopes: list[str] = []
@@ -145,7 +151,7 @@ def parse_card(card_path: Path) -> dict:
                 in_scope = False
         if ":" in line and not line.startswith(" ") and not line.startswith("-"):
             k, v = line.split(":", 1)
-            meta[k.strip()] = re.sub(r"\s+#.*$", "", v).strip().strip("'\"")
+            meta[k.strip()] = clean_scalar(v)
     meta["scopes"] = scopes
     return meta
 
@@ -201,26 +207,60 @@ def main_worktree_root(repo: Path) -> Path | None:
     return None
 
 
-def resolve_review_card(repo: Path, card: str) -> tuple[Path, Path]:
-    """Find an explicitly requested task card: in the reviewed checkout, else in the main checkout.
+def review_card_and_spec(repo: Path, card: str) -> str:
+    """Card + spec section of a review brief, resolved with the main checkout as the authority.
 
-    OSS mode ignores tasks/ and docs/internal/, so an isolated task worktree usually lacks the card and
-    its spec; they are then read from the main (coordination) checkout. Returns (card_path, card_root).
-    A requested card that cannot be found is an error, never silently skipped.
+    OSS mode ignores tasks/ and docs/internal/, so a task worktree usually lacks the card and its spec and
+    they are read from the main (coordination) checkout. When both checkouts hold a copy, they must agree
+    (same `spec:` ref, identical spec files): a stale copy must never drop or alter the AC check.
+    A requested card that exists nowhere is an error, never silently skipped.
     """
-    roots = [repo]
-    main_root = main_worktree_root(repo)
-    if main_root and main_root != repo:
-        roots.append(main_root)
+    main_root = main_worktree_root(repo) or repo
+    raw = Path(card)
+    rel: Path | None = None
+    if raw.is_absolute():
+        for root in (repo, main_root):
+            if raw.resolve().is_relative_to(root):
+                rel = raw.resolve().relative_to(root)
+                break
+    else:
+        rel = raw
+    if rel is None:
+        raise RuntimeError(f"Task card must reside inside the repository: {card}")
+    roots = [main_root] + ([repo] if repo != main_root else [])
+    found: dict[Path, Path] = {}
     for root in roots:
-        cp = (root / card).resolve()
+        cp = (root / rel).resolve()
         if not cp.is_relative_to(root):
             raise RuntimeError(f"Task card must reside inside repo: {cp}")
         if cp.is_file():
-            return cp, root
-    raise FileNotFoundError(
-        f"Task card not found: {card} (looked in {', '.join(str(r) for r in roots)})"
-    )
+            found[root] = cp
+    if not found:
+        raise FileNotFoundError(f"Task card not found: {rel.as_posix()} (looked in {', '.join(str(r) for r in roots)})")
+    refs = {root: card_spec_ref(cp) for root, cp in found.items()}
+    if len(set(refs.values())) > 1:
+        raise RuntimeError(
+            f"Task card {rel.as_posix()} disagrees between checkouts on spec: "
+            + "; ".join(f"{r}: '{v}'" for r, v in refs.items())
+            + " (sync the card from the main checkout before reviewing)"
+        )
+    card_root = main_root if main_root in found else repo
+    cp = found[card_root]
+    origin = "" if card_root == repo else f"，读取自主工作区 {card_root}"
+    note = f"\n关联任务卡（{rel.as_posix()}{origin}）：\n{cp.read_text(encoding='utf-8', errors='ignore')[:4000]}\n"
+    spec_ref = refs[card_root]
+    if spec_ref:
+        holders = [r for r in roots if (r / spec_ref).is_dir()]
+        if len(holders) > 1:
+            a_b, b_b = load_spec_bundle(holders[0], spec_ref), load_spec_bundle(holders[1], spec_ref)
+            if a_b["files"] != b_b["files"] or a_b["error"] or b_b["error"]:
+                raise RuntimeError(
+                    f"Spec {spec_ref} differs between {holders[0]} and {holders[1]}; "
+                    "sync it from the main checkout before reviewing"
+                )
+        spec_root = holders[0] if holders else main_root
+        note += "\n" + spec_brief(spec_root, spec_ref, for_review=True)
+    return note
 
 
 def path_in_scopes(rel_path: str, scopes: list[str]) -> bool:
@@ -480,26 +520,7 @@ def cmd_review(args: argparse.Namespace) -> dict:
     rubric = REVIEW_TEMPLATE.read_text(encoding="utf-8") if REVIEW_TEMPLATE.is_file() else ""
     card_note = ""
     if args.card:
-        cp, card_root = resolve_review_card(repo, args.card)
-        origin = "" if card_root == repo else f"，读取自主工作区 {card_root}"
-        card_note = f"\n关联任务卡（{args.card}{origin}）：\n{cp.read_text(encoding='utf-8', errors='ignore')[:4000]}\n"
-        spec_ref = card_spec_ref(cp)
-        main_root = main_worktree_root(repo)
-        if card_root == repo and main_root and main_root != repo:
-            # A copy of the card in the task worktree may be stale: it must agree with the main checkout
-            main_card = (main_root / args.card).resolve()
-            if main_card.is_file() and main_card.is_relative_to(main_root):
-                main_ref = card_spec_ref(main_card)
-                if main_ref != spec_ref:
-                    raise RuntimeError(
-                        f"Task card {args.card} has spec '{spec_ref}' here but '{main_ref}' in the main checkout "
-                        f"{main_root}; sync the card before reviewing"
-                    )
-        if spec_ref:
-            spec_root = card_root
-            if main_root and main_root != card_root and not (card_root / spec_ref).is_dir():
-                spec_root = main_root  # specs under ignored docs/internal/ live only in the main checkout
-            card_note += "\n" + spec_brief(spec_root, spec_ref, for_review=True)
+        card_note = review_card_and_spec(repo, args.card)
 
     untracked_block = ""
     if untracked_files:

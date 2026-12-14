@@ -16,8 +16,11 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
 import re
+import shutil
 import sys
+import uuid
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -67,24 +70,24 @@ def cmd_new(args: argparse.Namespace) -> dict:
     assert_safe_write_path(root, folder / "spec.md")
     if not args.dry_run:
         folder.parent.mkdir(parents=True, exist_ok=True)
-        folder.mkdir()  # atomic claim: a concurrent run with the same title fails here
-        mine: list[Path] = []
+        # Build both files in a private staging folder (unique name, created by us), then publish it with a
+        # single rename. The final folder never holds a half-written spec, and a failure only ever deletes
+        # our own staging folder, never files of another process.
+        staging = folder.parent / f".staging-{folder.name}-{uuid.uuid4().hex}"
+        assert_safe_write_path(root, staging / "spec.md")
+        staging.mkdir()
         try:
             for tpl, name in files:
-                write_new(root, folder / name, render(tpl, ctx), False)
-                mine.append(folder / name)
-        except BaseException:
-            # Roll back only what this call created; never touch files someone else put there
-            for f in mine:
-                try:
-                    f.unlink()
-                except OSError:
-                    pass
+                write_new(root, staging / name, render(tpl, ctx), False)
+            if folder.exists() or folder.is_symlink():
+                raise FileExistsError(f"Spec folder already exists: {spec_ref}")
             try:
-                folder.rmdir()  # only succeeds when empty
-            except OSError:
-                pass
-            raise
+                os.rename(staging, folder)  # fails if a concurrent run published first
+            except OSError as exc:
+                raise FileExistsError(f"Spec folder already exists: {spec_ref}") from exc
+        finally:
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
     return {
         "ok": True,
         "action": "new",
@@ -128,6 +131,7 @@ def cmd_adr(args: argparse.Namespace) -> dict:
             except FileExistsError:
                 n += 1
         try:
+            assert_local_only(root, docs_root, [path_for(n)])  # re-check the number we actually got
             ctx = {"TITLE": args.title, "DATE": datetime.date.today().isoformat(), "ADR_ID": f"ADR-{n:04d}"}
             write_new(root, path_for(n), render("ADR.md", ctx), False)
         except BaseException:

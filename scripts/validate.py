@@ -32,6 +32,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from _common import (  # noqa: E402
     SPEC_DRAFT_OK_STATUSES,
     CardFieldError,
+    clean_scalar,
     ensure_utf8_stdio,
     git_tracked_under,
     infer_coord_ref,
@@ -66,8 +67,8 @@ def parse_write_scopes(task_file: Path) -> tuple[str, str, list[str]]:
     if not m:
         return task_file.stem, "unknown", []
     fm = m.group(1)
-    tid = re.search(r"^id:\s*(\S+)", fm, re.M)
-    status = re.search(r"^status:\s*(\S+)", fm, re.M)
+    tid = re.search(r"^id[ \t]*:[ \t]*(.*)$", fm, re.M)
+    status = re.search(r"^status[ \t]*:[ \t]*(.*)$", fm, re.M)
     scopes: list[str] = []
     in_scope = False
     for line in fm.splitlines():
@@ -90,7 +91,9 @@ def parse_write_scopes(task_file: Path) -> tuple[str, str, list[str]]:
                     scopes.append(s)
             elif line.strip() and not line.startswith(" "):
                 in_scope = False
-    return (tid.group(1) if tid else task_file.stem), (status.group(1) if status else "todo"), scopes
+    tid_v = clean_scalar(tid.group(1)) if tid else ""
+    st_v = clean_scalar(status.group(1)) if status else ""
+    return (tid_v or task_file.stem), (st_v or "todo"), scopes
 
 
 def scopes_overlap(a: str, b: str) -> bool:

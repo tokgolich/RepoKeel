@@ -29,7 +29,7 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from _common import ensure_utf8_stdio  # noqa: E402
+from _common import assert_no_duplicate_keys, clean_scalar, ensure_utf8_stdio  # noqa: E402
 
 VALID_STATUSES = {"todo", "claimed", "in-progress", "review", "blocked", "done"}
 ALLOWED_TRANSITIONS = {
@@ -50,12 +50,12 @@ def parse_frontmatter(text: str) -> tuple[dict[str, str], str, str, str]:
     if not m:
         raise ValueError("Task card missing YAML frontmatter (--- ... ---)")
     fm_raw, body = m.group(1), m.group(2)
+    assert_no_duplicate_keys(fm_raw, "task card")  # CardFieldError is a ValueError
     meta: dict[str, str] = {}
     for line in fm_raw.splitlines():
         if ":" in line and not line.startswith(" ") and not line.startswith("-"):
             k, v = line.split(":", 1)
-            v = re.sub(r"\s+#.*$", "", v).strip().strip("'\"")
-            meta[k.strip()] = v
+            meta[k.strip()] = clean_scalar(v)
     return meta, fm_raw, body, newline
 
 

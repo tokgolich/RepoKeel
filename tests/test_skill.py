@@ -1588,22 +1588,46 @@ class TestRepoKeel(unittest.TestCase):
             init_git(p)
             run_script("bootstrap.py", str(p), "--summary", "r", "--tier", "standard")
             real_write = spec_mod.write_new
+            specs = p / "docs" / "specs"
+            ns = argparse.Namespace(repo=str(p), title="Race", slug="race", dry_run=False)
 
+            # (a) Another process publishes the same spec folder while we are staging: theirs stays intact
             def racing_write(root, path, content, dry_run):
-                if path.name == "design.md":  # another process drops its own files in meanwhile
-                    (path.parent / "foreign.md").write_text("FOREIGN\n", encoding="utf-8")
-                    path.write_text("FOREIGN DESIGN\n", encoding="utf-8")
                 real_write(root, path, content, dry_run)
+                if path.name == "design.md":
+                    theirs = specs / f"{__import__('datetime').date.today():%Y%m%d}-race"
+                    theirs.mkdir()
+                    (theirs / "spec.md").write_text("THEIRS\n", encoding="utf-8")
 
             spec_mod.write_new = racing_write
             try:
                 with self.assertRaises(FileExistsError):
-                    spec_mod.cmd_new(argparse.Namespace(repo=str(p), title="Race", slug="race", dry_run=False))
+                    spec_mod.cmd_new(ns)
             finally:
                 spec_mod.write_new = real_write
-            folder = next((p / "docs" / "specs").iterdir())
-            self.assertEqual(sorted(x.name for x in folder.iterdir()), ["design.md", "foreign.md"])
-            self.assertEqual((folder / "design.md").read_text(encoding="utf-8"), "FOREIGN DESIGN\n")
+            self.assertEqual([x.name for x in specs.iterdir()], [f"{__import__('datetime').date.today():%Y%m%d}-race"])
+            folder = next(specs.iterdir())
+            self.assertEqual(sorted(x.name for x in folder.iterdir()), ["spec.md"])
+            self.assertEqual((folder / "spec.md").read_text(encoding="utf-8"), "THEIRS\n")
+            shutil.rmtree(folder)
+
+            # (b) Disk error halfway through a write: nothing published, no leftovers, a retry succeeds
+            def failing_write(root, path, content, dry_run):
+                if path.name == "design.md":
+                    path.write_text("partial", encoding="utf-8")
+                    raise OSError("disk full")
+                real_write(root, path, content, dry_run)
+
+            spec_mod.write_new = failing_write
+            try:
+                with self.assertRaises(OSError):
+                    spec_mod.cmd_new(ns)
+            finally:
+                spec_mod.write_new = real_write
+            self.assertEqual(list(specs.iterdir()), [])
+            res = spec_mod.cmd_new(ns)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(sorted(x.name for x in (p / res["spec_ref"]).iterdir()), ["design.md", "spec.md"])
 
             adr = p / "docs" / "adr"
             adr.mkdir(parents=True)
@@ -1637,7 +1661,7 @@ class TestRepoKeel(unittest.TestCase):
             card.write_text(dup, encoding="utf-8")
             rc_d, vd = run_script("validate.py", str(p))
             self.assertNotEqual(rc_d, 0, vd)
-            self.assertTrue(any("appears 2 times" in e for e in vd["errors"]), vd)
+            self.assertTrue(any("more than once" in e for e in vd["errors"]), vd)
             rc_w, rw = run_script("dispatch.py", "work", str(p), rel, "--to", "codex", "--dry-run")
             self.assertNotEqual(rc_w, 0, rw)
             self._fill_spec(p / ref)
@@ -1650,10 +1674,111 @@ class TestRepoKeel(unittest.TestCase):
             self._write_card(wt, "T001", "in-progress", "")
             rc_s, rs = run_script("dispatch.py", "review", str(wt), "--to", "claude", "--card", rel, "--dry-run")
             self.assertNotEqual(rc_s, 0, rs)
-            self.assertIn("main checkout", rs["error"])
+            self.assertIn("disagrees between checkouts", rs["error"])
             # Same spec ref in the worktree card, spec only in the main checkout: read from there
             self._write_card(wt, "T001", "in-progress", ref)
             rc_o, ro = run_script("dispatch.py", "review", str(wt), "--to", "claude", "--card", rel, "--dry-run")
+            self.assertEqual(rc_o, 0, ro)
+            self.assertIn("逐条对照 spec.md 的验收标准", ro["prompt"])
+
+    def test_56_third_review_round_guards(self) -> None:
+        import importlib
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        spec_mod = importlib.import_module("spec")
+        today = __import__("datetime").date.today().strftime("%Y%m%d")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "Round3"
+            p.mkdir()
+            init_git(p)
+            (p / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            (p / "app.py").write_text("print(1)\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+            run_script("bootstrap.py", str(p), "--summary", "r3", "--tier", "parallel")
+            excl = p / ".git" / "info" / "exclude"
+            base_rules = excl.read_text(encoding="utf-8")
+
+            # H1: the ADR number actually claimed (after losing a race) is re-checked against ignore rules
+            excl.write_text(base_rules.replace("/docs/internal/\n", "/docs/internal/*\n!/docs/internal/adr/\n"
+                            "/docs/internal/adr/*\n!/docs/internal/adr/ADR-0002-*\n"), encoding="utf-8", newline="\n")
+            real_check = spec_mod.assert_local_only
+            ids = p / "docs" / "internal" / "adr" / ".adr-ids"
+
+            def racing_check(root, docs_root, targets):
+                real_check(root, docs_root, targets)
+                if targets[0].name.startswith("ADR-0001") and not (ids / "1").exists():
+                    ids.mkdir(parents=True, exist_ok=True)
+                    (ids / "1").mkdir()  # a concurrent run takes number 1 first
+
+            spec_mod.assert_local_only = racing_check
+            try:
+                with self.assertRaises(RuntimeError):
+                    spec_mod.cmd_adr(argparse.Namespace(repo=str(p), title="X", slug="x", dry_run=False))
+            finally:
+                spec_mod.assert_local_only = real_check
+            self.assertFalse(list((p / "docs" / "internal" / "adr").glob("ADR-*.md")))
+            self.assertFalse((ids / "2").exists())  # our claimed number was released
+            excl.write_text(base_rules, encoding="utf-8", newline="\n")
+
+            # H2: a path already tracked by git is never treated as local-only, even if ignored
+            tracked = p / "docs" / "internal" / "specs" / f"{today}-login" / "spec.md"
+            tracked.parent.mkdir(parents=True)
+            tracked.write_text("public\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-f", tracked.relative_to(p).as_posix()], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "tracked"], cwd=str(p), check=True)
+            shutil.rmtree(tracked.parent)
+            rc_t, rt = run_script("spec.py", "new", str(p), "Login", "--slug", "login")
+            self.assertNotEqual(rc_t, 0, rt)
+            self.assertIn("tracked by git", rt["error"])
+            self.assertFalse(tracked.exists())
+            subprocess.run(["git", "rm", "-q", "--cached", tracked.relative_to(p).as_posix()], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "untrack"], cwd=str(p), check=True)
+
+            # M1: `spec:  # optional` means no spec
+            card = self._write_card(p, "T001", "todo", "  # optional", scope="app.py")
+            rel = card.relative_to(p).as_posix()
+            rc_v, vres = run_script("validate.py", str(p), "--strict")
+            self.assertEqual(rc_v, 0, vres)
+            rc_w, rw = run_script("dispatch.py", "work", str(p), rel, "--to", "codex", "--dry-run")
+            self.assertEqual(rc_w, 0, rw)
+
+            # H4: duplicated status / id / write_scope are refused by validate, dispatch and claim alike
+            for dup in ("status: done\nstatus: todo", "id: T001\nid: T002", "write_scope:\n  - app.py\nwrite_scope:\n  - other/"):
+                self._write_card(p, "T001", "todo", "", scope="app.py")
+                txt = card.read_text(encoding="utf-8")
+                key = dup.split(":")[0]
+                lines = [l for l in txt.split("\n") if not l.startswith(f"{key}:") and not (key == "write_scope" and l.startswith("  - "))]
+                lines.insert(1, dup)
+                card.write_text("\n".join(lines), encoding="utf-8")
+                rc_dv, dv = run_script("validate.py", str(p))
+                self.assertNotEqual(rc_dv, 0, (key, dv))
+                rc_dw, dw = run_script("dispatch.py", "work", str(p), rel, "--to", "codex", "--dry-run")
+                self.assertNotEqual(rc_dw, 0, (key, dw))
+                self.assertIn("more than once", dw["error"])
+                rc_dc, dc = run_script("claim.py", "claim", str(p), rel, "--agent", "codex", "--no-commit")
+                self.assertNotEqual(rc_dc, 0, (key, dc))
+                self.assertIn("more than once", dc["error"])
+
+            # H5: absolute --card path to a stale worktree copy, and diverging spec copies, are refused
+            rc_n, rn = run_script("spec.py", "new", str(p), "Login", "--slug", "login")
+            ref = rn["spec_ref"]
+            self._fill_spec(p / ref)
+            self._write_card(p, "T001", "in-progress", ref, scope="app.py")
+            wt = Path(td) / "wt"
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "agent/codex/T001", str(wt)], cwd=str(p), check=True)
+            stale = self._write_card(wt, "T001", "in-progress", "", scope="app.py")
+            rc_a, ra = run_script("dispatch.py", "review", str(wt), "--to", "claude", "--card", str(stale), "--dry-run")
+            self.assertNotEqual(rc_a, 0, ra)
+            self.assertIn("disagrees between checkouts", ra["error"])
+            self._write_card(wt, "T001", "in-progress", ref, scope="app.py")
+            shutil.copytree(p / ref, wt / ref)
+            (wt / ref / "spec.md").write_text((wt / ref / "spec.md").read_text(encoding="utf-8") + "\n- **AC-9**：OLD\n",
+                                              encoding="utf-8")
+            rc_d, rd = run_script("dispatch.py", "review", str(wt), "--to", "claude", "--card", str(stale), "--dry-run")
+            self.assertNotEqual(rc_d, 0, rd)
+            self.assertIn("differs between", rd["error"])
+            shutil.copy2(p / ref / "spec.md", wt / ref / "spec.md")
+            rc_o, ro = run_script("dispatch.py", "review", str(wt), "--to", "claude", "--card", str(stale), "--dry-run")
             self.assertEqual(rc_o, 0, ro)
             self.assertIn("逐条对照 spec.md 的验收标准", ro["prompt"])
 
