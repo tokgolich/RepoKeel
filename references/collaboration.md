@@ -30,7 +30,7 @@
 4. **租约与状态流转**：
    - `todo → claimed → in-progress → review → done`，异常走 `blocked`；
    - `lease_until` 统一用 ISO 8601 带时区（如 `2026-12-14T21:00+08:00`），默认 +24h；长任务每次会话结束续租；`review` / `blocked` 期间冻结；放弃任务须清空 `owner` 并写明已完成与未完成部分。
-5. **Lead 建卡校验**：验收条件中涉及的每个交付路径必须落在 `write_scope` 内（任务卡自身与个人日志默认可写，无需列入）；「不修改已有文件」一律写作「不修改 `write_scope` 以外的已有文件」。
+5. **Lead 建卡校验**：用 `scripts/task.py new` 建卡，脚本自动分配编号并拒绝与未完成卡 `write_scope` 重叠、编号重复、依赖或规格缺失的卡；验收条件中涉及的每个交付路径必须落在 `write_scope` 内（任务卡自身与个人日志默认可写，无需列入）；「不修改已有文件」一律写作「不修改 `write_scope` 以外的已有文件」。
 
 ---
 
@@ -50,6 +50,8 @@
 ## 5. 物理隔离、环境受限与合并清理
 - **Git 项目**：一任务一分支 `agent/<agent>/<任务号>` + `git worktree`，默认放项目内 `.worktrees/<任务号>/`（`.gitignore` 必须含 `.worktrees/`）；仅同步盘或全量扫描工具例外才放 `../<项目名>-wt/<任务号>/` 并说明。
 - **worktree 边界**：Worker 只在自己 worktree 工作；主工作区 Agent（含 Lead）不读写 `.worktrees/`；Lead 派发子代理时**必须给工作目录绝对路径并要求先 `cd`**。
+- **Worker 进度代记**：worktree 里写不到主工作区任务卡，`dispatch.py work` 在 Worker 返回后把回报末尾最后一个完整的 `【任务卡进度】…【/任务卡进度】` 块（≤ 40 行、每行 ≤ 300 字，末行 `状态：review|blocked|in-progress`）转义后追加到卡片「进度记录」末尾，注明「dispatch 代记」；仅当返回码为 0 且没有越界改动时，才以 Worker 身份把卡片流转到 `review` / `blocked`。
+- **worktree 内校验**：`validate.py` 在关联 worktree 中找不到治理文件时（OSS `exclude` 模式），自动改为校验主工作区并输出 `governance_root`。
 - **交付物位置**：需交付/复查/合并的产物放 `outputs/<任务号>/` 或业务目录，严禁只放 `tmp/`。
 - **不能写 `.git` 的 Agent**：在共享主工作区保持只读、不留未提交改动；结论交 Lead 记录；只在分配给自己的 worktree 改文件并由 Lead 代提交。
 - **环境受限不绕过**：标准 `git commit` 等被沙箱拦截时，**严禁使用 `git commit-tree` 等底层绕过**；保留改动、任务置 `blocked`，由 Lead 以其身份代提交（**必须同时指定** `-c user.name=<agent> -c user.email=<agent>@agents.local`，尾注 `Agent: <agent>`，并在任务卡注明「由 Lead 代提交」）。

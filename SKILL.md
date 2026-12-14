@@ -4,7 +4,7 @@ description: >-
   让多个 AI 编程助手（Claude Code / Codex / Gemini / Antigravity / Cursor）在同一个仓库里接得上彼此的活、并行不撞车、开源仓不弄脏：一键初始化或升级协作骨架（AGENTS.md 单源软链/降级、三档治理、开源仓零污染 OSS 模式），一键接手/交接（resume/handoff），以及一句话派活/独立审查（原生调用本机 Codex / Claude / Gemini 并在隔离 worktree 里协作）。Use when 用户说「初始化项目规范」「升级协作规范」「接手昨天没干完的活」「帮我写交接」「把这块交给 Codex 做」「让 Claude 审一下改动」「检查仓库规范」或显式调用 /repokeel。仅讨论或评审时严格只读零写入。
 ---
 
-# RepoKeel（v2.5.0）
+# RepoKeel（v2.6.0）
 
 - **当前框架版本**：`2026-12-13`（版本迁移见 [MIGRATIONS.md](./MIGRATIONS.md)）
 - **交互铁律**：所有底层 Python 脚本由你自动在后台运行，**用自然聊天的口吻向用户汇报结果，不要照念命令或堆砌术语**；Windows 若无 `python3`，自动改用 `py -3`。
@@ -21,6 +21,7 @@ description: >-
 | `dispatch` | 让 Codex/Claude/Gemini 写/审/看 | `python3 <skill>/scripts/dispatch.py <scan\|ask\|work\|review> ...` |
 | `spec` | 写需求规格/技术设计、记录架构决策（A 档需求先走这步） | `python3 <skill>/scripts/spec.py new "<dir>" "<需求标题>"`；决策用 `spec.py adr "<dir>" "<决策标题>"`（流程见 Profile A 第 8 节） |
 | `release` | 发版、发 vX.Y.Z、打标签发布（合并 / 打标签 / 推送前须用户确认） | 读 [references/release.md](./references/release.md) 按清单执行；提交后先跑 `python3 <skill>/scripts/release.py check "<dir>" <X.Y.Z>`（只读） |
+| `task` | 按技术设计建任务卡（自动编号、查写入边界重叠） | `python3 <skill>/scripts/task.py new "<dir>" "<任务标题>" --scope <路径> --spec <规格目录>` |
 | `claim` | 原子认领/流转任务卡 | `python3 <skill>/scripts/claim.py <claim\|renew\|status\|release> "<dir>" <card> --agent <me>` |
 
 - **反过度询问**：进入 `init` 后直接侦察并落地，禁止反问填表；仅当目录完全为空且用户未说明项目定位时，只问一句 *“这个项目准备做什么？”*。
@@ -36,6 +37,9 @@ python3 <skill>/scripts/bootstrap.py "<dir>" --name "<名>" --summary "<定位>"
 # 规格驱动开发：需求规格 + 技术设计 → 任务卡（frontmatter 写 spec: <规格目录>）→ 派活/审查自动带上规格
 python3 <skill>/scripts/spec.py new "<dir>" "<需求标题>" [--slug <ascii>]
 python3 <skill>/scripts/spec.py adr "<dir>" "<决策标题>"
+
+# 建任务卡（自动分配 T 号；与未完成卡的 write_scope 重叠、编号重复、依赖或规格缺失时拒绝；--dry-run 只预览）
+python3 <skill>/scripts/task.py new "<dir>" "<任务标题>" --scope <路径> [--scope ...] [--spec <规格目录>] [--depends T001 ...] [--reviewer <agent>] [--id T005] [--slug <ascii>] [--dry-run]
 
 # 发版前置检查（只读：版本号位置见仓库根 release.json，缺省自动识别 package.json，以及 Python 3.11+ 下的 pyproject.toml / Cargo.toml）
 python3 <skill>/scripts/release.py check "<dir>" <X.Y.Z>

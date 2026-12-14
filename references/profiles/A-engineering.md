@@ -35,7 +35,7 @@
    - **建档**：`python3 <skill>/scripts/spec.py new "<dir>" "<需求标题>"` 生成 `<docs>/specs/YYYYMMDD-<简称>/spec.md` 与 `design.md`（开源仓 `exclude` / `gitignore` 模式下 `<docs>` 为 `docs/internal/`，否则为 `docs/`）。
    - **需求规格 `spec.md`**：只写做什么与验收标准；范围必须写「不做什么」；验收标准逐条编号（AC-1…），写成「假如…当…那么…」的可验证形式。涉及安全 / 只读 / 隔离 / 一致性承诺的需求须写「防护边界」（承诺、防、不防、超出边界时的行为），审查据此判断问题是否阻断；不涉及写「不涉及」。
    - **技术设计 `design.md`**：写方案、至少一个被否决的备选与取舍、接口契约、数据结构、边界与异常、逐条对应 AC 的测试策略、风险与回滚、任务拆分。
-   - **任务卡**：按设计的任务拆分建 `tasks/T*.md`，frontmatter 填 `spec: <规格目录>`；`dispatch.py work` 会把规格与设计嵌进派活单，规格未填完（仍含 `[待填写`）时拒绝派活；`dispatch.py review --card` 会要求审查者逐条核对 AC。
+   - **任务卡**：按设计的任务拆分，用 `task.py new "<dir>" "<任务标题>" --scope <路径> --spec <规格目录>` 逐张建 `tasks/T*.md`（自动编号，与未完成卡的写入边界重叠时拒绝）；`dispatch.py work` 会把规格与设计嵌进派活单，规格未填完（仍含 `[待填写`）时拒绝派活；`dispatch.py review --card` 会要求审查者逐条核对 AC。
    - **门禁**：`validate.py` 检查任务卡引用的规格目录存在且 `spec.md` / `design.md` 齐全，任务离开 `todo`（`claimed` / `in-progress` / `review` / `done` 等）后不得残留 `[待填写`，单个文件超过嵌入上限须拆分需求。
    - **架构决策**：影响架构、选型或长期约束的决策用 `spec.py adr "<dir>" "<决策标题>"` 记录（`ADR-NNNN` 自动编号）；已接受的 ADR 不改正文，推翻时新建 ADR 取代。
 9. **编码约定：先读懂再动手**

@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.6.0 (2026-12-14)
+
+- **`task.py new` creates task cards**: assigns the next free `T` number (or takes `--id`), fills `templates/TASK.md` with `--scope`, `--spec`, `--depends`, `--reviewer` and `--slug`, and refuses cards whose `write_scope` overlaps an unfinished card (case-insensitively on case-insensitive file systems), duplicate numbers, missing dependencies or a missing spec directory. Creation is serialised by a lock file under `tasks/` that names its holder, and the card is created exclusively. `--dry-run` only previews. The `workspace` field is the placeholder `agent/<agent>/<ID>`.
+- **`validate.py` works inside a linked worktree**: when the target has no `AGENTS.md` (OSS `exclude` mode keeps governance files local to the main checkout), it validates the main checkout instead and reports `governance_root` with a note. Known limitations: a subdirectory of a linked worktree also switches; in `tracked` mode an `AGENTS.md` deleted inside a worktree falls back to the main checkout.
+- **`dispatch.py work` writes the worker's progress back to the task card**:
+  - The brief asks the worker to end its report with a `【任务卡进度】…【/任务卡进度】` block: at most 40 lines of 300 characters, last line `状态：review|blocked|in-progress`.
+  - Only the last complete block counts. Lines are stripped of control and format characters and escaped so they cannot start headings, fences, lists or HTML; recorded paths escape invisible characters reversibly.
+  - The entry, marked "dispatch 代记", is appended at the end of the card's progress section, skipping fenced code at top level and inside lists, block quotes and indented continuations, under the claim coordination lock, preserving line endings.
+  - The card moves to `review` / `blocked` as the worker through `claim.py status` only when the run returned 0, nothing was changed outside `write_scope` (rename and copy sources included) and the change check itself succeeded. The result reports `card_update`.
+  - Known limitation: deeper Markdown container nesting (for example a list inside a block quote) can still mislead the section search.
+- **Failed agent runs keep the end of stderr**: `dispatch.py` keeps the first 200 and last 800 characters instead of the first 1,000, so the real error is no longer cut off behind a CLI's startup banner.
+- Implemented through task cards T002–T004 created with `task.py new` and dispatched with `dispatch.py work`; T004's last round was finished by the Lead after the worker became unavailable and reviewed by a different model family. Added regression scenarios 74–76 and a check that `main_worktree_root` keeps paths verbatim (77 total); new golden case for the progress block in the work brief.
+
 ## v2.5.0 (2026-12-14)
 
 - **Pre-existing issues no longer block a review**:
