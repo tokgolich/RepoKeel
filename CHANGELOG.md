@@ -1,5 +1,8 @@
 # Changelog
 
+## v2.2.3 (2026-12-14)
+- **Windows CRLF false positive in `tracked` mode (`scripts/bootstrap.py`)**: stale-rule detection now probes a file inside `handoff/` / `tasks/` instead of the directory path with a trailing slash, which made `git check-ignore -v` report blank CRLF `.gitignore` lines as matching rules on Windows. Added regression scenario 41 (41 total).
+
 ## v2.2.2 (2026-12-14)
 - **OSS local-only process docs (`docs/internal/`)**:
   - `exclude` / `gitignore` modes now ignore `/docs/internal/` and `bootstrap.py` creates it, so research, design drafts, PRDs and prototypes stay local while finalized public docs under `docs/` remain committable.
