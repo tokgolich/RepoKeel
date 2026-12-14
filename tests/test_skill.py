@@ -1919,6 +1919,15 @@ class TestRepoKeel(unittest.TestCase):
                 self.assertIn("disagrees between checkouts", rm["error"])
 
     # ---- P1: release preflight (release.py check) ----
+    def _assert_release_self_check(self, repo: Path) -> None:
+        """release.py reports the versions of the commit it reads (HEAD), whatever the working tree holds."""
+        rc_s, rs = run_script("release.py", "check", str(repo), "0.0.1")
+        self.assertEqual([f["path"] for f in rs["version_files"]], ["SKILL.md", "scripts/detect.py"], rs)
+        committed_detect = subprocess.run(["git", "show", f"{rs['commit']}:scripts/detect.py"], cwd=str(repo),
+                                          check=True, capture_output=True, text=True, encoding="utf-8").stdout
+        head_version = re.search(r'^SKILL_VERSION = "([^"]+)"', committed_detect, re.M).group(1)
+        self.assertEqual({f["found"] for f in rs["version_files"]}, {head_version}, rs)
+
     def _assert_toml(self, rel, text: str, sections: tuple, expected: list) -> None:
         """tomllib (3.11+) must return exactly `expected`; without tomllib (forced, and on 3.10) a clear error."""
         import builtins
@@ -2067,14 +2076,26 @@ class TestRepoKeel(unittest.TestCase):
             self.assertTrue(any("No version locations registered" in x for x in re_["errors"]), re_)
             self.assertTrue(any("Not a git repository" in x for x in re_["errors"]), re_)
 
-            # This repository registers its own version locations; the expected version comes from the same
-            # commit the check reads (HEAD), so the release flow "bump, run tests, then commit" is not blocked
-            rc_s, rs = run_script("release.py", "check", str(SKILL_DIR), "0.0.1")
-            self.assertEqual([f["path"] for f in rs["version_files"]], ["SKILL.md", "scripts/detect.py"])
-            committed_detect = subprocess.run(["git", "show", f"{rs['commit']}:scripts/detect.py"], cwd=str(SKILL_DIR),
-                                              check=True, capture_output=True, text=True, encoding="utf-8").stdout
-            head_version = re.search(r'^SKILL_VERSION = "([^"]+)"', committed_detect, re.M).group(1)
-            self.assertEqual({f["found"] for f in rs["version_files"]}, {head_version})
+            # This repository registers its own version locations (self-check, see _assert_release_self_check)
+            self._assert_release_self_check(SKILL_DIR)
+            # The self-check must hold during a release: bumped in the working tree, not committed yet
+            mirror = Path(td) / "Mirror"
+            mirror.mkdir()
+            init_git(mirror)
+            for rel_path in ("SKILL.md", "scripts/detect.py", "release.json", "CHANGELOG.md"):
+                blob = subprocess.run(["git", "show", f"HEAD:{rel_path}"], cwd=str(SKILL_DIR), check=True,
+                                      capture_output=True).stdout
+                (mirror / rel_path).parent.mkdir(parents=True, exist_ok=True)
+                (mirror / rel_path).write_bytes(blob)
+            subprocess.run(["git", "add", "-A"], cwd=str(mirror), check=True)
+            subprocess.run(["git", "commit", "-qm", "mirror"], cwd=str(mirror), check=True)
+            for rel_path, pattern in (("SKILL.md", r"^(# RepoKeel（v)[^）]+(）)"),
+                                      ("scripts/detect.py", r'^(SKILL_VERSION = ")[^"]+(")')):
+                f = mirror / rel_path
+                f.write_text(re.sub(pattern, r"\g<1>99.0.0\g<2>", f.read_text(encoding="utf-8"), count=1, flags=re.M),
+                             encoding="utf-8")
+            self.assertIn('SKILL_VERSION = "99.0.0"', (mirror / "scripts" / "detect.py").read_text(encoding="utf-8"))
+            self._assert_release_self_check(mirror)
 
             # Bumped in the working tree but not committed yet: the check reports HEAD's version and a dirty tree
             b = self._release_repo(td, "Bump")
