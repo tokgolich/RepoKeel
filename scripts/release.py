@@ -9,6 +9,10 @@
 4. neither tag 'v<version>' nor '<version>' exists
 5. the working tree is clean (ignored files do not count)
 
+Every file the check looks at (release.json, version files, the changelog) is read from the committed blob of
+the HEAD commit pinned at the start - never from the working tree - so local edits hidden from `git status`
+(assume-unchanged / skip-worktree), ignored files and special files cannot change or stall the verdict.
+
 Version locations come from `release.json` at the repository root:
 
     {"version_files": [{"path": "SKILL.md", "pattern": "^# RepoKeel（v(?P<version>[^）]+)）"}],
@@ -44,9 +48,9 @@ SEMVER_RE = re.compile(
 )
 
 
-def read_text(path: Path) -> str:
-    """Read a text file tolerating a UTF-8 BOM and CRLF line endings (Windows checkouts)."""
-    return path.read_text(encoding="utf-8-sig", errors="replace").replace("\r\n", "\n")
+def decode_text(data: bytes) -> str:
+    """Decode file content tolerating a UTF-8 BOM and CRLF line endings."""
+    return data.decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
 
 
 def normalize_version(raw: str) -> str:
@@ -102,23 +106,24 @@ def toml_section_version(text: str, sections: tuple[str, ...]) -> list[str]:
     return found
 
 
-def detect_locations(root: Path) -> list[dict]:
+def present(root: Path, commit: str | None, rel: str) -> bool:
+    """rel exists in the pinned commit, or (to be reported by the gate) in the working tree."""
+    p = root / rel
+    if p.exists() or p.is_symlink():
+        return True
+    if commit is None:
+        return False
+    entry = committed_entry(root, commit, rel)
+    return entry is not None and bool(entry[0])
+
+
+def detect_locations(root: Path, commit: str | None) -> list[dict]:
     """Built-in version locations used when release.json is absent."""
-    locs: list[dict] = []
-    if (root / "pyproject.toml").is_file():
-        locs.append({"path": "pyproject.toml", "kind": "pyproject"})
-    if (root / "package.json").is_file():
-        locs.append({"path": "package.json", "kind": "package.json"})
-    if (root / "Cargo.toml").is_file():
-        locs.append({"path": "Cargo.toml", "kind": "cargo"})
-    return locs
+    known = (("pyproject.toml", "pyproject"), ("package.json", "package.json"), ("Cargo.toml", "cargo"))
+    return [{"path": rel, "kind": kind} for rel, kind in known if present(root, commit, rel)]
 
 
-def extract_versions(root: Path, loc: dict) -> list[str]:
-    path = inside_repo(root, loc["path"])
-    if not path.is_file():
-        raise FileNotFoundError(f"{loc['path']}: file not found")
-    text = read_text(path)
+def extract_versions(text: str, loc: dict) -> list[str]:
     kind = loc.get("kind", "pattern")
     if kind == "pyproject":
         return toml_section_version(text, ("project", "tool.poetry"))
@@ -140,30 +145,30 @@ def extract_versions(root: Path, loc: dict) -> list[str]:
     return [m.group("version") for m in rx.finditer(text) if m.group("version") is not None]
 
 
-def load_config(root: Path, git_ok: bool) -> tuple[list[dict], str, list[str]]:
+def load_config(root: Path, commit: str | None) -> tuple[list[dict], str, list[str]]:
     """(version locations, changelog path, config errors).
 
     release.json decides what the check looks at, so it passes the same committed-regular-file gate as every
-    other file before it is read; a config that fails the gate is an error (no silent fallback to detection).
+    other file and is read from the pinned commit; a config that fails the gate is an error (no silent
+    fallback to detection).
     """
-    cfg_path = root / CONFIG_NAME
-    if not (cfg_path.exists() or cfg_path.is_symlink()):
-        locs = detect_locations(root)
+    if not present(root, commit, CONFIG_NAME):
+        locs = detect_locations(root, commit)
         if not locs:
             return [], DEFAULT_CHANGELOG, [
                 f"No version locations registered: create {CONFIG_NAME} with 'version_files' "
-                "(pyproject.toml / package.json / Cargo.toml are detected automatically)"
+                "(package.json, and pyproject.toml / Cargo.toml on Python 3.11+, are detected automatically)"
             ]
         return locs, DEFAULT_CHANGELOG, []
-    problem = committed_file_problem(root, CONFIG_NAME, git_ok)
+    problem, oid = committed_file_problem(root, CONFIG_NAME, commit)
     if problem:
         return [], DEFAULT_CHANGELOG, [problem]
     try:
-        cfg = json.loads(read_text(cfg_path))
+        cfg = json.loads(read_committed(root, CONFIG_NAME, oid))
     except json.JSONDecodeError as exc:
         return [], DEFAULT_CHANGELOG, [f"{CONFIG_NAME} is not valid JSON: {exc}"]
     except OSError as exc:
-        return [], DEFAULT_CHANGELOG, [f"{CONFIG_NAME} cannot be read: {exc.strerror or exc}"]
+        return [], DEFAULT_CHANGELOG, [f"{CONFIG_NAME} cannot be read: {exc}"]
     if not isinstance(cfg, dict):
         return [], DEFAULT_CHANGELOG, [f"{CONFIG_NAME} must be a JSON object"]
     changelog = cfg.get("changelog", DEFAULT_CHANGELOG)
@@ -214,41 +219,53 @@ def changelog_has_heading(text: str, version: str) -> bool:
     return False
 
 
-def committed_mode(root: Path, rel: str) -> str | None:
-    """Git file mode of rel in HEAD ('100644', '120000' for a symlink...), '' when absent; None when git fails."""
-    r = git(root, "-c", "core.quotePath=false", "ls-tree", "-z", "--full-tree", "HEAD", "--", rel)
+def committed_entry(root: Path, commit: str, rel: str) -> tuple[str, str] | None:
+    """(mode, blob id) of rel in the pinned commit; ('', '') when absent; None when git fails."""
+    r = git(root, "-c", "core.quotePath=false", "ls-tree", "-z", "--full-tree", commit, "--", rel)
     if r.returncode != 0:
         return None
     for entry in r.stdout.split("\0"):
         meta, _, path = entry.partition("\t")
-        if path == rel and meta:
-            return meta.split()[0]
-    return ""
+        parts = meta.split()
+        if path == rel and len(parts) == 3:
+            return parts[0], parts[2]
+    return "", ""
 
 
-def committed_file_problem(root: Path, rel: str, git_ok: bool) -> str | None:
-    """Why a repository file may NOT be read, or None when git proves it is a regular file committed in HEAD.
+def read_committed(root: Path, rel: str, oid: str) -> str:
+    """Content of a committed blob (never the working-tree file)."""
+    r = subprocess.run(
+        ["git", "--no-optional-locks", "cat-file", "blob", oid],
+        cwd=str(root), capture_output=True, env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"),
+    )
+    if r.returncode != 0:
+        raise OSError(f"git cat-file failed for {rel}")
+    return decode_text(r.stdout)
 
-    Applied to every file the check reads (version files and the changelog), so no path - including two
-    config entries pointing at the same file - can make the check read an ignored, private or staged file.
+
+def committed_file_problem(root: Path, rel: str, commit: str | None) -> tuple[str | None, str]:
+    """(why rel may NOT be read, blob id). No problem only when git proves rel is a regular file in the commit.
+
+    Applied to every file the check reads (release.json, version files, the changelog).
     """
     try:
         target = inside_repo(root, rel)
     except ValueError as exc:
-        return str(exc)
+        return str(exc), ""
     lexical = root / rel
     if lexical.is_symlink() or any(p.is_symlink() for p in lexical.parents if p.is_relative_to(root) and p != root):
-        return f"{rel}: must be a regular file, not a symlink"
-    if not git_ok:
-        return f"{rel}: cannot verify that it is committed (not a git repository root, or git failed)"
-    mode = committed_mode(root, target.relative_to(root).as_posix())
-    if mode is None:
-        return f"{rel}: cannot verify that it is committed (git failed)"
+        return f"{rel}: must be a regular file, not a symlink", ""
+    if commit is None:
+        return f"{rel}: cannot verify that it is committed (not a git repository root, or git failed)", ""
+    entry = committed_entry(root, commit, target.relative_to(root).as_posix())
+    if entry is None:
+        return f"{rel}: cannot verify that it is committed (git failed)", ""
+    mode, oid = entry
     if not mode:
-        return f"{rel}: not committed in HEAD (files read by the check must be committed; staged is not enough)"
+        return f"{rel}: not committed in HEAD (files read by the check must be committed; staged is not enough)", ""
     if mode not in ("100644", "100755"):
-        return f"{rel}: must be a regular file, not a symlink"
-    return None
+        return f"{rel}: must be a regular file, not a symlink", ""
+    return None, oid
 
 
 def is_repo_root(root: Path) -> bool:
@@ -273,20 +290,27 @@ def check(root: Path, raw_version: str) -> dict:
     git_ok = is_git and is_repo_root(root)
     if is_git and not git_ok:
         errors.append("Run the check on the repository root (git rev-parse --show-toplevel), not a subdirectory")
+    commit: str | None = None  # every file is read from this one commit
+    if git_ok:
+        head = git(root, "rev-parse", "-q", "--verify", "HEAD^{commit}")
+        if head.returncode == 0 and head.stdout.strip():
+            commit = head.stdout.strip()
+        else:
+            errors.append("No HEAD commit: commit the release first")
 
     # 1. Version locations: read only committed regular files; values must be SemVer
-    locs, changelog, cfg_errors = load_config(root, git_ok)
+    locs, changelog, cfg_errors = load_config(root, commit)
     errors.extend(cfg_errors)
     for loc in locs:
-        problem = committed_file_problem(root, loc["path"], git_ok)
+        problem, oid = committed_file_problem(root, loc["path"], commit)
         if problem:
             errors.append(problem)
             files_report.append({"path": loc["path"], "found": None})
             continue
         try:
-            found = extract_versions(root, loc)
+            found = extract_versions(read_committed(root, loc["path"], oid), loc)
         except (OSError, ValueError) as exc:
-            msg = str(exc) if isinstance(exc, ValueError) else f"{loc['path']}: cannot be read ({exc.strerror or exc})"
+            msg = str(exc) if isinstance(exc, ValueError) else f"{loc['path']}: cannot be read ({exc})"
             if not msg.startswith(loc["path"]):
                 msg = f"{loc['path']}: {msg}"
             errors.append(msg)
@@ -305,15 +329,15 @@ def check(root: Path, raw_version: str) -> dict:
             errors.append(f"{loc['path']}: version is {', '.join(values)}, expected {version}")
 
     # 2. Changelog heading (same read gate as version files)
-    problem = committed_file_problem(root, changelog, git_ok)
+    problem, oid = committed_file_problem(root, changelog, commit)
     if problem:
         errors.append(problem)
     else:
         try:
-            if not changelog_has_heading(read_text(inside_repo(root, changelog)), version):
+            if not changelog_has_heading(read_committed(root, changelog, oid), version):
                 errors.append(f"{changelog}: no '## v{version}' section (an 'Unreleased' heading does not count)")
         except OSError as exc:
-            errors.append(f"{changelog}: cannot be read ({exc.strerror or exc})")
+            errors.append(f"{changelog}: cannot be read ({exc})")
 
     # 3. Tags and 4. working tree (untracked files always count, whatever status.showUntrackedFiles says)
     if not is_git:
@@ -333,6 +357,7 @@ def check(root: Path, raw_version: str) -> dict:
         "ok": not errors,
         "version": version,
         "tag": tag,
+        "commit": commit,
         "checked": ["version_files", "changelog", "tag", "worktree"],
         "version_files": files_report,
         "changelog": changelog,

@@ -1990,6 +1990,8 @@ class TestRepoKeel(unittest.TestCase):
 
             # AC-3: Unreleased only + existing tag + dirty tree -> all reported at once
             (p / "CHANGELOG.md").write_text("# Changelog\n\n## Unreleased\n- x\n", encoding="utf-8")
+            subprocess.run(["git", "commit", "-qam", "unreleased"], cwd=str(p), check=True)
+            (p / "scratch.txt").write_text("wip\n", encoding="utf-8")  # untracked -> dirty
             subprocess.run(["git", "tag", "-a", "v2.3.0", "-m", "dup"], cwd=str(p), check=True)
             rc3, r3 = run_script("release.py", "check", str(p), "2.3.0")
             self.assertEqual(rc3, 1, r3)
@@ -2024,6 +2026,7 @@ class TestRepoKeel(unittest.TestCase):
                 (json.dumps({"version_files": []}), "non-empty list"),
             ):
                 (p / "release.json").write_text(cfg, encoding="utf-8")
+                subprocess.run(["git", "commit", "-qam", "cfg"], cwd=str(p), check=True)  # the check reads the commit
                 rc_c, rcfg = run_script("release.py", "check", str(p), "2.3.0")
                 self.assertEqual(rc_c, 1, rcfg)
                 self.assertTrue(any(needle in e for e in rcfg["errors"]), (needle, rcfg))
@@ -2240,6 +2243,8 @@ class TestRepoKeel(unittest.TestCase):
             (p / "release.json").write_text(json.dumps({"version_files": [
                 {"path": "lib.py", "pattern": "^VERSION = (?:\"(?P<version>[^\"]+)\"|other)"},
                 {"path": "lib.py", "pattern": "^(?:nothing(?P<version>x))?VERSION"}]}), encoding="utf-8")
+            subprocess.run(["git", "add", "release.json"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-qm", "cfg"], cwd=str(p), check=True)
             rc_o, ro = run_script("release.py", "check", str(p), "2.3.0")
             self.assertIn("errors", ro, ro)
             self.assertTrue(any("lib.py: no version found" in e for e in ro["errors"]), ro)
@@ -2391,13 +2396,13 @@ class TestRepoKeel(unittest.TestCase):
                 "changelog": "local-notes.md"}), encoding="utf-8")
             subprocess.run(["git", "commit", "-qam", "cfg"], cwd=str(p), check=True)
             reads: list[str] = []
-            real_read = rel.read_text
+            real_read = rel.read_committed
 
-            def spy(path):
-                reads.append(Path(path).name)
-                return real_read(path)
+            def spy(root_, rel_path, oid):
+                reads.append(Path(rel_path).name)
+                return real_read(root_, rel_path, oid)
 
-            rel.read_text = spy
+            rel.read_committed = spy
             try:
                 res = rel.check(p.resolve(), "2.3.0")
                 old_git_dir = os.environ.get("GIT_DIR")
@@ -2410,7 +2415,7 @@ class TestRepoKeel(unittest.TestCase):
                     else:
                         os.environ["GIT_DIR"] = old_git_dir
             finally:
-                rel.read_text = real_read
+                rel.read_committed = real_read
             self.assertNotIn("local-notes.md", reads)
             self.assertFalse(res["ok"])
             self.assertIn("local-notes.md: not committed in HEAD (files read by the check must be committed; staged is not enough)",
@@ -2437,19 +2442,19 @@ class TestRepoKeel(unittest.TestCase):
 
             def run_spied(env: dict | None = None) -> tuple[dict, list[str]]:
                 reads: list[str] = []
-                real_read = rel.read_text
+                real_read = rel.read_committed
 
-                def spy(path):
-                    reads.append(Path(path).name)
-                    return real_read(path)
+                def spy(root_, rel_path, oid):
+                    reads.append(Path(rel_path).name)
+                    return real_read(root_, rel_path, oid)
 
                 saved = {k: os.environ.get(k) for k in (env or {})}
                 os.environ.update(env or {})
-                rel.read_text = spy
+                rel.read_committed = spy
                 try:
                     return rel.check(root, "2.3.0"), reads
                 finally:
-                    rel.read_text = real_read
+                    rel.read_committed = real_read
                     for k, v in saved.items():
                         if v is None:
                             os.environ.pop(k, None)
@@ -2482,8 +2487,56 @@ class TestRepoKeel(unittest.TestCase):
                 os.symlink("other.json", p / "release.json")
                 res3, reads3 = run_spied()
                 self.assertFalse(res3["ok"])
+                self.assertNotIn("release.json", reads3)  # L1: the link itself is not followed either
                 self.assertNotIn("other.json", reads3)
                 self.assertIn("release.json: must be a regular file, not a symlink", res3["errors"])
+
+    def test_69_release_check_reads_the_pinned_commit_not_the_worktree(self) -> None:
+        def git_(p: Path, *args: str) -> str:
+            return subprocess.run(["git", *args], cwd=str(p), check=True, capture_output=True, text=True).stdout
+
+        def check(p: Path) -> dict:
+            r = subprocess.run([sys.executable, str(SCRIPTS_DIR / "release.py"), "check", str(p), "2.3.0"],
+                               capture_output=True, text=True, timeout=30)  # never hangs
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            return json.loads(r.stdout)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = self._release_repo(td)
+            (p / "lib.py").write_text("VERSION = \"2.2.9\"\n", encoding="utf-8")
+            (p / "CHANGELOG.md").write_text("# Changelog\n\n## Unreleased\n- x\n", encoding="utf-8")
+            (p / "ALT.txt").write_text("VERSION = \"2.3.0\"\n", encoding="utf-8")
+            git_(p, "add", "-A")
+            git_(p, "commit", "-qm", "drift")
+            head = git_(p, "rev-parse", "HEAD").strip()
+
+            # H1: local edits that git status does not report must not change the verdict
+            git_(p, "update-index", "--assume-unchanged", "release.json")
+            (p / "release.json").write_text(json.dumps({"version_files": [
+                {"path": "ALT.txt", "pattern": "^VERSION = \"(?P<version>[^\"]+)\""}]}), encoding="utf-8")
+            git_(p, "update-index", "--skip-worktree", "lib.py", "CHANGELOG.md")
+            (p / "lib.py").write_text("VERSION = \"2.3.0\"\n", encoding="utf-8")
+            (p / "CHANGELOG.md").write_text("## v2.3.0\n", encoding="utf-8")
+            self.assertEqual(git_(p, "status", "--porcelain"), "")  # git really hides them
+            r = check(p)
+            self.assertEqual(r["commit"], head)
+            self.assertEqual(r["version_files"], [{"path": "VERSION.txt", "found": "2.3.0"},
+                                                  {"path": "lib.py", "found": "2.2.9"}])
+            self.assertEqual(r["errors"], ["lib.py: version is 2.2.9, expected 2.3.0",
+                                           "CHANGELOG.md: no '## v2.3.0' section (an 'Unreleased' heading does not count)"])
+
+            # M1: a special file in place of a committed version file is never opened
+            if hasattr(os, "mkfifo"):
+                git_(p, "update-index", "--assume-unchanged", "VERSION.txt")
+                (p / "VERSION.txt").unlink()
+                os.mkfifo(p / "VERSION.txt")
+                r2 = check(p)
+                self.assertEqual(r2["version_files"][0], {"path": "VERSION.txt", "found": "2.3.0"})
+                (p / "release.json").unlink()  # assume-unchanged above: git status stays clean
+                os.mkfifo(p / "release.json")
+                r3 = check(p)  # the config comes from the commit; the FIFO is never opened
+                self.assertEqual(r3["version_files"], [{"path": "VERSION.txt", "found": "2.3.0"},
+                                                       {"path": "lib.py", "found": "2.2.9"}])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

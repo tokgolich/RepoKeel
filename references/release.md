@@ -19,7 +19,7 @@
 
 ## 4. 提交并做前置检查（本地）
 - 提交：`chore: release vX.Y.Z`（Conventional Commits）。
-- 运行 `python3 <skill>/scripts/release.py check "<dir>" X.Y.Z`，必须 `ok: true`。它只读，检查版本号一致、CHANGELOG 有对应小节、标签不存在、工作区干净；先提交再检查，能顺带确认发版提交没有漏文件。
+- 运行 `python3 <skill>/scripts/release.py check "<dir>" X.Y.Z`，必须 `ok: true`。它只读，在仓库根运行，检查版本号一致、CHANGELOG 有对应小节、标签不存在、工作区干净；所有文件都从当前 `HEAD` 提交读取（输出的 `commit` 即被检查的提交，应与后续 `$SHA` 一致），所以必须先提交再检查，也能顺带确认发版提交没有漏文件。
 
 ## 5. 先让 CI 验证发版提交（合并前）
 - **CI 全绿才能合并或发版**：先把发版分支推送到远端（向用户确认后），并向主分支开 PR（`gh pr create --base <主分支>`），等 CI 在**这个发版提交**上全部通过。

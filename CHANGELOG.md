@@ -12,8 +12,9 @@
   - Second review round: version files are checked to be committed regular files (no symlinks) before anything is read from them; a fence is closed only by a bare fence line (CommonMark), so `~~~md` inside a block no longer exposes example headings; all declared TOML versions (e.g. `[project]` and `[tool.poetry]`) must agree; the Python 3.10 fallback refuses multi-line TOML strings instead of guessing; the check writes no bytecode next to the scripts; the checklist ties the CI result to the release commit (`gh run list --commit`, `git merge-base --is-ancestor`).
   - Third review round: version files are read only when git proves they are committed in `HEAD` as regular files (outside git, when git fails, or when only staged, nothing is read); quoted TOML keys count as versions, non-string or inherited versions are refused, and the Python 3.10 fallback refuses dotted keys; tests expect the 3.10 behaviour when `tomllib` is missing; the checklist merges and tags the CI-verified `$SHA` explicitly.
   - Fourth and fifth review rounds: the check must run on the repository root, and every file it reads (`release.json`, version files and the changelog) passes the same committed-regular-file gate first; a config that fails the gate is an error, never a silent fallback to auto-detection.
+  - Sixth review round: all files are read from the blobs of the `HEAD` commit pinned at the start (reported as `commit`), never from the working tree, so edits hidden by `assume-unchanged` / `skip-worktree` cannot change the verdict and special files cannot stall it.
   - TOML versions are read only with the standard `tomllib` (Python 3.11+); the hand-written Python 3.10 fallback is removed because a partial parser gave different verdicts on different Python versions. On 3.10, `pyproject.toml` / `Cargo.toml` projects register their version location in `release.json`.
-  - Added regression scenarios 59–68 (68 total); each new test fails on the code before the change.
+  - Added regression scenarios 59–69 (69 total); each new test fails on the code before the change.
 
 ## v2.2.5 (2026-12-14)
 - **Spec-driven development workflow (P0 engineering practices)**:
