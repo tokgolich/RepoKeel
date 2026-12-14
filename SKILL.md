@@ -37,7 +37,7 @@ python3 <skill>/scripts/bootstrap.py "<dir>" --name "<名>" --summary "<定位>"
 python3 <skill>/scripts/spec.py new "<dir>" "<需求标题>" [--slug <ascii>]
 python3 <skill>/scripts/spec.py adr "<dir>" "<决策标题>"
 
-# 发版前置检查（只读：版本号位置见仓库根 release.json，缺省自动识别 pyproject.toml / package.json / Cargo.toml）
+# 发版前置检查（只读：版本号位置见仓库根 release.json，缺省自动识别 package.json，以及 Python 3.11+ 下的 pyproject.toml / Cargo.toml）
 python3 <skill>/scripts/release.py check "<dir>" <X.Y.Z>
 
 # 验收（可选 --strict 供 CI 使用）

@@ -14,7 +14,8 @@ Version locations come from `release.json` at the repository root:
     {"version_files": [{"path": "SKILL.md", "pattern": "^# RepoKeel（v(?P<version>[^）]+)）"}],
      "changelog": "CHANGELOG.md"}
 
-Without it, pyproject.toml ([project] / [tool.poetry]), package.json and Cargo.toml ([package]) are detected.
+Without it, pyproject.toml ([project] / [tool.poetry]) and Cargo.toml ([package]) are detected on Python 3.11+
+(tomllib), and package.json on any version.
 All problems are reported at once; only an invalid version stops the check early. Exit code 0 = ready.
 """
 
@@ -66,62 +67,38 @@ def inside_repo(root: Path, rel: str) -> Path:
     return p
 
 
-def toml_section_version(text: str, sections: tuple[str, ...]) -> list[str]:
-    """`version` values of ALL the given [sections] of a TOML file (several sections may each declare one;
-    the caller then requires them to agree).
+TOML_NEEDS_311 = (
+    "reading versions from TOML needs Python 3.11+ (tomllib); "
+    "use Python 3.11+ or register the version location in release.json"
+)
 
-    Uses tomllib (Python 3.11+). On 3.10 a conservative line parser is used; because it cannot track
-    multi-line strings reliably, a file containing triple quotes is refused instead of being guessed.
+
+def toml_section_version(text: str, sections: tuple[str, ...]) -> list[str]:
+    """`version` values of ALL the given [sections] of a TOML file (the caller requires them to agree).
+
+    Only the standard tomllib parser is trusted (Python 3.11+). There is deliberately no hand-written
+    fallback: a partial TOML parser gives different release verdicts on different Python versions.
     """
     try:
         import tomllib  # type: ignore[import-not-found]
     except ModuleNotFoundError:
-        tomllib = None
+        raise ValueError(TOML_NEEDS_311) from None
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"invalid TOML: {exc}") from exc
     found: list[str] = []
-    if tomllib is not None:
-        try:
-            data = tomllib.loads(text)
-        except tomllib.TOMLDecodeError as exc:
-            raise ValueError(f"invalid TOML: {exc}") from exc
-        for sec in sections:
-            node = data
-            for part in sec.split("."):
-                node = node.get(part) if isinstance(node, dict) else None
-            if isinstance(node, dict) and "version" in node:
-                if not isinstance(node["version"], str):
-                    raise ValueError(
-                        f"[{sec}] declares a version that is not a plain string "
-                        "(e.g. workspace inheritance); register the real location in release.json"
-                    )
-                found.append(node["version"])
-        return found
-    if '"""' in text or "'''" in text:
-        raise ValueError(
-            "multi-line TOML strings cannot be parsed reliably without tomllib (Python 3.11+); "
-            "use Python 3.11+ or register the version location in release.json"
-        )
-    current = ""
-    for line in text.split("\n"):
-        s = line.strip()
-        if s.startswith("[["):
-            current = ""  # array of tables: never a package/project table
-            continue
-        m_sec = re.match(r"^\[([^\[\]]+)\]\s*(?:#.*)?$", s)
-        if m_sec:
-            current = m_sec.group(1).strip()
-            continue
-        # Dotted keys (project.version = ..., version.workspace = ...) are not parsed: refuse instead of guessing
-        if re.match(r"""^(?:[\w"'-]+\.)+["']?version["']?\s*=""", s) and (current in sections or current == ""):
-            raise ValueError("dotted TOML keys cannot be parsed without tomllib (Python 3.11+); register the version in release.json")
-        if current in sections and re.match(r"""^["']?version["']?\s*\.""", s):
-            raise ValueError(f"[{current}] version is not a plain string; register the real location in release.json")
-        if current in sections:
-            m = re.match(r"""^(?:version|"version"|'version')\s*=\s*(.+)$""", s)
-            if m:
-                mv = re.match(r"""^(["'])([^"']*)\1\s*(?:#.*)?$""", m.group(1))
-                if not mv:
-                    raise ValueError(f"[{current}] declares a version that is not a plain string; register it in release.json")
-                found.append(mv.group(2))
+    for sec in sections:
+        node = data
+        for part in sec.split("."):
+            node = node.get(part) if isinstance(node, dict) else None
+        if isinstance(node, dict) and "version" in node:
+            if not isinstance(node["version"], str):
+                raise ValueError(
+                    f"[{sec}] declares a version that is not a plain string "
+                    "(e.g. workspace inheritance); register the real location in release.json"
+                )
+            found.append(node["version"])
     return found
 
 

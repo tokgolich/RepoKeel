@@ -1919,6 +1919,25 @@ class TestRepoKeel(unittest.TestCase):
                 self.assertIn("disagrees between checkouts", rm["error"])
 
     # ---- P1: release preflight (release.py check) ----
+    def _assert_toml(self, rel, text: str, sections: tuple, expected: list) -> None:
+        """tomllib (3.11+) must return exactly `expected`; without tomllib (forced, and on 3.10) a clear error."""
+        import builtins
+        real_import = builtins.__import__
+
+        def no_tomllib(name, *a, **k):
+            if name == "tomllib":
+                raise ModuleNotFoundError(name)
+            return real_import(name, *a, **k)
+
+        if HAS_TOMLLIB:
+            self.assertEqual(sorted(rel.toml_section_version(text, sections)), sorted(expected), text)
+        builtins.__import__ = no_tomllib
+        try:
+            with self.assertRaisesRegex(ValueError, r"needs Python 3\.11\+ \(tomllib\)"):
+                rel.toml_section_version(text, sections)
+        finally:
+            builtins.__import__ = real_import
+
     def _release_repo(self, td: str, name: str = "Rel") -> Path:
         p = Path(td) / name
         p.mkdir()
@@ -2022,14 +2041,19 @@ class TestRepoKeel(unittest.TestCase):
             subprocess.run(["git", "add", "-A"], cwd=str(q), check=True)
             subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(q), check=True)
             rc_a, ra = run_script("release.py", "check", str(q), "v2.3.0-rc.1")
-            self.assertEqual(rc_a, 0, ra)
             self.assertEqual([f["path"] for f in ra["version_files"]], ["pyproject.toml", "package.json"])
-            (q / "Cargo.toml").write_text("[package]\nname = \"x\"\nversion = \"2.2.0\"\n", encoding="utf-8")
-            subprocess.run(["git", "add", "-A"], cwd=str(q), check=True)
-            subprocess.run(["git", "commit", "-q", "-m", "cargo"], cwd=str(q), check=True)
-            rc_g, rg = run_script("release.py", "check", str(q), "2.3.0-rc.1")
-            self.assertEqual(rc_g, 1, rg)
-            self.assertEqual(rg["errors"], ["Cargo.toml: version is 2.2.0, expected 2.3.0-rc.1"])
+            if not HAS_TOMLLIB:  # Python 3.10: TOML is not guessed; package.json still works
+                self.assertEqual(rc_a, 1, ra)
+                self.assertEqual(ra["errors"], ["pyproject.toml: reading versions from TOML needs Python 3.11+ (tomllib); "
+                                                "use Python 3.11+ or register the version location in release.json"])
+            else:
+                self.assertEqual(rc_a, 0, ra)
+                (q / "Cargo.toml").write_text("[package]\nname = \"x\"\nversion = \"2.2.0\"\n", encoding="utf-8")
+                subprocess.run(["git", "add", "-A"], cwd=str(q), check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "cargo"], cwd=str(q), check=True)
+                rc_g, rg = run_script("release.py", "check", str(q), "2.3.0-rc.1")
+                self.assertEqual(rc_g, 1, rg)
+                self.assertEqual(rg["errors"], ["Cargo.toml: version is 2.2.0, expected 2.3.0-rc.1"])
 
             # No registered location at all, and not a git repository: reported, not crashed
             e = Path(td) / "Empty"
@@ -2159,30 +2183,10 @@ class TestRepoKeel(unittest.TestCase):
         for bad in ("## Unreleased\n```md\n## v2.3.0\n```\n", "## Unreleased\n~~~\n## 2.3.0\n~~~\n",
                     "##\n2.3.0\n", "## [2.3.0\n", "## 2.3.0]\n", "## v2.3.0.1\n", "### v2.3.0\n"):
             self.assertFalse(rel.changelog_has_heading(bad, "2.3.0"), repr(bad))
-        # M2: TOML array tables and multi-line strings are not the project version (also on 3.10 fallback)
+        # M2: TOML array tables and multi-line strings are not the project version; without tomllib -> clear error
         toml = ('[project]\nname = "x"\ndescription = """\nversion = "2.2.0"\n"""\nversion = "2.3.0"\n'
                 '[[project.authors]]\nversion = "9.9.9"\n')
-        if HAS_TOMLLIB:
-            self.assertEqual(rel.toml_section_version(toml, ("project",)), ["2.3.0"])
-        else:  # Python 3.10: multi-line strings are refused, with the reason
-            with self.assertRaisesRegex(ValueError, "multi-line TOML strings"):
-                rel.toml_section_version(toml, ("project",))
-        real_import = __builtins__["__import__"] if isinstance(__builtins__, dict) else __builtins__.__import__
-        import builtins
-
-        def no_tomllib(name, *a, **k):
-            if name == "tomllib":
-                raise ModuleNotFoundError(name)
-            return real_import(name, *a, **k)
-
-        builtins.__import__ = no_tomllib
-        try:
-            with self.assertRaisesRegex(ValueError, "multi-line TOML strings"):  # fallback refuses, never guesses
-                rel.toml_section_version(toml, ("project",))
-            self.assertEqual(rel.toml_section_version(
-                '[project]\nversion = "2.3.0"\n[[project.authors]]\nversion = "9.9.9"\n', ("project",)), ["2.3.0"])
-        finally:
-            builtins.__import__ = real_import
+        self._assert_toml(rel, toml, ("project",), ["2.3.0"])
 
         with tempfile.TemporaryDirectory() as td:
             p = self._release_repo(td)
@@ -2253,29 +2257,12 @@ class TestRepoKeel(unittest.TestCase):
                     "## Unreleased\n````\n```\n## v2.3.0\n````\n"):
             self.assertFalse(rel.changelog_has_heading(bad, "2.3.0"), repr(bad))
         self.assertTrue(rel.changelog_has_heading("~~~\nx\n~~~  \n## v2.3.0\n", "2.3.0"))
-        # H3: every supported table is reported, so conflicting declarations are caught (both parsers)
+        # H3: every supported table is reported, so conflicting declarations are caught
         dual = '[project]\nversion = "2.3.0"\n\n[tool.poetry]\nversion = "2.2.0"\n'
-        real_import = builtins.__import__
-
-        def no_tomllib(name, *a, **k):
-            if name == "tomllib":
-                raise ModuleNotFoundError(name)
-            return real_import(name, *a, **k)
-
-        for blocked in (False, True):
-            if blocked:
-                builtins.__import__ = no_tomllib
-            try:
-                self.assertEqual(sorted(rel.toml_section_version(dual, ("project", "tool.poetry"))), ["2.2.0", "2.3.0"])
-                # M1: a commented triple quote never hides the real version
-                tricky = '[project]\n# """\nversion = "2.2.0"\ndescription = """\nversion = "2.3.0"\n"""\n'
-                if blocked or not HAS_TOMLLIB:
-                    with self.assertRaisesRegex(ValueError, "multi-line TOML strings"):
-                        rel.toml_section_version(tricky, ("project",))
-                else:
-                    self.assertEqual(rel.toml_section_version(tricky, ("project",)), ["2.2.0"])
-            finally:
-                builtins.__import__ = real_import
+        self._assert_toml(rel, dual, ("project", "tool.poetry"), ["2.2.0", "2.3.0"])
+        # M1: a commented triple quote never hides the real version
+        tricky = '[project]\n# """\nversion = "2.2.0"\ndescription = """\nversion = "2.3.0"\n"""\n'
+        self._assert_toml(rel, tricky, ("project",), ["2.2.0"])
 
         with tempfile.TemporaryDirectory() as td:
             p = self._release_repo(td)
@@ -2288,7 +2275,9 @@ class TestRepoKeel(unittest.TestCase):
             subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(q), check=True)
             rc_d, rd = run_script("release.py", "check", str(q), "2.3.0")
             self.assertEqual(rc_d, 1, rd)
-            self.assertIn("pyproject.toml: version is 2.2.0, 2.3.0, expected 2.3.0", rd["errors"])
+            self.assertIn("pyproject.toml: version is 2.2.0, 2.3.0, expected 2.3.0" if HAS_TOMLLIB
+                          else "pyproject.toml: reading versions from TOML needs Python 3.11+ (tomllib); "
+                               "use Python 3.11+ or register the version location in release.json", rd["errors"])
 
             # H1: an untracked or ignored version file is never read, so its value never reaches the output
             (p / "local-notes.md").write_text("VERSION = \"7.7.7\"\n", encoding="utf-8")
@@ -2324,32 +2313,19 @@ class TestRepoKeel(unittest.TestCase):
         import builtins
         import importlib
         rel = importlib.import_module("release")
-        real_import = builtins.__import__
-
-        def no_tomllib(name, *a, **k):
-            if name == "tomllib":
-                raise ModuleNotFoundError(name)
-            return real_import(name, *a, **k)
-
-        # H3: quoted keys are versions too; non-string or dotted declarations are refused (both parsers)
-        quoted = '[project]\nversion = "2.3.0"\n\n[tool.poetry]\n"version" = "2.2.0"\n'
-        not_str = '[project]\nversion = 123\n\n[tool.poetry]\nversion = "2.3.0"\n'
-        dotted = 'project.version = "2.2.0"\n[tool.poetry]\nversion = "2.3.0"\n'
-        modes = [False, True] if HAS_TOMLLIB else [True]
-        for blocked in modes:
-            if blocked:
-                builtins.__import__ = no_tomllib
-            try:
-                self.assertEqual(sorted(rel.toml_section_version(quoted, ("project", "tool.poetry"))), ["2.2.0", "2.3.0"], blocked)
-                with self.assertRaisesRegex(ValueError, "not a plain string", msg=blocked):
-                    rel.toml_section_version(not_str, ("project", "tool.poetry"))
-                if blocked:
-                    with self.assertRaisesRegex(ValueError, "dotted TOML keys"):
-                        rel.toml_section_version(dotted, ("project", "tool.poetry"))
-                else:
-                    self.assertEqual(sorted(rel.toml_section_version(dotted, ("project", "tool.poetry"))), ["2.2.0", "2.3.0"])
-            finally:
-                builtins.__import__ = real_import
+        # H3: quoted keys, dotted keys and quoted table names are all versions; non-string declarations refused
+        for text, expected in (
+            ('[project]\nversion = "2.3.0"\n\n[tool.poetry]\n"version" = "2.2.0"\n', ["2.2.0", "2.3.0"]),
+            ('project.version = "2.2.0"\n[tool.poetry]\nversion = "2.3.0"\n', ["2.2.0", "2.3.0"]),
+            ('[project]\nversion = "2.3.0"\n[tool]\npoetry.version = "2.2.0"\n', ["2.2.0", "2.3.0"]),
+            ('[project]\nversion = "2.3.0"\n[tool."poetry"]\nversion = "2.2.0"\n', ["2.2.0", "2.3.0"]),
+            ('[project]\nversion = "2.3.0"\n[ tool . poetry ]\nversion = "2.2.0"\n', ["2.2.0", "2.3.0"]),
+        ):
+            self._assert_toml(rel, text, ("project", "tool.poetry"), expected)
+        if HAS_TOMLLIB:
+            with self.assertRaisesRegex(ValueError, "not a plain string"):
+                rel.toml_section_version('[project]\nversion = 123\n\n[tool.poetry]\nversion = "2.3.0"\n',
+                                         ("project", "tool.poetry"))
 
         with tempfile.TemporaryDirectory() as td:
             # H1: outside git (or when git fails) no version file is read at all

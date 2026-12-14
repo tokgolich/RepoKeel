@@ -4,7 +4,7 @@
 
 ## 0. 前提
 - 所有待发改动已合入发版分支，测试与审查已完成（审查退回项已关闭）。
-- 版本号位置已登记：仓库根 `release.json`（`version_files` 每项含 `path` 与带 `(?P<version>...)` 的 `pattern`），或项目有 `pyproject.toml` / `package.json` / `Cargo.toml` 可自动识别。
+- 版本号位置已登记：仓库根 `release.json`（`version_files` 每项含 `path` 与带 `(?P<version>...)` 的 `pattern`），或项目有 `package.json` / `pyproject.toml` / `Cargo.toml` 可自动识别（TOML 需 Python 3.11+ 的标准库 `tomllib`；Python 3.10 下请用 `release.json` 登记）。
 
 ## 1. 定版本号（SemVer）
 - 不兼容的改动 → 主版本（X）；向后兼容的新功能 → 次版本（Y）；只修 Bug → 修订号（Z）。

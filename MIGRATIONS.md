@@ -7,12 +7,12 @@
 ## 未发布（Skill 增量，不改框架版本号 `2026-12-13`：质量与发布规范）
 
 ### 新增机制
-- 发版前置检查 `scripts/release.py check <dir> <version>`（只读）与发版清单 `references/release.md`，新增 `release` 意图；版本号位置登记在仓库根 `release.json`，缺省自动识别 `pyproject.toml` / `package.json` / `Cargo.toml`。
+- 发版前置检查 `scripts/release.py check <dir> <version>`（只读）与发版清单 `references/release.md`，新增 `release` 意图；版本号位置登记在仓库根 `release.json`，缺省自动识别 `package.json`，以及 Python 3.11+ 下的 `pyproject.toml` / `Cargo.toml`。
 - `templates/REVIEW.md` 增加审查维度与「测试有效性」结论；Profile A 新增第 12 节「测试要求与合并门禁」。
 
 ### 增量升级检查项
 - [ ] Profile A 项目：在 `AGENTS.md` 的 Profile A 红线行补「新逻辑须带测试且修复类测试先在旧代码上失败，CI 全绿才能合并或发版」（升级不会改写已有正文）。
-- [ ] 需要发版的项目：版本号不在 `pyproject.toml` / `package.json` / `Cargo.toml` 时，在仓库根新建 `release.json` 登记版本号位置（格式见 `scripts/release.py` 文件头），并在 `AGENTS.md` 目录结构中登记；发版前跑 `release.py check` 确认通过。
+- [ ] 需要发版的项目：版本号不在 `package.json` 时（`pyproject.toml` / `Cargo.toml` 仅在 Python 3.11+ 下自动识别），在仓库根新建 `release.json` 登记版本号位置（格式见 `scripts/release.py` 文件头），并在 `AGENTS.md` 目录结构中登记；发版前跑 `release.py check` 确认通过。
 - [ ] 无需改动已有任务卡、模板或忽略规则；`REVIEW.md` 随 Skill 更新自动生效。
 
 ---
