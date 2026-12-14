@@ -2710,13 +2710,11 @@ class TestRepoKeel(unittest.TestCase):
                 self.assertFalse(res2["ok"])
                 self.assertEqual(res2["checked"], [], kwargs)
                 self.assertFalse(any(a[:1] in (("status",), ("ls-tree",), ("cat-file",)) for a in seen2), seen2)
-            # H1 (round 10): a failing tag query is an error, never "no such tag"
-            subprocess.run(["git", "tag", "-a", "v2.3.0", "-m", "dup"], cwd=str(p), check=True)
-
+            # H1 (rounds 10-11): a failing tag query is an error, never "no such tag"
             def tag_query_fails(root_, *args):
                 if args == ("--version",):
                     return subprocess.CompletedProcess(["git"], 0, "git version 2.45.0\n", "")
-                if args[:3] == ("rev-parse", "-q", "--verify") and args[3].startswith("refs/tags/"):
+                if args[:1] == ("for-each-ref",):
                     return subprocess.CompletedProcess(["git"], 128, "", "fatal")
                 return real_git(root_, *args)
 
@@ -2726,10 +2724,18 @@ class TestRepoKeel(unittest.TestCase):
             finally:
                 rel.git = real_git
             self.assertFalse(res_t["ok"])
-            self.assertEqual(res_t["errors"], ["Cannot check whether tag v2.3.0 exists (git failed)",
-                                               "Cannot check whether tag 2.3.0 exists (git failed)"])
+            self.assertEqual(res_t["errors"], ["Cannot list tags (git failed)"])
             self.assertEqual(res_t["checked"], ["version_files", "changelog", "worktree"])
-            subprocess.run(["git", "tag", "-d", "v2.3.0"], cwd=str(p), check=True, capture_output=True)
+            # Real git: a tag whose name is too long for a loose ref file, kept in packed-refs, is still found
+            # (a name lookup exits 1 here, exactly as for a missing tag)
+            long_v = "2.3.0-" + "a" * 249
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(p), check=True, capture_output=True,
+                                  text=True).stdout.strip()
+            with open(p / ".git" / "packed-refs", "a", encoding="utf-8", newline="\n") as fh:
+                fh.write(f"{head} refs/tags/v{long_v}\n")
+            res_l = rel.check(p.resolve(), long_v)
+            self.assertIn(f"Tag v{long_v} already exists", res_l["errors"])
+            self.assertIn("tag", res_l["checked"])
             # A full run still lists all four
             res3, _ = run_as(p, version="2.45.0")
             self.assertEqual(res3["checked"], ["version_files", "changelog", "tag", "worktree"])
