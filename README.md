@@ -93,7 +93,7 @@ python3 scripts/dispatch.py review /path/to/repo --to claude
 
 ### 运行回归测试
 
-内置 **65 场景** 回归测试（含三平台 GitHub Actions CI 与文档-参数一致性 lint）：
+内置 **66 场景** 回归测试（含三平台 GitHub Actions CI 与文档-参数一致性 lint）：
 
 ```bash
 python3 tests/test_skill.py

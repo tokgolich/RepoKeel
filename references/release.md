@@ -31,11 +31,11 @@
 - 项目没有可在合并前触发的 CI 时，向用户说明，经用户明确同意后才可在合并后补验，且第 7 步打标签前必须等主分支 CI 全绿。
 
 ## 6. 合并到主分支（先向用户确认）
-- 只用快进合并（`git merge --ff-only <发版分支>`），保证主分支提交与 CI 验证过的提交是同一个 SHA；不能快进说明主分支已有新提交，回到第 3 步重新验证。
+- 只用快进合并到已验证的提交：`git merge --ff-only $SHA`；合并后核对 `git rev-parse <主分支>` 等于 `$SHA`，保证主分支提交与 CI 验证过的提交是同一个 SHA。不能快进说明主分支已有新提交，回到第 3 步重新验证。
 - 推送主分支：`git push origin <主分支>`。**严禁 `--force`。**
 
 ## 7. 打标签并推送（先向用户确认）
-- 确认主分支 CI 在同一 SHA 上全绿后再打附注标签：`git tag -a vX.Y.Z -m "<项目> vX.Y.Z"`，推送：`git push origin vX.Y.Z`。
+- 确认主分支 CI 在同一 SHA 上全绿后，**对 `$SHA` 显式**打附注标签：`git tag -a vX.Y.Z $SHA -m "<项目> vX.Y.Z"`；推送前核对 `git rev-parse vX.Y.Z^{commit}` 等于 `$SHA`，再 `git push origin vX.Y.Z`。
 - 建 Release，说明取自 CHANGELOG 对应小节：
   - 正式版：`gh release create vX.Y.Z --verify-tag --latest --title "<项目> vX.Y.Z" --notes-file <小节内容>`；
   - 预发布（`X.Y.Z-rc.N` 等带 `-` 的版本）：用 `--prerelease`，**不加 `--latest`**。

@@ -22,6 +22,12 @@ PYTHON = sys.executable
 sys.path.insert(0, str(SCRIPTS_DIR))
 from detect import CURRENT_VERSION, probe_symlink  # noqa: E402
 
+try:
+    import tomllib  # noqa: F401  (Python 3.11+)
+    HAS_TOMLLIB = True
+except ModuleNotFoundError:
+    HAS_TOMLLIB = False
+
 
 def run_script(name: str, *args: str, env_extra: dict[str, str] | None = None) -> tuple[int, dict]:
     env = os.environ.copy()
@@ -2156,7 +2162,11 @@ class TestRepoKeel(unittest.TestCase):
         # M2: TOML array tables and multi-line strings are not the project version (also on 3.10 fallback)
         toml = ('[project]\nname = "x"\ndescription = """\nversion = "2.2.0"\n"""\nversion = "2.3.0"\n'
                 '[[project.authors]]\nversion = "9.9.9"\n')
-        self.assertEqual(rel.toml_section_version(toml, ("project",)), ["2.3.0"])
+        if HAS_TOMLLIB:
+            self.assertEqual(rel.toml_section_version(toml, ("project",)), ["2.3.0"])
+        else:  # Python 3.10: multi-line strings are refused, with the reason
+            with self.assertRaisesRegex(ValueError, "multi-line TOML strings"):
+                rel.toml_section_version(toml, ("project",))
         real_import = __builtins__["__import__"] if isinstance(__builtins__, dict) else __builtins__.__import__
         import builtins
 
@@ -2167,7 +2177,7 @@ class TestRepoKeel(unittest.TestCase):
 
         builtins.__import__ = no_tomllib
         try:
-            with self.assertRaises(ValueError):  # 3.10 fallback refuses multi-line strings instead of guessing
+            with self.assertRaisesRegex(ValueError, "multi-line TOML strings"):  # fallback refuses, never guesses
                 rel.toml_section_version(toml, ("project",))
             self.assertEqual(rel.toml_section_version(
                 '[project]\nversion = "2.3.0"\n[[project.authors]]\nversion = "9.9.9"\n', ("project",)), ["2.3.0"])
@@ -2199,7 +2209,7 @@ class TestRepoKeel(unittest.TestCase):
             rc_s, rs = run_script("release.py", "check", str(p), "2.3.0")
             self.assertEqual(rc_s, 1, rs)
             self.assertNotIn("SECRET-VALUE-123", json.dumps(rs, ensure_ascii=False))
-            self.assertTrue(any("not tracked by git" in e for e in rs["errors"]), rs)
+            self.assertTrue(any("not committed in HEAD" in e for e in rs["errors"]), rs)
             # A committed file whose capture is not a version: reported, the captured text never echoed
             (p / "settings.py").write_text("token = 'SECRET-VALUE-456'\n", encoding="utf-8")
             (p / "release.json").write_text(json.dumps({"version_files": [
@@ -2259,8 +2269,8 @@ class TestRepoKeel(unittest.TestCase):
                 self.assertEqual(sorted(rel.toml_section_version(dual, ("project", "tool.poetry"))), ["2.2.0", "2.3.0"])
                 # M1: a commented triple quote never hides the real version
                 tricky = '[project]\n# """\nversion = "2.2.0"\ndescription = """\nversion = "2.3.0"\n"""\n'
-                if blocked:
-                    with self.assertRaises(ValueError):
+                if blocked or not HAS_TOMLLIB:
+                    with self.assertRaisesRegex(ValueError, "multi-line TOML strings"):
                         rel.toml_section_version(tricky, ("project",))
                 else:
                     self.assertEqual(rel.toml_section_version(tricky, ("project",)), ["2.2.0"])
@@ -2288,7 +2298,7 @@ class TestRepoKeel(unittest.TestCase):
             rc_u, ru = run_script("release.py", "check", str(p), "2.3.0")
             self.assertEqual(rc_u, 1, ru)
             self.assertNotIn("7.7.7", json.dumps(ru, ensure_ascii=False))
-            self.assertIn("local-notes.md: not tracked by git (version files must be committed)", ru["errors"])
+            self.assertIn("local-notes.md: not committed in HEAD (version files must be committed; staged is not enough)", ru["errors"])
             # ... and a committed symlink pointing at an ignored file is refused as well
             if probe_symlink():
                 os.symlink("local-notes.md", p / "ver-link.md")
@@ -2308,6 +2318,72 @@ class TestRepoKeel(unittest.TestCase):
             subprocess.run([PYTHON, str(copy / "scripts" / "release.py"), "check", str(p), "2.3.0"],
                            capture_output=True, env=env)
             self.assertFalse((copy / "scripts" / "__pycache__").exists())
+
+    def test_66_release_check_third_review_round(self) -> None:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        import builtins
+        import importlib
+        rel = importlib.import_module("release")
+        real_import = builtins.__import__
+
+        def no_tomllib(name, *a, **k):
+            if name == "tomllib":
+                raise ModuleNotFoundError(name)
+            return real_import(name, *a, **k)
+
+        # H3: quoted keys are versions too; non-string or dotted declarations are refused (both parsers)
+        quoted = '[project]\nversion = "2.3.0"\n\n[tool.poetry]\n"version" = "2.2.0"\n'
+        not_str = '[project]\nversion = 123\n\n[tool.poetry]\nversion = "2.3.0"\n'
+        dotted = 'project.version = "2.2.0"\n[tool.poetry]\nversion = "2.3.0"\n'
+        modes = [False, True] if HAS_TOMLLIB else [True]
+        for blocked in modes:
+            if blocked:
+                builtins.__import__ = no_tomllib
+            try:
+                self.assertEqual(sorted(rel.toml_section_version(quoted, ("project", "tool.poetry"))), ["2.2.0", "2.3.0"], blocked)
+                with self.assertRaisesRegex(ValueError, "not a plain string", msg=blocked):
+                    rel.toml_section_version(not_str, ("project", "tool.poetry"))
+                if blocked:
+                    with self.assertRaisesRegex(ValueError, "dotted TOML keys"):
+                        rel.toml_section_version(dotted, ("project", "tool.poetry"))
+                else:
+                    self.assertEqual(sorted(rel.toml_section_version(dotted, ("project", "tool.poetry"))), ["2.2.0", "2.3.0"])
+            finally:
+                builtins.__import__ = real_import
+
+        with tempfile.TemporaryDirectory() as td:
+            # H1: outside git (or when git fails) no version file is read at all
+            e = Path(td) / "NoGit"
+            e.mkdir()
+            (e / "pyproject.toml").write_text('[project]\nversion = "7.7.7"\n', encoding="utf-8")
+            (e / "CHANGELOG.md").write_text("## v7.7.7\n", encoding="utf-8")
+            rc_n, rn = run_script("release.py", "check", str(e), "7.7.7")
+            self.assertEqual(rc_n, 1, rn)
+            self.assertNotIn("7.7.7", json.dumps(rn["version_files"]))
+            self.assertIn("pyproject.toml: cannot verify that it is committed (not a git repository or git failed)", rn["errors"])
+
+            p = self._release_repo(td)
+            rc_g, rg = run_script("release.py", "check", str(p), "2.3.0", env_extra={"GIT_DIR": str(Path(td) / "no-such-git")})
+            self.assertEqual(rc_g, 1, rg)
+            self.assertEqual([f["found"] for f in rg["version_files"]], [None, None])
+            # A staged-only version file is not committed
+            (p / "staged.py").write_text("V = '2.3.0'\n", encoding="utf-8")
+            (p / "release.json").write_text(json.dumps({"version_files": [
+                {"path": "staged.py", "pattern": "^V = '(?P<version>[^']+)'"}]}), encoding="utf-8")
+            subprocess.run(["git", "add", "release.json"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-qm", "cfg"], cwd=str(p), check=True)
+            subprocess.run(["git", "add", "staged.py"], cwd=str(p), check=True)
+            rc_s, rs = run_script("release.py", "check", str(p), "2.3.0")
+            self.assertEqual(rc_s, 1, rs)
+            self.assertIn("staged.py: not committed in HEAD (version files must be committed; staged is not enough)", rs["errors"])
+            self.assertEqual(rs["version_files"], [{"path": "staged.py", "found": None}])
+
+        # M1: merge and tag are pinned to the CI-verified SHA
+        checklist = (SKILL_DIR / "references" / "release.md").read_text(encoding="utf-8")
+        self.assertIn("git merge --ff-only $SHA", checklist)
+        self.assertIn("git rev-parse <主分支>` 等于 `$SHA`", checklist)
+        self.assertIn('git tag -a vX.Y.Z $SHA -m', checklist)
+        self.assertIn("git rev-parse vX.Y.Z^{commit}` 等于 `$SHA`", checklist)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

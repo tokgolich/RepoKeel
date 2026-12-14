@@ -87,7 +87,12 @@ def toml_section_version(text: str, sections: tuple[str, ...]) -> list[str]:
             node = data
             for part in sec.split("."):
                 node = node.get(part) if isinstance(node, dict) else None
-            if isinstance(node, dict) and isinstance(node.get("version"), str):
+            if isinstance(node, dict) and "version" in node:
+                if not isinstance(node["version"], str):
+                    raise ValueError(
+                        f"[{sec}] declares a version that is not a plain string "
+                        "(e.g. workspace inheritance); register the real location in release.json"
+                    )
                 found.append(node["version"])
         return found
     if '"""' in text or "'''" in text:
@@ -105,10 +110,18 @@ def toml_section_version(text: str, sections: tuple[str, ...]) -> list[str]:
         if m_sec:
             current = m_sec.group(1).strip()
             continue
+        # Dotted keys (project.version = ..., version.workspace = ...) are not parsed: refuse instead of guessing
+        if re.match(r"""^(?:[\w"'-]+\.)+["']?version["']?\s*=""", s) and (current in sections or current == ""):
+            raise ValueError("dotted TOML keys cannot be parsed without tomllib (Python 3.11+); register the version in release.json")
+        if current in sections and re.match(r"""^["']?version["']?\s*\.""", s):
+            raise ValueError(f"[{current}] version is not a plain string; register the real location in release.json")
         if current in sections:
-            m = re.match(r"""^version\s*=\s*["']([^"']+)["']\s*(?:#.*)?$""", s)
+            m = re.match(r"""^(?:version|"version"|'version')\s*=\s*(.+)$""", s)
             if m:
-                found.append(m.group(1))
+                mv = re.match(r"""^(["'])([^"']*)\1\s*(?:#.*)?$""", m.group(1))
+                if not mv:
+                    raise ValueError(f"[{current}] declares a version that is not a plain string; register it in release.json")
+                found.append(mv.group(2))
     return found
 
 
@@ -219,14 +232,16 @@ def changelog_has_heading(text: str, version: str) -> bool:
     return False
 
 
-def tracked_paths(root: Path, rels: list[str]) -> set[str] | None:
-    """Which of rels are tracked by git (None when git cannot answer)."""
-    if not rels:
-        return set()
-    r = git(root, "-c", "core.quotePath=false", "ls-files", "-z", "--", *(f":(literal){x}" for x in rels))
+def committed_mode(root: Path, rel: str) -> str | None:
+    """Git file mode of rel in HEAD ('100644', '120000' for a symlink...), '' when absent; None when git fails."""
+    r = git(root, "-c", "core.quotePath=false", "ls-tree", "-z", "--full-tree", "HEAD", "--", rel)
     if r.returncode != 0:
         return None
-    return {x for x in r.stdout.split("\0") if x}
+    for entry in r.stdout.split("\0"):
+        meta, _, path = entry.partition("\t")
+        if path == rel and meta:
+            return meta.split()[0]
+    return ""
 
 
 def check(root: Path, raw_version: str) -> dict:
@@ -257,16 +272,20 @@ def check(root: Path, raw_version: str) -> dict:
             errors.append(f"{loc['path']}: version files must be regular files, not symlinks")
             files_report.append({"path": loc["path"], "found": None})
             continue
-        if is_git:
-            tracked = tracked_paths(root, [target.relative_to(root).as_posix()])
-            if tracked is None:
-                errors.append(f"{loc['path']}: cannot verify that it is committed (git ls-files failed)")
-                files_report.append({"path": loc["path"], "found": None})
-                continue
-            if not tracked:
-                errors.append(f"{loc['path']}: not tracked by git (version files must be committed)")
-                files_report.append({"path": loc["path"], "found": None})
-                continue
+        # Without a working git answer nothing can be proven committed, so nothing is read
+        mode = committed_mode(root, target.relative_to(root).as_posix()) if is_git else None
+        if mode is None:
+            errors.append(f"{loc['path']}: cannot verify that it is committed (not a git repository or git failed)")
+            files_report.append({"path": loc["path"], "found": None})
+            continue
+        if not mode:
+            errors.append(f"{loc['path']}: not committed in HEAD (version files must be committed; staged is not enough)")
+            files_report.append({"path": loc["path"], "found": None})
+            continue
+        if mode not in ("100644", "100755"):
+            errors.append(f"{loc['path']}: version files must be regular files, not symlinks")
+            files_report.append({"path": loc["path"], "found": None})
+            continue
         try:
             found = extract_versions(root, loc)
         except (OSError, ValueError) as exc:
