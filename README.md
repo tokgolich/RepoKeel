@@ -78,13 +78,14 @@ ln -s ~/.skills/repokeel ~/.gemini/config/skills/repokeel
 
 ## 进阶：底层脚本与 CI 集成（可选）
 
-普通用户无需手动执行。以下 7 个零依赖脚本可供 CI 或自定义流程直接调用：
+普通用户无需手动执行。以下 8 个零依赖脚本可供 CI 或自定义流程直接调用：
 
 ```bash
 python3 scripts/detect.py /path/to/repo --guide
 python3 scripts/bootstrap.py /path/to/repo --summary "一句话定位" --dry-run
 python3 scripts/validate.py /path/to/repo --strict
 python3 scripts/spec.py new /path/to/repo "用户登录"
+python3 scripts/release.py check /path/to/repo 2.3.0
 python3 scripts/session.py resume /path/to/repo --agent codex
 python3 scripts/claim.py claim /path/to/repo tasks/T001-core.md --agent codex --instance 1
 python3 scripts/dispatch.py review /path/to/repo --to claude
@@ -92,7 +93,7 @@ python3 scripts/dispatch.py review /path/to/repo --to claude
 
 ### 运行回归测试
 
-内置 **58 场景** 回归测试（含三平台 GitHub Actions CI 与文档-参数一致性 lint）：
+内置 **60 场景** 回归测试（含三平台 GitHub Actions CI 与文档-参数一致性 lint）：
 
 ```bash
 python3 tests/test_skill.py

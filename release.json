@@ -1,0 +1,7 @@
+{
+  "version_files": [
+    {"path": "SKILL.md", "pattern": "^# RepoKeel（v(?P<version>[^）]+)）"},
+    {"path": "scripts/detect.py", "pattern": "^SKILL_VERSION = \"(?P<version>[^\"]+)\""}
+  ],
+  "changelog": "CHANGELOG.md"
+}

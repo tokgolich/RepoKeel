@@ -1912,5 +1912,133 @@ class TestRepoKeel(unittest.TestCase):
                 self.assertNotEqual(rc_m, 0, (given, rm))
                 self.assertIn("disagrees between checkouts", rm["error"])
 
+    # ---- P1: release preflight (release.py check) ----
+    def _release_repo(self, td: str, name: str = "Rel") -> Path:
+        p = Path(td) / name
+        p.mkdir()
+        init_git(p)
+        (p / "VERSION.txt").write_text("__version__ = '2.3.0'\n", encoding="utf-8")
+        (p / "lib.py").write_text("VERSION = \"2.3.0\"\n", encoding="utf-8")
+        (p / "CHANGELOG.md").write_text("# Changelog\n\n## v2.3.0 (2026-12-14)\n- x\n\n## v2.2.0\n", encoding="utf-8")
+        (p / "release.json").write_text(json.dumps({
+            "version_files": [
+                {"path": "VERSION.txt", "pattern": "^__version__ = '(?P<version>[^']+)'"},
+                {"path": "lib.py", "pattern": "^VERSION = \"(?P<version>[^\"]+)\""},
+            ],
+        }), encoding="utf-8")
+        (p / ".gitignore").write_text("local-notes.md\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+        subprocess.run(["git", "tag", "-a", "v2.2.0", "-m", "old"], cwd=str(p), check=True)
+        return p
+
+    @staticmethod
+    def _repo_state(p: Path) -> tuple:
+        files = {
+            f.relative_to(p).as_posix(): f.read_bytes()
+            for f in sorted(p.rglob("*")) if f.is_file() and ".git" not in f.relative_to(p).parts
+        }
+        git_out = lambda *a: subprocess.run(["git", *a], cwd=str(p), capture_output=True, text=True).stdout
+        index = (p / ".git" / "index").read_bytes()
+        return files, git_out("status", "--porcelain", "--ignored"), git_out("tag", "-l"), git_out("rev-parse", "HEAD"), index
+
+    def test_59_release_check_passes_read_only_and_reports_every_problem(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = self._release_repo(td)
+            (p / "local-notes.md").write_text("ignored files do not make the tree dirty\n", encoding="utf-8")
+            before = self._repo_state(p)
+            for given in ("2.3.0", "v2.3.0"):
+                rc, res = run_script("release.py", "check", str(p), given)
+                self.assertEqual(rc, 0, res)
+                self.assertTrue(res["ok"])
+                self.assertEqual((res["version"], res["tag"]), ("2.3.0", "v2.3.0"))
+                self.assertEqual(res["checked"], ["version_files", "changelog", "tag", "worktree"])
+                self.assertEqual([f["found"] for f in res["version_files"]], ["2.3.0", "2.3.0"])
+            self.assertEqual(self._repo_state(p), before)  # AC-1: nothing written, staged or tagged
+
+            # AC-2: one location disagrees -> file name and actual version reported
+            (p / "lib.py").write_text("VERSION = \"2.2.9\"\n", encoding="utf-8")
+            subprocess.run(["git", "commit", "-qam", "drift"], cwd=str(p), check=True)
+            rc2, r2 = run_script("release.py", "check", str(p), "2.3.0")
+            self.assertEqual(rc2, 1, r2)
+            self.assertEqual(r2["errors"], ["lib.py: version is 2.2.9, expected 2.3.0"])
+
+            # AC-3: Unreleased only + existing tag + dirty tree -> all reported at once
+            (p / "CHANGELOG.md").write_text("# Changelog\n\n## Unreleased\n- x\n", encoding="utf-8")
+            subprocess.run(["git", "tag", "-a", "v2.3.0", "-m", "dup"], cwd=str(p), check=True)
+            rc3, r3 = run_script("release.py", "check", str(p), "2.3.0")
+            self.assertEqual(rc3, 1, r3)
+            errs = "\n".join(r3["errors"])
+            self.assertIn("lib.py: version is 2.2.9", errs)
+            self.assertIn("no '## v2.3.0' section", errs)
+            self.assertIn("Tag v2.3.0 already exists", errs)
+            self.assertIn("Working tree is not clean", errs)
+            self.assertEqual(len(r3["errors"]), 4, r3)
+
+    def test_60_release_check_semver_config_and_autodetect(self) -> None:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        import importlib
+        rel = importlib.import_module("release")
+        # AC-4: SemVer validation (only an invalid version stops the check early)
+        for bad in ("2.3", "v2.3.0-", "02.3.0", "2.3.0.1", "", "v"):
+            with self.assertRaises(ValueError, msg=bad):
+                rel.normalize_version(bad)
+        for good, norm in (("2.3.0", "2.3.0"), ("v2.3.0", "2.3.0"), ("2.3.0-rc.1", "2.3.0-rc.1"), ("1.0.0+build.5", "1.0.0+build.5")):
+            self.assertEqual(rel.normalize_version(good), norm)
+        with tempfile.TemporaryDirectory() as td:
+            p = self._release_repo(td)
+            rc, res = run_script("release.py", "check", str(p), "2.3")
+            self.assertEqual(rc, 1, res)
+            self.assertIn("Not a SemVer", res["error"])
+
+            # Config errors: bad JSON, missing named group, path escaping the repo
+            for cfg, needle in (
+                ("{not json", "not valid JSON"),
+                (json.dumps({"version_files": [{"path": "lib.py", "pattern": "VERSION = (.+)"}]}), "named group"),
+                (json.dumps({"version_files": [{"path": "../x.py", "pattern": "(?P<version>.+)"}]}), "escapes the repository"),
+                (json.dumps({"version_files": []}), "non-empty list"),
+            ):
+                (p / "release.json").write_text(cfg, encoding="utf-8")
+                rc_c, rcfg = run_script("release.py", "check", str(p), "2.3.0")
+                self.assertEqual(rc_c, 1, rcfg)
+                self.assertTrue(any(needle in e for e in rcfg["errors"]), (needle, rcfg))
+
+            # AC-6: ordinary projects without release.json; CRLF + BOM changelog; pre-release heading
+            q = Path(td) / "Auto"
+            q.mkdir()
+            init_git(q)
+            (q / "pyproject.toml").write_text(
+                "[build-system]\nrequires = []\n\n[project]\nname = \"x\"\nversion = \"2.3.0-rc.1\"\n\n[tool.x]\nversion = \"9\"\n",
+                encoding="utf-8")
+            (q / "package.json").write_text(json.dumps({"name": "x", "version": "2.3.0-rc.1",
+                                                        "devDependencies": {"a": {"version": "1.0.0"}}}), encoding="utf-8")
+            (q / "CHANGELOG.md").write_bytes("\ufeff# Changelog\r\n\r\n## [2.3.0-rc.1] - 2026-12-14\r\n- x\r\n".encode("utf-8"))
+            subprocess.run(["git", "add", "-A"], cwd=str(q), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(q), check=True)
+            rc_a, ra = run_script("release.py", "check", str(q), "v2.3.0-rc.1")
+            self.assertEqual(rc_a, 0, ra)
+            self.assertEqual([f["path"] for f in ra["version_files"]], ["pyproject.toml", "package.json"])
+            (q / "Cargo.toml").write_text("[package]\nname = \"x\"\nversion = \"2.2.0\"\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(q), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "cargo"], cwd=str(q), check=True)
+            rc_g, rg = run_script("release.py", "check", str(q), "2.3.0-rc.1")
+            self.assertEqual(rc_g, 1, rg)
+            self.assertEqual(rg["errors"], ["Cargo.toml: version is 2.2.0, expected 2.3.0-rc.1"])
+
+            # No registered location at all, and not a git repository: reported, not crashed
+            e = Path(td) / "Empty"
+            e.mkdir()
+            (e / "CHANGELOG.md").write_text("## v1.0.0\n", encoding="utf-8")
+            rc_e, re_ = run_script("release.py", "check", str(e), "1.0.0")
+            self.assertEqual(rc_e, 1, re_)
+            self.assertTrue(any("No version locations registered" in x for x in re_["errors"]), re_)
+            self.assertTrue(any("Not a git repository" in x for x in re_["errors"]), re_)
+
+            # This repository registers its own version locations
+            from detect import SKILL_VERSION
+            rc_s, rs = run_script("release.py", "check", str(SKILL_DIR), "0.0.1")
+            self.assertEqual([f["path"] for f in rs["version_files"]], ["SKILL.md", "scripts/detect.py"])
+            self.assertEqual({f["found"] for f in rs["version_files"]}, {SKILL_VERSION})
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
