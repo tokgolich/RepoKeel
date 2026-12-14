@@ -29,7 +29,12 @@ USER_AGENTS_FILE = Path.home() / ".config" / "repokeel" / "agents.json"
 REVIEW_TEMPLATE = SKILL_DIR / "templates" / "REVIEW.md"
 
 sys.path.insert(0, str(SCRIPT_DIR))
-from _common import ensure_utf8_stdio, validate_task_id  # noqa: E402
+from _common import (  # noqa: E402
+    SPEC_EMBED_LIMIT,
+    ensure_utf8_stdio,
+    load_spec_bundle,
+    validate_task_id,
+)
 
 SKIP_HASH_DIRS = {".git", "node_modules", "target", "__pycache__", ".venv", "venv", ".worktrees"}
 
@@ -141,6 +146,32 @@ def parse_card(card_path: Path) -> dict:
             meta[k.strip()] = re.sub(r"\s+#.*$", "", v).strip().strip("'\"")
     meta["scopes"] = scopes
     return meta
+
+
+def spec_brief(repo: Path, spec_ref: str, for_review: bool) -> str:
+    """Embed spec.md / design.md into a brief. Specs may live in ignored docs/internal/ that a fresh
+    worktree does not contain, so the content is inlined. Missing or unfilled specs block dispatch."""
+    b = load_spec_bundle(repo, spec_ref)
+    if b["error"]:
+        raise RuntimeError(f"Task card spec is invalid: {b['error']}")
+    if b["missing"]:
+        raise RuntimeError(f"Spec folder {spec_ref} is missing {b['missing']} (run spec.py new first)")
+    if b["unfilled"] and not for_review:
+        raise RuntimeError(
+            f"Spec not ready: {b['unfilled']} under {spec_ref} still contain '[待填写' markers; "
+            "finish and confirm the spec/design before dispatching work"
+        )
+    parts = []
+    for name, txt in b["files"].items():
+        body = txt if len(txt) <= SPEC_EMBED_LIMIT else txt[:SPEC_EMBED_LIMIT] + "\n…（已截断）"
+        parts.append(f"--- {spec_ref}/{name} ---\n{body}\n")
+    head = (
+        "【关联规格】请逐条对照 spec.md 的验收标准（AC-1、AC-2…）审查，并为每条 AC 给出「满足 / 不满足 / 无法验证」及依据。\n"
+        if for_review
+        else "【关联规格】实现必须满足 spec.md 的每条验收标准（AC），按 design.md 的方案与接口实现；"
+        "如发现规格或设计有问题，停下来回报，不要自行改动规格。\n"
+    )
+    return head + "".join(parts)
 
 
 def path_in_scopes(rel_path: str, scopes: list[str]) -> bool:
@@ -274,6 +305,9 @@ def cmd_work(args: argparse.Namespace) -> dict:
 
     card = parse_card(card_path)
     tid = validate_task_id(str(card.get("id") or ""))
+    # Spec gate runs before any side effect (claim, worktree creation)
+    spec_ref = str(card.get("spec") or "").strip()
+    spec_section = spec_brief(repo, spec_ref, for_review=False) if spec_ref else ""
     cur_status = str(card.get("status") or "todo")
     cur_owner = str(card.get("owner") or "")
     if cur_status in ("review", "blocked", "done"):
@@ -332,6 +366,8 @@ def cmd_work(args: argparse.Namespace) -> dict:
         f"任务标题：{card.get('title', '')}\n\n"
         f"任务详情：\n{card.get('body', '')}\n"
     )
+    if spec_section:
+        prompt += "\n" + spec_section
     if args.dry_run:
         return {
             "ok": True,
@@ -402,6 +438,9 @@ def cmd_review(args: argparse.Namespace) -> dict:
             raise RuntimeError(f"Task card must reside inside repo: {cp}") from exc
         if cp.is_file():
             card_note = f"\n关联任务卡（{args.card}）：\n{cp.read_text(encoding='utf-8', errors='ignore')[:4000]}\n"
+            spec_ref = str(parse_card(cp).get("spec") or "").strip()
+            if spec_ref:
+                card_note += "\n" + spec_brief(repo, spec_ref, for_review=True)
 
     untracked_block = ""
     if untracked_files:

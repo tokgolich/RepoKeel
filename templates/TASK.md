@@ -7,6 +7,7 @@ write_scope:
   - {{WRITE_SCOPE}}
 workspace: {{WORKSPACE}}
 depends_on: []
+spec:
 sensitivity: none
 lease_until:
 reviewer:
@@ -17,6 +18,7 @@ reviewer:
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
 - [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件）
+- [ ] 如填写了 `spec:`：逐条满足对应规格的验收标准（AC），并在进度记录中写明每条 AC 的验证结果
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）

@@ -507,7 +507,7 @@ class TestRepoKeel(unittest.TestCase):
             help_txt = subprocess.check_output([PYTHON, str(py), "--help"], text=True, encoding="utf-8", errors="replace")
             flags = set(re.findall(r"--[a-z][a-z0-9-]+", help_txt))
             # Also collect subcommand --help flags
-            for sub in ("claim", "renew", "status", "release", "resume", "handoff", "scan", "ask", "work", "review"):
+            for sub in ("claim", "renew", "status", "release", "resume", "handoff", "scan", "ask", "work", "review", "new", "adr"):
                 r = subprocess.run([PYTHON, str(py), sub, "--help"], capture_output=True, text=True)
                 if r.returncode == 0:
                     flags |= set(re.findall(r"--[a-z][a-z0-9-]+", r.stdout))
@@ -1200,6 +1200,186 @@ class TestRepoKeel(unittest.TestCase):
             self.assertIn("由 Lead 执行，Worker 只在任务卡提议", agents_p)
             self.assertNotIn("{{", handoff_p + agents_p)
 
+
+    def _fill_spec(self, folder: Path) -> None:
+        """Simulate a completed and confirmed spec/design: replace every '[待填写…]' marker."""
+        for name in ("spec.md", "design.md"):
+            f = folder / name
+            f.write_text(re.sub(r"\[待填写[^\]]*\]", "已填写", f.read_text(encoding="utf-8")), encoding="utf-8")
+
+    def _write_card(self, repo: Path, tid: str, status: str, spec: str, scope: str = "src/") -> Path:
+        (repo / "tasks").mkdir(exist_ok=True)
+        card = repo / "tasks" / f"{tid}-login.md"
+        card.write_text(
+            f"---\nid: {tid}\ntitle: 登录\nowner:\nstatus: {status}\nwrite_scope:\n  - {scope}\n"
+            f"depends_on: []\nspec: {spec}\n---\n\n## 背景与目标\n实现登录\n",
+            encoding="utf-8",
+        )
+        return card
+
+    def test_44_spec_new_and_adr_locations_numbering_and_no_overwrite(self) -> None:
+        today = __import__("datetime").date.today().strftime("%Y%m%d")
+        with tempfile.TemporaryDirectory() as td:
+            # Private repo: process docs live under docs/
+            p = Path(td) / "SpecPrivate"
+            p.mkdir()
+            init_git(p)
+            rc_b, rb = run_script("bootstrap.py", str(p), "--summary", "私有", "--profiles", "A")
+            self.assertEqual(rc_b, 0, rb)
+            rc_d, rd = run_script("spec.py", "new", str(p), "用户登录", "--dry-run")
+            self.assertEqual(rc_d, 0, rd)
+            self.assertFalse((p / "docs" / "specs").exists())  # dry-run writes nothing
+            rc_n, rn = run_script("spec.py", "new", str(p), "用户登录")
+            self.assertEqual(rc_n, 0, rn)
+            self.assertEqual(rn["spec_ref"], f"docs/specs/{today}-用户登录")
+            folder = p / rn["spec_ref"]
+            spec_txt = (folder / "spec.md").read_text(encoding="utf-8")
+            design_txt = (folder / "design.md").read_text(encoding="utf-8")
+            self.assertIn("# 需求规格：用户登录", spec_txt)
+            self.assertIn("AC-1", spec_txt)
+            self.assertIn("不做（Non-goals）", spec_txt)
+            self.assertIn(f"`{rn['spec_ref']}/spec.md`", design_txt)
+            self.assertIn("备选方案与取舍", design_txt)
+            self.assertNotIn("{{", spec_txt + design_txt)
+            self.assertNotIn(b"\r", (folder / "spec.md").read_bytes())
+            # Same title again: refuse, never overwrite
+            (folder / "spec.md").write_text("用户已编辑\n", encoding="utf-8")
+            rc_x, rx = run_script("spec.py", "new", str(p), "用户登录")
+            self.assertNotEqual(rc_x, 0, rx)
+            self.assertEqual((folder / "spec.md").read_text(encoding="utf-8"), "用户已编辑\n")
+            # Hostile title is slugified and stays inside the repo
+            rc_h, rh = run_script("spec.py", "new", str(p), "../../etc/passwd", "--dry-run")
+            self.assertEqual(rc_h, 0, rh)
+            self.assertTrue(rh["spec_ref"].startswith(f"docs/specs/{today}-"))
+            self.assertNotIn("..", rh["spec_ref"])
+
+            rc_a1, ra1 = run_script("spec.py", "adr", str(p), "选用 SQLite", "--slug", "use-sqlite")
+            rc_a2, ra2 = run_script("spec.py", "adr", str(p), "改用 PostgreSQL")
+            self.assertEqual((rc_a1, rc_a2), (0, 0), (ra1, ra2))
+            self.assertEqual(ra1["created"], ["docs/adr/ADR-0001-use-sqlite.md"])
+            self.assertEqual(ra2["adr_id"], "ADR-0002")
+            adr_txt = (p / ra1["created"][0]).read_text(encoding="utf-8")
+            self.assertIn("# ADR-0001：选用 SQLite", adr_txt)
+            self.assertIn("已接受的 ADR 不再修改正文", adr_txt)
+
+            # OSS exclude repo: specs and ADRs go to docs/internal/ and git status stays clean
+            q = Path(td) / "SpecOss"
+            q.mkdir()
+            init_git(q)
+            (q / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(q), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(q), check=True)
+            rc_qb, rqb = run_script("bootstrap.py", str(q), "--summary", "开源")
+            self.assertEqual(rc_qb, 0, rqb)
+            rc_qn, rqn = run_script("spec.py", "new", str(q), "Login", "--slug", "login")
+            rc_qa, rqa = run_script("spec.py", "adr", str(q), "Use SQLite")
+            self.assertEqual((rc_qn, rc_qa), (0, 0), (rqn, rqa))
+            self.assertEqual(rqn["spec_ref"], f"docs/internal/specs/{today}-login")
+            self.assertEqual(rqa["created"], ["docs/internal/adr/ADR-0001-use-sqlite.md"])
+            st = subprocess.check_output(["git", "status", "--porcelain"], cwd=str(q), text=True).strip()
+            self.assertEqual(st, "", st)
+
+    def test_45_validate_spec_gate_by_task_status(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "SpecGate"
+            p.mkdir()
+            init_git(p)
+            rc_b, rb = run_script("bootstrap.py", str(p), "--summary", "gate", "--tier", "standard")
+            self.assertEqual(rc_b, 0, rb)
+
+            # Missing folder -> error
+            self._write_card(p, "T001", "todo", "docs/specs/20990101-none")
+            rc1, v1 = run_script("validate.py", str(p))
+            self.assertNotEqual(rc1, 0, v1)
+            self.assertTrue(any("spec folder not found" in e for e in v1["errors"]), v1)
+            # Escaping path -> error
+            self._write_card(p, "T001", "todo", "../outside")
+            rc2, v2 = run_script("validate.py", str(p))
+            self.assertTrue(any("escapes the repository" in e for e in v2["errors"]), v2)
+
+            rc_n, rn = run_script("spec.py", "new", str(p), "Login", "--slug", "login")
+            ref = rn["spec_ref"]
+            # Unfilled spec: warning while todo, error once doing
+            self._write_card(p, "T001", "todo", ref)
+            rc3, v3 = run_script("validate.py", str(p))
+            self.assertEqual(rc3, 0, v3)
+            self.assertTrue(any("[待填写" in w for w in v3["warnings"]), v3)
+            self._write_card(p, "T001", "doing", ref)
+            rc4, v4 = run_script("validate.py", str(p))
+            self.assertNotEqual(rc4, 0, v4)
+            self.assertEqual(v4["checks"]["spec_gate_issues"], ["T001"])
+            # design.md removed -> error
+            self._fill_spec(p / ref)
+            (p / ref / "design.md").rename(p / ref / "design.bak")
+            rc5, v5 = run_script("validate.py", str(p))
+            self.assertTrue(any("missing ['design.md']" in e for e in v5["errors"]), v5)
+            (p / ref / "design.bak").rename(p / ref / "design.md")
+            # Complete spec -> clean
+            rc6, v6 = run_script("validate.py", str(p), "--strict")
+            self.assertEqual(rc6, 0, v6)
+            self.assertEqual(v6["checks"]["spec_gate_issues"], [])
+
+    def test_46_dispatch_work_and_review_embed_spec_and_gate_before_side_effects(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "SpecDispatch"
+            p.mkdir()
+            init_git(p)
+            (p / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            (p / "README.md").write_text("# x\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+            rc_b, rb = run_script("bootstrap.py", str(p), "--summary", "dispatch", "--tier", "parallel")
+            self.assertEqual(rc_b, 0, rb)
+            rc_n, rn = run_script("spec.py", "new", str(p), "Login", "--slug", "login")
+            ref = rn["spec_ref"]  # under ignored docs/internal/: absent from fresh worktrees
+            self.assertTrue(ref.startswith("docs/internal/specs/"))
+            card = self._write_card(p, "T001", "todo", ref)
+            rel_card = card.relative_to(p).as_posix()
+
+            # Unfilled spec blocks dispatch, before claiming or creating a worktree
+            rc_u, ru = run_script("dispatch.py", "work", str(p), rel_card, "--to", "codex", "--worktree")
+            self.assertNotEqual(rc_u, 0, ru)
+            self.assertIn("Spec not ready", ru["error"])
+            self.assertFalse((p / ".worktrees").exists())
+            self.assertIn("status: todo", card.read_text(encoding="utf-8"))
+            self.assertIn("owner:\n", card.read_text(encoding="utf-8"))
+
+            self._fill_spec(p / ref)
+            (p / ref / "spec.md").write_text(
+                (p / ref / "spec.md").read_text(encoding="utf-8") + "\n- **AC-9**：唯一标记 SPEC-MARK-42\n",
+                encoding="utf-8",
+            )
+            rc_w, rw = run_script("dispatch.py", "work", str(p), rel_card, "--to", "codex", "--dry-run")
+            self.assertEqual(rc_w, 0, rw)
+            self.assertIn("【关联规格】", rw["prompt"])
+            self.assertIn("SPEC-MARK-42", rw["prompt"])
+            self.assertIn(f"--- {ref}/design.md ---", rw["prompt"])
+
+            rc_r, rr = run_script("dispatch.py", "review", str(p), "--to", "claude", "--card", rel_card, "--dry-run")
+            self.assertEqual(rc_r, 0, rr)
+            self.assertIn("逐条对照 spec.md 的验收标准", rr["prompt"])
+            self.assertIn("SPEC-MARK-42", rr["prompt"])
+
+    def test_47_templates_carry_dev_workflow_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "DevRules"
+            p.mkdir()
+            init_git(p)
+            rc_b, rb = run_script("bootstrap.py", str(p), "--summary", "rules", "--profiles", "A",
+                                  "--tasks", "T001:登录:src/")
+            self.assertEqual(rc_b, 0, rb)
+            agents = (p / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("spec.py new", agents)
+            self.assertIn("Conventional Commits", agents)
+            self.assertLessEqual(len(agents.splitlines()), 200)
+            card = next((p / "tasks").glob("T001-*.md")).read_text(encoding="utf-8")
+            self.assertRegex(card, r"(?m)^spec:\s*$")
+            self.assertIn("逐条满足对应规格的验收标准（AC）", card)
+            pr = (SKILL_DIR / "templates" / "PR.md").read_text(encoding="utf-8")
+            for section in ("## 做了什么", "## 为什么", "## 怎么验证的", "## 风险与回滚", "Conventional Commits"):
+                self.assertIn(section, pr)
+            rc_v, vres = run_script("validate.py", str(p))
+            self.assertEqual(rc_v, 0, vres)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

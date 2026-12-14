@@ -166,3 +166,62 @@ def parse_agents_header(text: str) -> dict:
     if fields["oss_mode"]:
         res["oss_mode"] = fields["oss_mode"][0][2].lower()
     return res
+
+
+# ---- Spec-driven development (SPEC -> DESIGN -> task cards) ----
+UNFILLED_MARK = "[待填写"
+SPEC_FILES = ("spec.md", "design.md")
+SPEC_EMBED_LIMIT = 8000
+
+
+def process_docs_root(root: Path) -> Path:
+    """Where process docs (specs, designs, ADRs) live: docs/internal/ in OSS exclude/gitignore mode, else docs/."""
+    agents = root / "AGENTS.md"
+    mode = None
+    if agents.is_file():
+        mode = parse_agents_header(agents.read_text(encoding="utf-8", errors="ignore"))["oss_mode"]
+    return root / "docs" / ("internal" if mode in ("exclude", "gitignore") else "")
+
+
+def parse_card_field(card_path: Path, key: str) -> str:
+    """Read one scalar front-matter field (e.g. 'spec') from a task card; '' when absent or empty."""
+    txt = card_path.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
+    m = re.match(r"^---\n(.*?)\n---", txt, re.S)
+    if not m:
+        return ""
+    m_k = re.search(rf"^{re.escape(key)}\s*:[ \t]*(.*)$", m.group(1), re.M)
+    if not m_k:
+        return ""
+    return re.sub(r"\s+#.*$", "", m_k.group(1)).strip().strip("'\"")
+
+
+def load_spec_bundle(repo: Path, spec_ref: str) -> dict:
+    """Resolve a task card's `spec:` folder (relative to repo) and read spec.md / design.md.
+
+    Returns {"dir", "files": {name: text}, "missing": [...], "unfilled": [...], "error"}; never raises.
+    The folder must stay inside the repo (no '..' or symlink escape).
+    """
+    res: dict = {"dir": None, "files": {}, "missing": [], "unfilled": [], "error": None}
+    ref = spec_ref.strip().rstrip("/")
+    if not ref:
+        res["error"] = "empty spec reference"
+        return res
+    repo_res = repo.resolve()
+    target = (repo / ref).resolve()
+    if Path(ref).is_absolute() or not target.is_relative_to(repo_res):
+        res["error"] = f"spec path escapes the repository: {spec_ref}"
+        return res
+    res["dir"] = target
+    if not target.is_dir():
+        res["error"] = f"spec folder not found: {spec_ref}"
+        return res
+    for name in SPEC_FILES:
+        f = target / name
+        if not f.is_file():
+            res["missing"].append(name)
+            continue
+        txt = f.read_text(encoding="utf-8", errors="ignore")
+        res["files"][name] = txt
+        if UNFILLED_MARK in txt:
+            res["unfilled"].append(name)
+    return res

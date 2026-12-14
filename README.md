@@ -14,6 +14,7 @@
 - **“帮这个项目搭一套 AI 协作规范”** — 自动识别技术栈和开源状态，统一好 `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`，不反问填表。
 - **“接手昨天 Claude 没做完的活”** — 只读汇总当前阶段、已敲定的决策、未提交改动和活跃任务，3 秒无缝接着干。
 - **“把 T001 交给 Codex 去写”** — 自动原子认领、自动开独立 `.worktrees/T001` 物理隔离工作区、带上写入边界把 Codex 叫过来干活，不碰你的主目录。
+- **“先把这个需求写成规格和设计”** — 按模板生成需求规格（验收标准逐条编号）和技术设计，确认后拆任务卡；派给 Codex 时自动带上规格，审查时逐条核对验收标准。
 - **“让 Claude 审一下刚才的改动”** — 自动带上 `git diff` 和分级审查清单拉起 Claude 做只读复查，标明实查还是推测，不改你任何代码。
 - **“今天先到这里，帮我写好交接”** — 自动按 Agent 追加结构化交接日志，明天换谁来都不失忆。
 - **“检查一下这个仓库的规范有没有问题”** — 程序化核验行数、软链、日志只追加、未清理 worktree 和开源仓零污染状态。
@@ -77,12 +78,13 @@ ln -s ~/.skills/repokeel ~/.gemini/config/skills/repokeel
 
 ## 进阶：底层脚本与 CI 集成（可选）
 
-普通用户无需手动执行。以下 6 个零依赖脚本可供 CI 或自定义流程直接调用：
+普通用户无需手动执行。以下 7 个零依赖脚本可供 CI 或自定义流程直接调用：
 
 ```bash
 python3 scripts/detect.py /path/to/repo --guide
 python3 scripts/bootstrap.py /path/to/repo --summary "一句话定位" --dry-run
 python3 scripts/validate.py /path/to/repo --strict
+python3 scripts/spec.py new /path/to/repo "用户登录"
 python3 scripts/session.py resume /path/to/repo --agent codex
 python3 scripts/claim.py claim /path/to/repo tasks/T001-core.md --agent codex --instance 1
 python3 scripts/dispatch.py review /path/to/repo --to claude
@@ -90,7 +92,7 @@ python3 scripts/dispatch.py review /path/to/repo --to claude
 
 ### 运行回归测试
 
-内置 **43 场景** 回归测试（含三平台 GitHub Actions CI 与文档-参数一致性 lint）：
+内置 **47 场景** 回归测试（含三平台 GitHub Actions CI 与文档-参数一致性 lint）：
 
 ```bash
 python3 tests/test_skill.py

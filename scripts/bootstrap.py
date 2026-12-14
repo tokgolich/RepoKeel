@@ -40,7 +40,8 @@ PROFILE_REDLINES = {
     "A": (
         "- **软件研发（Profile A）**：独立分支开发、最小改动、禁未经确认 `push --force`/`reset --hard`；"
         "先复现再修 Bug；分层实跑测试，禁假数据壳与作弊式通过；开源选型按 Star 与近期活跃度核验；"
-        "`staging`/`prod` 与 Schema 变更须确认并给回滚方案。"
+        "`staging`/`prod` 与 Schema 变更须确认并给回滚方案；A 档需求先 `spec.py new` 写需求规格与技术设计并获确认再拆任务卡编码；"
+        "提交遵循 Conventional Commits，先读懂并遵循仓库既有约定。"
     ),
     "B": (
         "- **金融风控（Profile B）**：实盘资金物理隔离（默认只读/模拟盘）；金额/收益率禁原生浮点，一律定点数；"

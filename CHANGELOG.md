@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased
+- **Spec-driven development workflow (P0 engineering practices)**:
+  - New `scripts/spec.py`: `new` creates `<docs>/specs/YYYYMMDD-<slug>/{spec.md, design.md}`, `adr` creates the next numbered `ADR-NNNN`; `<docs>` is `docs/internal/` in OSS exclude/gitignore mode. Never overwrites, stays inside the repo.
+  - New templates `SPEC.md` (scope + non-goals, numbered Given/When/Then acceptance criteria), `DESIGN.md` (alternatives, contracts, edge cases, AC-mapped test strategy, rollback, task split), `ADR.md` (immutable once accepted), `PR.md`; task cards gain a `spec:` field.
+  - `dispatch.py work` embeds the spec and design in the brief (specs under ignored `docs/internal/` are absent from fresh worktrees) and refuses to dispatch, before claiming or creating a worktree, while `[待填写` markers remain; `dispatch.py review --card` asks the reviewer to rule on every acceptance criterion.
+  - `validate.py` check 12 (spec gate): referenced spec folders must exist inside the repo with `spec.md` + `design.md`; unfilled markers are an error once a task is `doing`/`review`/`done`.
+  - Profile A gains §8–11: spec-driven flow (mandatory for A-gate work in Standard/Parallel), follow existing conventions, Conventional Commits + PR template, development Definition of Done. Added regression scenarios 44–47 (47 total).
 - **Resolve the HANDOFF.md write-permission conflict**: the closing DoD asked agents to refresh `HANDOFF.md` while the file said "Lead only". `collaboration.md` §1 now defines delegated updates: in `Lite` / `Standard` (user is Lead) an agent closing out on the user's instruction may incrementally refresh `HANDOFF.md` / `AGENTS.md` and must note it in its `handoff/` log; locked decisions still need user confirmation. `Parallel` stays Lead-only. Generated `HANDOFF.md` / `AGENTS.md` render the rule per tier. Added regression scenario 43 (43 total).
 
 ## v2.2.4 (2026-12-14)

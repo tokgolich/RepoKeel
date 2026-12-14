@@ -19,6 +19,7 @@ description: >-
 | `resume` | 接手上次没做完的活（**只读**） | `python3 <skill>/scripts/session.py resume "<dir>" --agent <me>` |
 | `handoff` | 今天先到这，写交接日志 | `python3 <skill>/scripts/session.py handoff "<dir>" --agent <me> --done "..." --next "..."` |
 | `dispatch` | 让 Codex/Claude/Gemini 写/审/看 | `python3 <skill>/scripts/dispatch.py <scan\|ask\|work\|review> ...` |
+| `spec` | 写需求规格/技术设计、记录架构决策（A 档需求先走这步） | `python3 <skill>/scripts/spec.py new "<dir>" "<需求标题>"`；决策用 `spec.py adr "<dir>" "<决策标题>"`（流程见 Profile A 第 8 节） |
 | `claim` | 原子认领/流转任务卡 | `python3 <skill>/scripts/claim.py <claim\|renew\|status\|release> "<dir>" <card> --agent <me>` |
 
 - **反过度询问**：进入 `init` 后直接侦察并落地，禁止反问填表；仅当目录完全为空且用户未说明项目定位时，只问一句 *“这个项目准备做什么？”*。
@@ -30,6 +31,10 @@ description: >-
 ```bash
 # 初始化 / 升级（支持 --dry-run，--oss-mode none|exclude|gitignore|tracked，--tier lite|standard|parallel）
 python3 <skill>/scripts/bootstrap.py "<dir>" --name "<名>" --summary "<定位>" --tier <lite|standard|parallel> --profiles <A,D> --oss-mode <none|exclude|gitignore|tracked> [--upgrade]
+
+# 规格驱动开发：需求规格 + 技术设计 → 任务卡（frontmatter 写 spec: <规格目录>）→ 派活/审查自动带上规格
+python3 <skill>/scripts/spec.py new "<dir>" "<需求标题>" [--slug <ascii>]
+python3 <skill>/scripts/spec.py adr "<dir>" "<决策标题>"
 
 # 验收（可选 --strict 供 CI 使用）
 python3 <skill>/scripts/validate.py "<dir>" [--strict]

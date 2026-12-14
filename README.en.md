@@ -14,6 +14,7 @@ Open any project in Claude Code, Codex, Antigravity, or Gemini CLI and speak nat
 - **"Set up AI collaboration rules for this repo."** — Auto-detects stack & OSS status, wires `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` from one source of truth, zero questionnaires.
 - **"Pick up where Claude left off yesterday."** — Read-only briefing of current stage, locked decisions, dirty files, and active tasks in seconds.
 - **"Hand T001 to Codex."** — Atomically claims the card, spins up an isolated `.worktrees/T001`, and dispatches Codex with explicit `write_scope` boundaries.
+- **"Write this requirement up as a spec and a design first."** — Generates a requirement spec (numbered acceptance criteria) and a technical design from templates; once confirmed, task cards reference the spec, dispatch embeds it, and review checks each criterion.
 - **"Have Claude review my current diff."** — Passes your `git diff` and structured severity rubric (`templates/REVIEW.md`) to Claude in read-only mode.
 - **"Wrap up for today and write a handoff."** — Appends a structured session log without overwriting prior history or breaking Lead boundaries.
 - **"Check this repository's governance health."** — Programmatically verifies line limits, symlinks, append-only logs, leftover worktrees, and OSS cleanliness.
@@ -63,6 +64,7 @@ ln -s ~/.skills/repokeel ~/.gemini/config/skills/repokeel
 python3 scripts/detect.py /path/to/repo --guide
 python3 scripts/bootstrap.py /path/to/repo --summary "One-line summary" --dry-run
 python3 scripts/validate.py /path/to/repo --strict
+python3 scripts/spec.py new /path/to/repo "User login"
 python3 scripts/session.py resume /path/to/repo --agent codex
 python3 scripts/claim.py claim /path/to/repo tasks/T001-core.md --agent codex --instance 1
 python3 scripts/dispatch.py review /path/to/repo --to claude
@@ -70,7 +72,7 @@ python3 scripts/dispatch.py review /path/to/repo --to claude
 
 ### Regression Tests
 
-Run all **43 scenarios** (tested on Ubuntu, macOS, and Windows via GitHub Actions, including docs-to-CLI consistency lint):
+Run all **47 scenarios** (tested on Ubuntu, macOS, and Windows via GitHub Actions, including docs-to-CLI consistency lint):
 
 ```bash
 python3 tests/test_skill.py

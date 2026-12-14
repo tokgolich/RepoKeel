@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Programmatic workspace governance validator for RepoKeel (v2.2.0).
 
-11 checks:
+12 checks:
 1.  AGENTS.md exists, <= 200 lines, has framework version header
 2.  Parallel tier requires docs/AGENT-PROTOCOL.md (<= 80 lines) and tasks/
 3.  CLAUDE.md and GEMINI.md are valid symlinks -> AGENTS.md OR valid '@AGENTS.md' fallback files
@@ -13,6 +13,8 @@
 9.  Append-only log check: handoff/ has no deleted lines (git diff --numstat -M)
 10. HANDOFF.md recent index entries <= 10 (warning by default; error under --strict)
 11. No leftover merged worktrees under .worktrees/ (warning by default; error under --strict)
+12. Spec gate: task cards with `spec:` point to an in-repo folder holding spec.md + design.md;
+    unfilled '[待填写' markers are an error once the task is doing/review/done (warning while todo)
 """
 
 from __future__ import annotations
@@ -27,7 +29,14 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from _common import ensure_utf8_stdio, git_tracked_under, infer_coord_ref, parse_agents_header  # noqa: E402
+from _common import (  # noqa: E402
+    ensure_utf8_stdio,
+    git_tracked_under,
+    infer_coord_ref,
+    load_spec_bundle,
+    parse_agents_header,
+    parse_card_field,
+)
 
 SKIP_WALK_DIRS = {"node_modules", "target", ".git", ".worktrees", "dist", "build", "__pycache__", ".venv", "venv"}
 
@@ -357,6 +366,28 @@ def validate_workspace(root: Path, strict: bool = False, since_ref: str = "") ->
     if overlaps:
         errors.append(f"Overlapping task write_scope: {overlaps}")
     checks["task_scope_overlaps"] = overlaps
+
+    # 12. Spec gate: requirement spec -> design -> task cards
+    spec_issues: list[str] = []
+    if tasks_dir.is_dir():
+        for tf in sorted(tasks_dir.glob("T*.md")):
+            spec_ref = parse_card_field(tf, "spec")
+            if not spec_ref:
+                continue
+            tid, st, _ = parse_write_scopes(tf)
+            b = load_spec_bundle(root, spec_ref)
+            if b["error"]:
+                errors.append(f"Task {tid}: {b['error']}")
+                spec_issues.append(tid)
+                continue
+            if b["missing"]:
+                errors.append(f"Task {tid}: spec folder {spec_ref} is missing {b['missing']}")
+                spec_issues.append(tid)
+            if b["unfilled"]:
+                msg = f"Task {tid} ({st}): {b['unfilled']} under {spec_ref} still contain '[待填写' markers"
+                (errors if st in ("doing", "review", "done") else warnings).append(msg)
+                spec_issues.append(tid)
+    checks["spec_gate_issues"] = sorted(set(spec_issues))
 
     # 10. HANDOFF.md index limit (<= 10)
     idx_count = count_handoff_index_entries(root / "HANDOFF.md")

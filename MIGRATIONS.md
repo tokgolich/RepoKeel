@@ -4,14 +4,16 @@
 
 ---
 
-## 未发布（Skill 增量，不改框架版本号 `2026-12-13`：HANDOFF 受托更新规则）
+## 未发布（Skill 增量，不改框架版本号 `2026-12-13`：HANDOFF 受托更新规则 + 规格驱动开发流程）
 
 ### 新增机制
+- 软件研发项目（Profile A）新增规格驱动开发流程：`spec.py new` 生成需求规格与技术设计，`spec.py adr` 记录架构决策；任务卡新增 `spec:` 字段，派活自动嵌入规格，审查逐条核对验收标准，`validate.py` 检查规格门禁。
 - 消除「收尾 DoD 要求刷新 `HANDOFF.md`」与「`HANDOFF.md` 仅 Lead 改写」的冲突：`Lite` / `Standard` 下按用户指令收尾的 Agent 视为受托可增量刷新，并在 `handoff/` 日志注明；`Parallel` 保持仅 Lead（见 `references/collaboration.md` §1）。
 
 ### 增量升级检查项
 - [ ] `Lite` / `Standard` 项目：手动把 `HANDOFF.md` 文首「**本文件仅 Lead 改写**…」一句替换为受托规则，并在 `AGENTS.md` 收尾 DoD 第 3 项后补「（按用户指令收尾的 Agent 视为受托可直接刷新，须在 `handoff/` 日志注明）」（升级不会改写已有正文）。
 - [ ] `Parallel` 项目无需改动。
+- [ ] Profile A 项目：在 `AGENTS.md` 的 Profile A 红线行补「A 档需求先 `spec.py new` 写需求规格与技术设计并获确认再拆任务卡编码；提交遵循 Conventional Commits，先读懂并遵循仓库既有约定」（升级不会改写已有正文）。已有任务卡可按需补 `spec:` 字段，不补不影响。
 
 ---
 
