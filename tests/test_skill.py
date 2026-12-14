@@ -2085,5 +2085,46 @@ class TestRepoKeel(unittest.TestCase):
                        "references/release.md", "依赖漏洞扫描", "密钥扫描"):
             self.assertIn(needle, sec, needle)
 
+    def test_63_golden_cases_for_briefs_and_intent_routing(self) -> None:
+        samples = SKILL_DIR / "samples"
+        briefs = json.loads((samples / "dispatch-briefs.json").read_text(encoding="utf-8"))
+        routing = json.loads((samples / "intent-routing.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(briefs), 5)
+        self.assertGreaterEqual(len(routing), 10)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "Golden"
+            p.mkdir()
+            init_git(p)
+            (p / "app.py").write_text("print(1)\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+            run_script("bootstrap.py", str(p), "--summary", "golden", "--tier", "standard")
+            rc_n, rn = run_script("spec.py", "new", str(p), "Login", "--slug", "login")
+            ref = rn["spec_ref"]
+            self._fill_spec(p / ref)
+            (p / ref / "spec.md").write_text(
+                (p / ref / "spec.md").read_text(encoding="utf-8") + "\n- **AC-3**：GOLDEN-AC-MARK\n", encoding="utf-8")
+            card = self._write_card(p, "T001", "todo", ref, scope="app.py")
+            rel = card.relative_to(p).as_posix()
+            (p / "app.py").write_text("print(2)\n", encoding="utf-8")
+            rc_w, rw = run_script("dispatch.py", "work", str(p), rel, "--to", "codex", "--dry-run")
+            self.assertEqual(rc_w, 0, rw)
+            rc_r, rr = run_script("dispatch.py", "review", str(p), "--to", "claude", "--card", rel, "--dry-run")
+            self.assertEqual(rc_r, 0, rr)
+            prompts = {"work": rw["prompt"], "review": rr["prompt"]}
+            for case in briefs:
+                for needle in case["must_contain"]:
+                    self.assertIn(needle, prompts[case["command"]], f"{case['name']}: {needle}")
+
+        rows = {}
+        for line in (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8").splitlines():
+            m = re.match(r"^\| `(\w+)` \|(.*)$", line)
+            if m:
+                rows[m.group(1)] = m.group(2)
+        for case in routing:
+            self.assertIn(case["intent"], rows, case)
+            for kw in case["keywords"]:
+                self.assertIn(kw, rows[case["intent"]], (case["utterance"], kw))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

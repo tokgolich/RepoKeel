@@ -1,0 +1,13 @@
+[
+  {"utterance": "帮这个项目搭一套 AI 协作规范", "intent": "init", "keywords": ["初始化"]},
+  {"utterance": "升级一下这个仓库的协作规范", "intent": "upgrade", "keywords": ["升级"]},
+  {"utterance": "检查一下这个仓库的规范有没有问题", "intent": "inspect", "keywords": ["检查", "只读"]},
+  {"utterance": "接手昨天 Claude 没做完的活", "intent": "resume", "keywords": ["接手"]},
+  {"utterance": "今天先到这里，帮我写好交接", "intent": "handoff", "keywords": ["交接"]},
+  {"utterance": "把 T001 交给 Codex 去写", "intent": "dispatch", "keywords": ["Codex", "写"]},
+  {"utterance": "让 Claude 审一下刚才的改动", "intent": "dispatch", "keywords": ["审"]},
+  {"utterance": "先把这个需求写成规格和设计", "intent": "spec", "keywords": ["需求规格", "技术设计"]},
+  {"utterance": "记录一下这个架构决策", "intent": "spec", "keywords": ["架构决策"]},
+  {"utterance": "发 v2.3.0", "intent": "release", "keywords": ["发 vX.Y.Z", "用户确认"]},
+  {"utterance": "认领 T002", "intent": "claim", "keywords": ["认领"]}
+]

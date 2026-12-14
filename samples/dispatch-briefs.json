@@ -1,0 +1,54 @@
+[
+  {
+    "name": "work brief keeps the guard rails",
+    "command": "work",
+    "must_contain": [
+      "【RepoKeel 派活单｜任务 T001】",
+      "允许写入边界（write_scope）：app.py（越界文件严禁修改）",
+      "严禁擅自修改 AGENTS.md / HANDOFF.md，严禁转派其他 Agent。",
+      "完成后回报：改动文件清单、实跑验证命令与结果、未验证风险。"
+    ]
+  },
+  {
+    "name": "work brief embeds the spec",
+    "command": "work",
+    "must_contain": [
+      "【关联规格】实现必须满足 spec.md 的每条验收标准（AC）",
+      "/spec.md ---",
+      "/design.md ---",
+      "GOLDEN-AC-MARK"
+    ]
+  },
+  {
+    "name": "review brief is read-only",
+    "command": "review",
+    "must_contain": [
+      "【RepoKeel 独立只读审查】严禁修改任何代码文件、严禁执行 git commit。",
+      "请严格按以下审查规范输出结论："
+    ]
+  },
+  {
+    "name": "review brief checks every acceptance criterion",
+    "command": "review",
+    "must_contain": [
+      "【关联规格】请逐条对照 spec.md 的验收标准（AC-1、AC-2…）审查，并为每条 AC 给出「满足 / 不满足 / 无法验证」及依据。",
+      "GOLDEN-AC-MARK"
+    ]
+  },
+  {
+    "name": "review brief carries the review rubric",
+    "command": "review",
+    "must_contain": [
+      "**设计**",
+      "**功能正确性**",
+      "**复杂度**",
+      "**测试**",
+      "**命名与注释**",
+      "**文档**",
+      "**安全**",
+      "**测试有效性**",
+      "【实查：读了什么/跑了什么】",
+      "`通过（可合并）` 或 `退回修改（列明必改项）`"
+    ]
+  }
+]
