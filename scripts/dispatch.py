@@ -14,12 +14,16 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import html
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import unicodedata
+from datetime import date
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -29,6 +33,7 @@ USER_AGENTS_FILE = Path.home() / ".config" / "repokeel" / "agents.json"
 REVIEW_TEMPLATE = SKILL_DIR / "templates" / "REVIEW.md"
 
 sys.path.insert(0, str(SCRIPT_DIR))
+import claim  # noqa: E402
 from _common import (  # noqa: E402
     SPEC_EMBED_LIMIT,
     CardFieldError,
@@ -265,14 +270,39 @@ def review_card_and_spec(repo: Path, card: str) -> str:
 def path_in_scopes(rel_path: str, scopes: list[str]) -> bool:
     if not scopes:
         return True
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    # Git porcelain uses forward slashes. A leading dot can be part of the filename.
+    norm = rel_path.removeprefix("./")
     if norm.startswith("tasks/") or norm.startswith("handoff/"):
         return True
     for s in scopes:
-        sn = s.replace("\\", "/").lstrip("./").rstrip("/")
+        sn = s.replace("\\", "/").removeprefix("./").rstrip("/")
         if norm == sn or norm.startswith(sn + "/"):
             return True
     return False
+
+
+def changed_paths(work_dir: Path) -> tuple[list[str], str]:
+    """Read NUL-delimited paths without quoting, whitespace stripping or newline translation."""
+    try:
+        proc = subprocess.run(["git", "status", "--porcelain", "-z", "-uall"], cwd=work_dir, capture_output=True)
+    except OSError as exc:
+        return [], f"无法确认写入边界：git status 失败（{exc}）"
+    if proc.returncode:
+        return [], f"无法确认写入边界：git status 失败（返回码 {proc.returncode}）"
+    paths = []
+    records = iter(proc.stdout.decode("utf-8", errors="replace").split("\0"))
+    for record in records:
+        if not record:
+            continue
+        paths.append(record[3:])
+        if "R" in record[:2] or "C" in record[:2]:
+            # In -z mode a rename/copy is followed by its source, without another status prefix.
+            source = next(records, "")
+            if not source:
+                return paths, "无法确认写入边界：git status 缺少重命名或复制的源路径"
+            paths.append(source)
+    # Git may also list a copy source separately as modified.
+    return list(dict.fromkeys(paths)), ""
 
 
 def get_registered_worktrees(repo: Path) -> dict[Path, str]:
@@ -381,6 +411,168 @@ def cmd_ask(args: argparse.Namespace) -> dict:
     return res
 
 
+def single_line(text: str) -> str:
+    """Keep untrusted text on one Markdown line, including for Unicode-aware readers."""
+    return "".join(c for c in text if unicodedata.category(c) not in {"Cc", "Cf", "Zl", "Zp"})
+
+
+def progress_item(line: str) -> str:
+    """A list item can itself start a heading, fence, nested list or HTML block."""
+    text = html.escape(line[:300].lstrip(), quote=False)
+    if text and text[0] in "#-*+=|`~_":
+        text = "\\" + text
+    else:
+        text = re.sub(r"^([0-9]+)([.)])", r"\1\\\2", text)
+    return "  - " + text
+
+
+def worker_progress(stdout: str) -> tuple[list[str], str]:
+    """Only the final block counts. An unfinished last block invalidates earlier declarations."""
+    lines: list[str] = []
+    status = ""
+    inside = complete = False
+    for raw in stdout.split("\n"):
+        if raw.strip() == "【任务卡进度】":
+            lines, status = [], ""
+            inside, complete = True, False
+        elif inside and raw.strip() == "【/任务卡进度】":
+            inside, complete = False, True
+        elif inside:
+            line = single_line(raw)
+            if line.strip().startswith("状态："):
+                # Validate before truncation. A later invalid or discarded declaration cancels an earlier one.
+                value = line.strip().removeprefix("状态：").strip()
+                status = value if len(lines) < 40 and value in {"review", "blocked", "in-progress"} else ""
+            if len(lines) < 40:
+                lines.append(progress_item(line))
+    return (lines, status) if complete else ([], "")
+
+
+def fence_candidate(line: str) -> str:
+    """Strip common container prefixes so fences inside lists, quotes or indented continuations count.
+
+    Covers block quotes (any depth), one list marker and continuation indentation. Deeper container
+    nesting is a registered known limitation (spec section 5).
+    """
+    s = line
+    while True:
+        m = re.match(r"^ {0,3}>[ \t]?", s)
+        if not m:
+            break
+        s = s[m.end():]
+    s = re.sub(r"^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+", "", s, count=1)
+    return s.lstrip(" \t")
+
+
+def escape_invisible(text: str) -> str:
+    """Reversibly escape characters single_line() would drop, so recorded paths stay distinguishable."""
+    out = []
+    for c in text:
+        if unicodedata.category(c) in {"Cc", "Cf", "Zl", "Zp"}:
+            out.append(f"\\u{ord(c):04x}" if ord(c) <= 0xFFFF else f"\\U{ord(c):08x}")
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+def progress_end(body: str) -> int | None:
+    """Return the body line before which to insert, or None to append at EOF."""
+    in_progress = False
+    fence = ""
+    for i, line in enumerate(body.split("\n")):
+        marker = re.match(r"^(`{3,}|~{3,})(.*)$", fence_candidate(line))
+        if fence:
+            # A closing fence must use the same character, be at least as long and have no info string.
+            if marker and marker[1].startswith(fence) and not marker[2].strip(" \t"):
+                fence = ""
+            continue
+        if marker and not (marker[1][0] == "`" and "`" in marker[2]):
+            fence = marker[1]
+            continue
+        if in_progress and re.match(r"^ {0,3}##[ \t]+", line):
+            return i
+        if re.match(r"^ {0,3}##[ \t]+进度记录(?:$|[（( \t])", line):
+            in_progress = True
+    return None
+
+
+def append_progress(card_path: Path, entries: list[str]) -> None:
+    raw = card_path.read_bytes()
+    text = raw.decode("utf-8")
+    parts = split_card(text, card_path.name)
+    if parts is None:
+        raise RuntimeError(f"Missing front matter: {card_path}")
+    # Search only the body. Insert by line number to preserve the original bytes, including CRLF.
+    fm, body = parts
+    lines = raw.splitlines(keepends=True)
+    end = progress_end(body)
+    index = len(lines) if end is None else fm.count("\n") + 3 + end
+    newline = "\r\n" if "\r\n" in text else "\n"
+    record = newline.join(entries) + newline
+    if index == len(lines) and not raw.endswith(b"\n"):
+        record = newline + record
+    lines.insert(index, record.encode("utf-8"))
+
+    tmp = tempfile.NamedTemporaryFile(dir=card_path.parent, delete=False)
+    temp_path = Path(tmp.name)
+    try:
+        with tmp:
+            tmp.writelines(lines)
+        shutil.copymode(card_path, temp_path)
+        if card_path.resolve(strict=True) != card_path or card_path.read_bytes() != raw:
+            raise RuntimeError(f"Task card changed during progress update: {card_path}")
+        os.replace(temp_path, card_path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def update_worker_card(repo: Path, card_path: Path, tid: str, worker: str, result: dict,
+                       changed: list[str], scope_error: str, lock_dir: Path) -> dict:
+    update = {"appended": False, "status_from": "", "status_to": "", "error": scope_error}
+    try:
+        lines, target = worker_progress(result["stdout"])
+        violations = result["scope_violations"]
+        summary = f"- {date.today()}｜{worker}｜dispatch 代记：返回码 {result['returncode']}；"
+        summary += scope_error or (
+            f"改动文件 {escape_invisible(json.dumps(changed, ensure_ascii=False))}；"
+            f"越界 {escape_invisible(json.dumps(violations, ensure_ascii=False))}"
+        )
+        entries = [html.escape(single_line(summary), quote=False), *lines]
+
+        # Serialize the entire read/validate/replace with claim.py, then let status take its own lock.
+        claim.acquire_lock(lock_dir)
+        try:
+            if card_path.resolve(strict=True) != card_path or parse_card_field(card_path, "id") != tid:
+                raise RuntimeError(f"Task card moved or replaced: {card_path}")
+            current = parse_card_field(card_path, "status")
+            update["status_from"] = update["status_to"] = current
+            append_progress(card_path, entries)
+            update["appended"] = True
+        finally:
+            shutil.rmtree(lock_dir, ignore_errors=True)
+
+        if target in {"review", "blocked"} and result["returncode"] == 0 and not violations and not scope_error:
+            # The appended card is now locally modified even in tracked mode. Keep both edits local
+            # and let claim.py enforce the worker identity, transition rules and coordination lock.
+            steps = ["in-progress", target] if current == "claimed" else [target]
+            for step in steps:
+                proc = subprocess.run(
+                    [sys.executable, str(SCRIPT_DIR / "claim.py"), "status", str(repo),
+                     card_path.relative_to(repo).as_posix(), "--agent", worker, "--role", "worker",
+                     "--to", step, "--no-commit"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
+                if proc.returncode:
+                    reason = proc.stdout.strip() or proc.stderr.strip() or f"Cannot transition to {step}"
+                    if reason.startswith("{"):
+                        reason = json.loads(reason).get("error", reason)
+                    raise RuntimeError(reason)
+                update["status_to"] = step
+    except (OSError, ValueError, RuntimeError) as exc:
+        update["error"] = f"{scope_error}；{exc}" if scope_error else str(exc)
+    return update
+
+
 def cmd_work(args: argparse.Namespace) -> dict:
     repo = Path(args.repo).resolve()
     card_path = (repo / args.card).resolve()
@@ -451,6 +643,9 @@ def cmd_work(args: argparse.Namespace) -> dict:
         f"- 允许写入边界（write_scope）：{scope_str}（越界文件严禁修改）\n"
         f"- 严禁擅自修改 AGENTS.md / HANDOFF.md，严禁转派其他 Agent。\n"
         f"- 完成后回报：改动文件清单、实跑验证命令与结果、未验证风险。\n\n"
+        "回报末尾请按以下格式填写任务卡进度（整块最多 40 行，每行最多 300 字）。\n"
+        "末行状态只能写 review（完成，交审）、blocked（受阻）或 in-progress（未完成）。\n"
+        "【任务卡进度】\n- AC-1：满足｜依据…\n- …\n状态：review\n【/任务卡进度】\n\n"
         f"任务标题：{card.get('title', '')}\n\n"
         f"任务详情：\n{card.get('body', '')}\n"
     )
@@ -467,25 +662,19 @@ def cmd_work(args: argparse.Namespace) -> dict:
             "prompt": prompt,
         }
 
+    # Determine the coordination location before the worker can change the checkout.
+    is_git = (repo / ".git").exists() or claim.run_git(repo, ["rev-parse", "--is-inside-work-tree"]).returncode == 0
+    lock_dir = claim.get_lock_dir(repo, is_git)
     res = invoke_agent(args.to, work_dir, prompt, readonly=False, timeout=args.timeout, model=args.model)
-    # Post-check write_scope boundary violations
-    scope_violations: list[str] = []
-    if scopes:
-        r_st = subprocess.run(
-            ["git", "status", "--porcelain", "-uall"],
-            cwd=str(work_dir), capture_output=True, text=True, encoding="utf-8", errors="replace",
-        )
-        if r_st.returncode == 0:
-            for line in r_st.stdout.splitlines():
-                if len(line) > 3:
-                    fpath = line[3:].strip().split(" -> ")[-1].strip('"')
-                    if not path_in_scopes(fpath, scopes):
-                        scope_violations.append(fpath)
+    changed, scope_error = changed_paths(work_dir) if is_git else ([], "")
+    scope_violations = [path for path in changed if not path_in_scopes(path, scopes)]
     res["action"] = "work"
     res["task_id"] = tid
     res["auto_claimed"] = claimed
     res["worktree_created"] = worktree_created
     res["scope_violations"] = scope_violations
+    res["card_update"] = update_worker_card(repo, card_path, tid, cur_owner or args.to, res,
+                                            changed, scope_error, lock_dir)
     if scope_violations:
         res["ok"] = False
     return res

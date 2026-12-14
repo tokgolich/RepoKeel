@@ -3266,6 +3266,196 @@ class TestRepoKeel(unittest.TestCase):
             self.assertNotIn("governance_root", result)
             self.assertNotIn("note", result)
 
+    def test_76_dispatch_worker_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td).resolve()
+            init_git(repo)
+            (repo / ".gitignore").write_text("/tasks/T001-*.md\n/.worktrees/\n", encoding="utf-8")
+            tracked = self._write_card(repo, "T002", "todo", "")
+            (repo / "source.py").write_text("original\n", encoding="utf-8")
+            subprocess.run(["git", "add", ".gitignore", "tasks/T002-login.md", "source.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+            card = self._write_card(repo, "T001", "todo", "", scope="app.py")
+            rel = card.relative_to(repo).as_posix()
+
+            def block(content: str) -> str:
+                return f"【任务卡进度】\n{content}\n【/任务卡进度】"
+
+            def work(report: str, action: str = "", *, target: Path = card,
+                     isolated: bool = False, exit_code: int = 0, expected: int = 0,
+                     env: dict[str, str] | None = None) -> dict:
+                cmd = f"from pathlib import Path\n{action}\nprint({report!r})\nraise SystemExit({exit_code})"
+                rc, result = run_script(
+                    "dispatch.py", "work", str(repo), target.relative_to(repo).as_posix(), "--to", "codex",
+                    *(["--worktree"] if isolated else []), env_extra={"REPOKEEL_TEST_DISPATCH_CMD": cmd, **(env or {})},
+                )
+                self.assertEqual(rc, expected, result)
+                self.assertIn("card_update", result)
+                return result
+
+            # AC-5: auto-claim, last complete block, safe lines, real claimed -> in-progress -> review.
+            tail = "## 留言区\n保留留言\n\n## 复查结论\n"
+            initial = card.read_text(encoding="utf-8") + "\n## 进度记录（owner 追加）\n- 旧进度\n\n" + tail
+            card.write_text(initial, encoding="utf-8")
+            report = block("不要写入\n状态：blocked") + "\n" + block(
+                "## 复查结论\n---\n===\n<h2>x</h2>\n> 引用\n1. 列表\n```代码\n"
+                "   ## 标题\n* 星号\n+ 加号\n| 表格\n~~~\n___\n12) 列表\nA & B\n"
+                "控\x00制\x1b符\u2028## 伪造\n" + "长" * 301 + "\n状态：blocked\n状态：review")
+            result = work(report, "Path('app.py').write_text('ok')", isolated=True)
+            self.assertEqual(result["card_update"], {
+                "appended": True, "status_from": "claimed", "status_to": "review", "error": "",
+            })
+            self.assertFalse((repo / ".worktrees/T001" / rel).exists())
+            text = card.read_text(encoding="utf-8")
+            self.assertIn("\nowner: codex\nstatus: review\n", text)
+            self.assertTrue(text.endswith(tail))
+            self.assertNotIn("不要写入", text)
+            self.assertRegex(text, r"- 旧进度\n+[-] \d{4}-\d\d-\d\d｜codex｜dispatch 代记：返回码 0；改动文件 \[.*app.py.*\]；越界 \[\]")
+            # AC-5 / H1: verify the literal Markdown that will render inside each list item.
+            with self.subTest(case="escape Markdown"):
+                self.assertIn(
+                    "\n  - \\## 复查结论\n  - \\---\n  - \\===\n  - &lt;h2&gt;x&lt;/h2&gt;\n"
+                    "  - &gt; 引用\n  - 1\\. 列表\n  - \\```代码\n  - \\## 标题\n  - \\* 星号\n"
+                    "  - \\+ 加号\n  - \\| 表格\n  - \\~~~\n  - \\___\n  - 12\\) 列表\n  - A &amp; B\n"
+                    "  - 控制符## 伪造\n  - " + "长" * 300 + "\n  - 状态：blocked\n  - 状态：review\n", text)
+
+            claimed = initial.replace("owner:\nstatus: todo", "owner: codex#1\nstatus: claimed")
+            # AC-5 / H4: ignore fake section starts and ends, including shorter or mismatched fences.
+            for case, example, snippet in [
+                ("backticks", "  ````md\n```\n## 进度记录\n## 假章节\n````\n", "````\n~~~\n## 假留言区\n````\n"),
+                ("tildes", "  ~~~~md\n~~~\n## 进度记录\n## 假章节\n~~~~\n", "~~~~\n```\n## 假留言区\n~~~~\n"),
+                ("list with heading", "- ```md\n  ## 进度记录\n  ## 假章节\n  ```\n", ""),
+                ("list with code only", "* ~~~py\n  pass\n  ~~~\n", ""),
+                ("quote", "> ```md\n> ## 进度记录\n> ```\n", "> > ~~~\n## 假留言区\n> > ~~~~\n"),
+                ("continuation", "10. 示例\n    ```md\n## 进度记录\n## 假章节\n    ```\n",
+                 "10) 示例\n    ~~~\n## 假留言区\n    ~~~\n"),
+                ("ordered list", "1. ```\n   ## 进度记录\n   ```\n", "2) ~~~\n   ## 假留言区\n   ~~~\n"),
+            ]:
+                with self.subTest(case=case):
+                    before = claimed.replace("## 进度记录", example + "## 进度记录").removesuffix(tail) + snippet
+                    prefix = before.replace("\n", "\r\n").encode()
+                    suffix = tail.replace("\n", "\r\n").encode()
+                    card.write_bytes(prefix + suffix)
+                    work(block("真实进度"))
+                    raw = card.read_bytes()
+                    self.assertEqual(raw[:len(prefix)], prefix)
+                    self.assertEqual(raw[-len(suffix):], suffix)
+                    self.assertRegex(raw[len(prefix):-len(suffix)].decode(),
+                                     r"^- [^\r\n]+｜dispatch 代记：[^\r\n]+\r\n  - 真实进度\r\n\Z")
+
+            # AC-5 / H3: another claim.py holder must keep its lock and its card intact.
+            with self.subTest(case="claim lock held"):
+                card.write_text(claimed, encoding="utf-8")
+                lock = repo / ".git" / ".agent-claim.lock"
+                lock.mkdir()
+                try:
+                    update = work(block("不可覆盖"))["card_update"]
+                    self.assertFalse(update["appended"])
+                    self.assertIn("Could not acquire claim lock", update["error"])
+                    self.assertEqual(card.read_text(encoding="utf-8"), claimed)
+                finally:
+                    lock.rmdir()
+
+            # AC-6 / H2, M3: check both rename paths and keep dot-prefixed and invisible characters distinct.
+            for outside, action in [
+                ("source.py", "import subprocess; subprocess.run(['git', 'mv', 'source.py', 'app.py'], check=True)"),
+                (".app.py", "Path('.app.py').touch()"),
+                ("a\u200dpp.py", "Path('a\\u200dpp.py').touch()"),
+            ]:
+                with self.subTest(outside=outside):
+                    card.write_text(claimed, encoding="utf-8")
+                    try:
+                        result = work(block("状态：review"), action, expected=1)
+                        self.assertEqual(result["scope_violations"], [outside])
+                        self.assertEqual(result["card_update"]["status_to"], "claimed")
+                        text = card.read_text(encoding="utf-8")
+                        self.assertIn("\nstatus: claimed\n", text)
+                        self.assertIn(f"；越界 {json.dumps([outside])}", text)
+                        if outside == "a\u200dpp.py":
+                            self.assertIn(r'改动文件 ["a\u200dpp.py"]；越界 ["a\u200dpp.py"]', text)
+                        if outside == "source.py":
+                            self.assertIn('改动文件 ["app.py", "source.py"]', text)
+                    finally:
+                        if outside == "source.py":
+                            subprocess.run(["git", "mv", "app.py", "source.py"], cwd=repo, check=True)
+                        else:
+                            (repo / outside).unlink(missing_ok=True)
+
+            # AC-6 / M1: git status fails on a malformed alternate index in a real repository.
+            with self.subTest(case="unavailable git status"):
+                card.write_text(claimed, encoding="utf-8")
+                bad_index = repo / ".git" / "bad-index"
+                bad_index.write_bytes(b"invalid")
+                update = work(block("状态：review"), env={"GIT_INDEX_FILE": str(bad_index)})["card_update"]
+                self.assertIn("无法确认写入边界", update["error"])
+                self.assertTrue(update["appended"])
+                self.assertEqual(update["status_to"], "claimed")
+                self.assertIn("\nstatus: claimed\n", card.read_text(encoding="utf-8"))
+
+            # AC-5 / M1: plain directories still support local coordination without Git.
+            with tempfile.TemporaryDirectory() as plain:
+                local = self._write_card(Path(plain), "T001", "todo", "")
+                rc, result = run_script("dispatch.py", "work", plain, rel, "--to", "codex",
+                                        env_extra={"REPOKEEL_TEST_DISPATCH_CMD": f"print({block('状态：review')!r})"})
+                self.assertEqual(rc, 0, result)
+                self.assertEqual(result["card_update"]["error"], "")
+                self.assertIn("\nstatus: review\n", local.read_text(encoding="utf-8"))
+
+            # AC-5: a tracked card without a progress heading gets an append at EOF and can be blocked.
+            result = work(block("受阻\n状态：blocked"), target=tracked)
+            self.assertEqual(result["card_update"]["status_to"], "blocked")
+            text = tracked.read_text(encoding="utf-8")
+            self.assertIn("\nstatus: blocked\n", text)
+            self.assertTrue(text.endswith("  - 受阻\n  - 状态：blocked\n"))
+
+            # AC-5: cap at 40 lines, reject a superseding illegal status, no declaration, or nonzero exit.
+            for report, code in [
+                (block("\n".join(f"line{i}" for i in range(45))), 0),
+                (block("状态：review\n状态：done"), 0),
+                (block("状态：in-progress"), 0),
+                (block("状态：blocked"), 3),
+                ("无进度块", 0),
+                ("【任务卡进度】\n状态：review", 0),
+            ]:
+                with self.subTest(report=report):
+                    card.write_text(claimed, encoding="utf-8")
+                    result = work(report, exit_code=code, expected=int(code != 0))
+                    text = card.read_text(encoding="utf-8")
+                    self.assertIn("\nstatus: claimed\n", text)
+                    self.assertIn(f"dispatch 代记：返回码 {code}；", text)
+                    if "line0" in report:
+                        self.assertEqual(text.count("  - line"), 40)
+                        self.assertIn("  - line39\n", text)
+                    elif "【/任务卡进度】" not in report:
+                        self.assertEqual(re.sub(r"^- .*dispatch 代记：.*\n", "", text, flags=re.M), claimed)
+                    else:
+                        self.assertIn("  - 状态：", text)
+
+            # AC-6: a violation is recorded even with a successful worker and a valid request.
+            card.write_text(claimed, encoding="utf-8")
+            result = work(block("状态：review"), "Path('outside.txt').touch()", isolated=True, expected=1)
+            self.assertEqual(result["scope_violations"], ["outside.txt"])
+            text = card.read_text(encoding="utf-8")
+            self.assertIn("\nstatus: claimed\n", text)
+            self.assertRegex(text, r"；越界 \[.*outside\.txt.*\]")
+
+            # AC-5 / M2: claim.py checks the original worker identity even if ownership changed.
+            card.write_text(claimed, encoding="utf-8")
+            changed = claimed.replace("codex#1", "other")
+            result = work(block("状态：review"), f"Path({rel!r}).write_text({changed!r}, encoding='utf-8')")
+            self.assertTrue(result["card_update"]["appended"])
+            self.assertEqual(result["card_update"]["error"], "Worker codex#1 cannot change status of task owned by other.")
+            self.assertEqual(result["card_update"]["status_from"], "claimed")
+            self.assertEqual(result["card_update"]["status_to"], "claimed")
+            self.assertIn("\nstatus: claimed\n", card.read_text(encoding="utf-8"))
+
+            # AC-5: a removed card must never be recreated.
+            card.write_text(claimed, encoding="utf-8")
+            result = work(block("状态：review"), f"Path({rel!r}).unlink()")
+            self.assertFalse(result["card_update"]["appended"])
+            self.assertIn(card.name, result["card_update"]["error"])
+            self.assertFalse(card.exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

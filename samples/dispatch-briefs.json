@@ -10,6 +10,16 @@
     ]
   },
   {
+    "name": "work brief explains the final progress block (AC-7)",
+    "command": "work",
+    "must_contain": [
+      "回报末尾请按以下格式填写任务卡进度",
+      "整块最多 40 行，每行最多 300 字",
+      "状态只能写 review（完成，交审）、blocked（受阻）或 in-progress（未完成）",
+      "【任务卡进度】\n- AC-1：满足｜依据…\n- …\n状态：review\n【/任务卡进度】"
+    ]
+  },
+  {
     "name": "work brief embeds the spec",
     "command": "work",
     "must_contain": [
