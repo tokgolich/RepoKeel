@@ -511,9 +511,23 @@ def cmd_review(args: argparse.Namespace) -> dict:
         if r_chk.returncode != 0:
             raise RuntimeError(f"Invalid --base git ref '{args.base}'.")
         diff_cmd = ["git", "diff", args.base]
+        base_ref = args.base
     else:
         has_head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=str(repo), capture_output=True).returncode == 0
         diff_cmd = ["git", "diff", "HEAD"] if has_head else ["git", "diff"]
+        base_ref = "HEAD" if has_head else ""
+    # Name the base commit: the rubric grades pre-existing issues against it
+    base_sha = ""
+    if base_ref:
+        r_sha = subprocess.run(["git", "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"],
+                               cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace")
+        base_sha = r_sha.stdout.strip() if r_sha.returncode == 0 else ""
+    base_line = (
+        f"Diff 基线：`{base_ref}`（{base_sha or '无法解析为提交'}）；待审查 Diff 为该基线与当前工作树的差异，"
+        "判断问题是否为「既有问题」时以该基线的代码为准。\n"
+        if base_ref
+        else "Diff 基线：仓库尚无提交，所有内容都视为本次改动。\n"
+    )
 
     r_diff = subprocess.run(diff_cmd, cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace")
     diff_txt = r_diff.stdout.rstrip("\n")
@@ -541,6 +555,7 @@ def cmd_review(args: argparse.Namespace) -> dict:
     prompt = (
         "【RepoKeel 独立只读审查】严禁修改任何代码文件、严禁执行 git commit。\n"
         f"工作目录：{repo}\n"
+        f"{base_line}"
         f"{card_note}{untracked_block}\n"
         f"请严格按以下审查规范输出结论：\n{rubric}\n\n"
         f"待审查 Diff：\n```diff\n{diff_txt or '(no tracked diff found; inspect working tree as needed)'}\n```\n"
@@ -551,6 +566,8 @@ def cmd_review(args: argparse.Namespace) -> dict:
             "action": "review",
             "dry_run": True,
             "to": args.to,
+            "diff_base": base_ref,
+            "diff_base_sha": base_sha,
             "diff_bytes": len(diff_txt),
             "truncated": truncated,
             "untracked_files": untracked_files,

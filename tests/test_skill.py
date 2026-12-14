@@ -2199,6 +2199,14 @@ class TestRepoKeel(unittest.TestCase):
             self.assertEqual(rc_w, 0, rw)
             rc_r, rr = run_script("dispatch.py", "review", str(p), "--to", "claude", "--card", rel, "--dry-run")
             self.assertEqual(rc_r, 0, rr)
+            # The brief names the diff base by commit, so pre-existing issues are judged against it
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(p), check=True, capture_output=True,
+                                  text=True).stdout.strip()
+            self.assertEqual((rr["diff_base"], rr["diff_base_sha"]), ("HEAD", head))
+            self.assertIn(f"Diff 基线：`HEAD`（{head}）", rr["prompt"])
+            rc_b, rb = run_script("dispatch.py", "review", str(p), "--to", "claude", "--base", head[:12], "--dry-run")
+            self.assertEqual(rc_b, 0, rb)
+            self.assertIn(f"Diff 基线：`{head[:12]}`（{head}）", rb["prompt"])
             prompts = {"work": rw["prompt"], "review": rr["prompt"]}
             for case in briefs:
                 for needle in case["must_contain"]:
@@ -2839,7 +2847,7 @@ class TestRepoKeel(unittest.TestCase):
         collab = (SKILL_DIR / "references" / "collaboration.md").read_text(encoding="utf-8")
         rule = next((ln for ln in collab.splitlines() if ln.startswith("- **审查收口**")), "")
         for needle in ("连续 3 轮判「退回修改」", "Lead 停止自动返工", "缩小范围", "把剩余问题登记为已知限制", "继续修",
-                       "「不防」", "CHANGELOG", "「既有问题（不阻断）」由 Lead 记入 `HANDOFF.md` 待办"):
+                       "「不防」", "CHANGELOG", "「既有问题（不阻断）」由 Lead 记入 `HANDOFF.md` 待办", "由用户排期，不在本需求内返工"):
             self.assertIn(needle, rule)
         self.assertIn("Reviewer 退回不计入连续失败 3 次", collab)
 
