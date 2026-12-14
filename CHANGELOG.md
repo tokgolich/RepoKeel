@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v2.2.4 (2026-12-14)
 - **Ignore files always use LF (`scripts/bootstrap.py`)**: `.gitignore` and `.git/info/exclude` are appended with `newline="\n"`, so Windows no longer writes CRLF; existing user lines (including CRLF ones) are kept byte-for-byte. Added regression scenario 42 (42 total).
 
 ## v2.2.3 (2026-12-14)
