@@ -60,10 +60,10 @@ def normalize_version(raw: str) -> str:
 
 def inside_repo(root: Path, rel: str) -> Path:
     if not rel or Path(rel).is_absolute():
-        raise ValueError(f"version file path must be relative to the repository: '{rel}'")
+        raise ValueError(f"path must be relative to the repository: '{rel}'")
     p = (root / rel).resolve()
     if not p.is_relative_to(root):
-        raise ValueError(f"version file path escapes the repository: '{rel}'")
+        raise ValueError(f"path escapes the repository: '{rel}'")
     return p
 
 
@@ -140,8 +140,12 @@ def extract_versions(root: Path, loc: dict) -> list[str]:
     return [m.group("version") for m in rx.finditer(text) if m.group("version") is not None]
 
 
-def load_config(root: Path) -> tuple[list[dict], str, list[str]]:
-    """(version locations, changelog path, config errors)."""
+def load_config(root: Path, git_ok: bool) -> tuple[list[dict], str, list[str]]:
+    """(version locations, changelog path, config errors).
+
+    release.json decides what the check looks at, so it passes the same committed-regular-file gate as every
+    other file before it is read; a config that fails the gate is an error (no silent fallback to detection).
+    """
     cfg_path = root / CONFIG_NAME
     if not (cfg_path.exists() or cfg_path.is_symlink()):
         locs = detect_locations(root)
@@ -151,8 +155,9 @@ def load_config(root: Path) -> tuple[list[dict], str, list[str]]:
                 "(pyproject.toml / package.json / Cargo.toml are detected automatically)"
             ]
         return locs, DEFAULT_CHANGELOG, []
-    if not cfg_path.resolve().is_relative_to(root) or not cfg_path.is_file():
-        return [], DEFAULT_CHANGELOG, [f"{CONFIG_NAME} must be a regular file inside the repository"]
+    problem = committed_file_problem(root, CONFIG_NAME, git_ok)
+    if problem:
+        return [], DEFAULT_CHANGELOG, [problem]
     try:
         cfg = json.loads(read_text(cfg_path))
     except json.JSONDecodeError as exc:
@@ -270,7 +275,7 @@ def check(root: Path, raw_version: str) -> dict:
         errors.append("Run the check on the repository root (git rev-parse --show-toplevel), not a subdirectory")
 
     # 1. Version locations: read only committed regular files; values must be SemVer
-    locs, changelog, cfg_errors = load_config(root)
+    locs, changelog, cfg_errors = load_config(root, git_ok)
     errors.extend(cfg_errors)
     for loc in locs:
         problem = committed_file_problem(root, loc["path"], git_ok)

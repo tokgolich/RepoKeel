@@ -2232,7 +2232,8 @@ class TestRepoKeel(unittest.TestCase):
                 os.symlink(outside, p / "release.json")
                 rc_l, rl = run_script("release.py", "check", str(p), "2.3.0")
                 self.assertEqual(rc_l, 1, rl)
-                self.assertTrue(any("regular file inside the repository" in e for e in rl["errors"]), rl)
+                self.assertIn("path escapes the repository: 'release.json'", rl["errors"])
+                self.assertEqual(rl["version_files"], [])
                 (p / "release.json").unlink()
 
             # M3: optional group not matched, missing directory -> JSON errors, never a traceback
@@ -2341,7 +2342,8 @@ class TestRepoKeel(unittest.TestCase):
             p = self._release_repo(td)
             rc_g, rg = run_script("release.py", "check", str(p), "2.3.0", env_extra={"GIT_DIR": str(Path(td) / "no-such-git")})
             self.assertEqual(rc_g, 1, rg)
-            self.assertEqual([f["found"] for f in rg["version_files"]], [None, None])
+            self.assertEqual(rg["version_files"], [])  # release.json itself cannot be verified, so it is not read
+            self.assertIn("release.json: cannot verify that it is committed (not a git repository root, or git failed)", rg["errors"])
             # A staged-only version file is not committed
             (p / "staged.py").write_text("V = '2.3.0'\n", encoding="utf-8")
             (p / "release.json").write_text(json.dumps({"version_files": [
@@ -2377,7 +2379,8 @@ class TestRepoKeel(unittest.TestCase):
             rc_s, rs = run_script("release.py", "check", str(sub), "2.3.0")
             self.assertEqual(rc_s, 1, rs)
             self.assertIn("Run the check on the repository root (git rev-parse --show-toplevel), not a subdirectory", rs["errors"])
-            self.assertEqual(rs["version_files"], [{"path": "lib.py", "found": None}])
+            self.assertEqual(rs["version_files"], [])
+            self.assertIn("release.json: cannot verify that it is committed (not a git repository root, or git failed)", rs["errors"])
             shutil.rmtree(sub)
 
             # H3: the changelog goes through the same gate; an ignored file is never read, by any config path
@@ -2413,6 +2416,74 @@ class TestRepoKeel(unittest.TestCase):
             self.assertIn("local-notes.md: not committed in HEAD (files read by the check must be committed; staged is not enough)",
                           res["errors"])
             self.assertFalse(res_nogit["ok"])
+
+    def test_68_release_json_passes_the_committed_file_gate(self) -> None:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        import importlib
+        rel = importlib.import_module("release")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "Cfg"
+            p.mkdir()
+            init_git(p)
+            (p / "package.json").write_text(json.dumps({"name": "x", "version": "2.2.9"}), encoding="utf-8")
+            (p / "ALT.txt").write_text("v=2.3.0\n", encoding="utf-8")
+            (p / "other.json").write_text(json.dumps({"version_files": [{"path": "ALT.txt", "pattern": "^v=(?P<version>.+)$"}]}),
+                                          encoding="utf-8")
+            (p / "CHANGELOG.md").write_text("## v2.3.0\n", encoding="utf-8")
+            (p / ".gitignore").write_text("release.json\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+            root = p.resolve()
+
+            def run_spied(env: dict | None = None) -> tuple[dict, list[str]]:
+                reads: list[str] = []
+                real_read = rel.read_text
+
+                def spy(path):
+                    reads.append(Path(path).name)
+                    return real_read(path)
+
+                saved = {k: os.environ.get(k) for k in (env or {})}
+                os.environ.update(env or {})
+                rel.read_text = spy
+                try:
+                    return rel.check(root, "2.3.0"), reads
+                finally:
+                    rel.read_text = real_read
+                    for k, v in saved.items():
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
+
+            # Without config: the committed package.json (2.2.9) makes the check fail
+            res0, _ = run_spied()
+            self.assertFalse(res0["ok"])
+            self.assertIn("package.json: version is 2.2.9, expected 2.3.0", res0["errors"])
+
+            # An ignored local release.json redirecting to a matching file must not flip the verdict
+            (p / "release.json").write_text((p / "other.json").read_text(encoding="utf-8"), encoding="utf-8")
+            res1, reads1 = run_spied()
+            self.assertFalse(res1["ok"])
+            self.assertNotIn("release.json", reads1)
+            self.assertNotIn("package.json", reads1)  # no silent fallback to auto-detection either
+            self.assertIn("release.json: not committed in HEAD (files read by the check must be committed; staged is not enough)",
+                          res1["errors"])
+            self.assertEqual(res1["version_files"], [])
+
+            # Git unavailable: the config is not read
+            res2, reads2 = run_spied({"GIT_DIR": str(Path(td) / "no-such-git")})
+            self.assertFalse(res2["ok"])
+            self.assertNotIn("release.json", reads2)
+
+            # A symlinked release.json (even to a committed file) is refused unread
+            (p / "release.json").unlink()
+            if probe_symlink():
+                os.symlink("other.json", p / "release.json")
+                res3, reads3 = run_spied()
+                self.assertFalse(res3["ok"])
+                self.assertNotIn("other.json", reads3)
+                self.assertIn("release.json: must be a regular file, not a symlink", res3["errors"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
