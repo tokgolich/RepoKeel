@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Quality and release practices (P1)**:
+  - New `scripts/release.py check <dir> <version>`: read-only release preflight. Validates SemVer, every registered version location, the CHANGELOG heading (`## vX.Y.Z` / `## X.Y.Z` / `## [X.Y.Z]`; `Unreleased` does not count), existing tags and a clean working tree, and reports all problems at once. Version locations come from `release.json` at the repository root, or are detected from `pyproject.toml` / `package.json` / `Cargo.toml`.
+  - New `release` intent and `references/release.md` checklist: SemVer, version files and changelog, tests, preflight after the release commit, user confirmation before merge / tag / push, CI gate, GitHub Release, branch cleanup and rollback (never rewrite pushed history; ship a patch release instead).
+  - `templates/REVIEW.md`: seven review dimensions (design, correctness, complexity, tests, naming and comments, docs, security) and a required test-effectiveness verdict: would the new tests fail on the code before the fix?
+  - Profile A §12: every change ships with tests, fix tests must fail on the old code, assertions check the concrete reason, flaky tests are fixed or quarantined (never rerun until green), CI must be green to merge or release, plus dependency and secret scanning advice. New Profile A projects get the rule in `AGENTS.md`.
+  - `samples/`: golden cases for the dispatch briefs and the intent table (Profile D), compared by the regression suite.
+  - Added regression scenarios 59–63 (63 total).
+
 ## v2.2.5 (2026-12-14)
 - **Spec-driven development workflow (P0 engineering practices)**:
   - New `scripts/spec.py`: `new` creates `<docs>/specs/YYYYMMDD-<slug>/{spec.md, design.md}`, `adr` creates the next numbered `ADR-NNNN`; `<docs>` is `docs/internal/` in OSS exclude/gitignore mode. Never overwrites, stays inside the repo.
