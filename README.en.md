@@ -73,7 +73,7 @@ python3 scripts/dispatch.py review /path/to/repo --to claude
 
 ### Regression Tests
 
-Run all **71 scenarios** (tested on Ubuntu, macOS, and Windows via GitHub Actions, including docs-to-CLI consistency lint):
+Run all **72 scenarios** (tested on Ubuntu, macOS, and Windows via GitHub Actions, including docs-to-CLI consistency lint):
 
 ```bash
 python3 tests/test_skill.py

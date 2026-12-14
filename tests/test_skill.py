@@ -2797,5 +2797,51 @@ class TestRepoKeel(unittest.TestCase):
             self.assertEqual(rc_n, 1, rn)
             self.assertEqual(rn["checked"], ["version_files", "changelog"])
 
+    def test_72_spec_guard_boundary_and_review_convergence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "Bound"
+            p.mkdir()
+            init_git(p)
+            (p / "app.py").write_text("print(1)\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+            run_script("bootstrap.py", str(p), "--summary", "bound", "--tier", "standard")
+            rc_n, rn = run_script("spec.py", "new", str(p), "Login", "--slug", "login")
+            self.assertEqual(rc_n, 0, rn)
+            ref = rn["spec_ref"]
+            spec = p / ref / "spec.md"
+            text = spec.read_text(encoding="utf-8")
+            # The guard-boundary section sits between the acceptance criteria and the constraints
+            heads = re.findall(r"^## (\d+)\. (.+)$", text, flags=re.M)
+            self.assertEqual([h[1] for h in heads][3:], ["验收标准（可验证，逐条编号，审查时逐条核对）",
+                                                         "防护边界", "约束与依赖", "待确认问题"])
+            self.assertEqual([h[0] for h in heads], ["1", "2", "3", "4", "5", "6", "7"])
+            section = text.split("## 5. 防护边界", 1)[1].split("## 6.", 1)[0]
+            for item in ("- **承诺**：[待填写", "- **防**：[待填写", "- **不防**：[待填写", "- **超出边界时**：[待填写"):
+                self.assertIn(item, section)
+            self.assertIn("不涉及时整节写「不涉及」并说明原因", section)
+            # Everything else filled, only the boundary left open: dispatch refuses and names spec.md
+            self._fill_spec(p / ref)
+            filled = spec.read_text(encoding="utf-8")
+            spec.write_text(filled.replace("- **不防**：已填写", "- **不防**：[待填写：已知限制]"), encoding="utf-8")
+            self.assertEqual(spec.read_text(encoding="utf-8").count("[待填写"), 1)
+            card = self._write_card(p, "T001", "todo", ref, scope="app.py")
+            rel = card.relative_to(p).as_posix()
+            rc_w, rw = run_script("dispatch.py", "work", str(p), rel, "--to", "codex", "--dry-run")
+            self.assertEqual(rc_w, 1, rw)
+            self.assertIn("Spec not ready", rw["error"])
+            self.assertIn("spec.md", rw["error"])
+            # Filling it lets the work through
+            spec.write_text(filled, encoding="utf-8")
+            rc_ok, rok = run_script("dispatch.py", "work", str(p), rel, "--to", "codex", "--dry-run")
+            self.assertEqual(rc_ok, 0, rok)
+        # Review convergence: three rejected rounds stop automatic rework and go to the user
+        collab = (SKILL_DIR / "references" / "collaboration.md").read_text(encoding="utf-8")
+        rule = next((ln for ln in collab.splitlines() if ln.startswith("- **审查收口**")), "")
+        for needle in ("连续 3 轮判「退回修改」", "Lead 停止自动返工", "缩小范围", "把剩余问题登记为已知限制", "继续修",
+                       "「不防」", "CHANGELOG"):
+            self.assertIn(needle, rule)
+        self.assertIn("Reviewer 退回不计入连续失败 3 次", collab)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

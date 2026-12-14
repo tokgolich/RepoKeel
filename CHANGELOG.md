@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.4.0 (2026-12-14)
+
+- **Guard boundaries and review convergence**:
+  - `templates/SPEC.md` gains a "防护边界" (guard boundary) section between the acceptance criteria and the constraints: what is promised, which scenarios are defended, which are explicitly not (known limitations), and what happens beyond the boundary. Requirements without security, read-only, isolation or consistency promises write "不涉及" (not applicable). Unfilled, it carries `[待填写` markers, so the existing spec gate blocks dispatch until it is written; specs created earlier are not affected.
+  - `templates/REVIEW.md`: only high-severity issues send a change back; without them the verdict is `通过（可合并）` and medium / low issues are suggestions that the implementer fixes now or registers as known limitations. Breaking a scenario the spec promises to defend is high. Issues under "不防" or beyond what is promised are listed as "边界外（登记为已知限制）" and never block; a boundary drawn wrong is raised once as a spec issue for the user to decide. A re-review only checks the previously returned items and regressions from the fix; new medium / low findings in code reviewed last round and unchanged since do not block.
+  - `dispatch.py review --card` asks the reviewer to judge blocking issues against the spec's guard boundary.
+  - `references/collaboration.md` §6: after three consecutive rejected rounds of independent review on the same requirement, the Lead stops automatic rework and asks the user to narrow the scope, register the remaining issues as known limitations (in the spec's "不防" list, and in the CHANGELOG when users can see them), or keep fixing.
+  - Profile A §8: requirement specs with security / read-only / isolation / consistency promises must fill in the guard boundary.
+  - New golden case for the review brief; added regression scenario 72 (72 total).
+
 ## v2.3.0 (2026-12-14)
 
 - **Quality and release practices (P1)**:

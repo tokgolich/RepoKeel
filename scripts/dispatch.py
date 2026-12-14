@@ -178,6 +178,7 @@ def spec_brief(repo: Path, spec_ref: str, for_review: bool) -> str:
         parts.append(f"--- {spec_ref}/{name} ---\n{txt}\n")
     head = (
         "【关联规格】请逐条对照 spec.md 的验收标准（AC-1、AC-2…）审查，并为每条 AC 给出「满足 / 不满足 / 无法验证」及依据。\n"
+        "并对照 spec.md 的「防护边界」判断问题是否阻断：落在「不防」或超出承诺范围的问题单列为「边界外（登记为已知限制）」，不阻断合并。\n"
         if for_review
         else "【关联规格】实现必须满足 spec.md 的每条验收标准（AC），按 design.md 的方案与接口实现；"
         "如发现规格或设计有问题，停下来回报，不要自行改动规格。\n"
