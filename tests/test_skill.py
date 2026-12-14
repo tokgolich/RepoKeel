@@ -2710,6 +2710,26 @@ class TestRepoKeel(unittest.TestCase):
                 self.assertFalse(res2["ok"])
                 self.assertEqual(res2["checked"], [], kwargs)
                 self.assertFalse(any(a[:1] in (("status",), ("ls-tree",), ("cat-file",)) for a in seen2), seen2)
+            # H1 (round 10): a failing tag query is an error, never "no such tag"
+            subprocess.run(["git", "tag", "-a", "v2.3.0", "-m", "dup"], cwd=str(p), check=True)
+
+            def tag_query_fails(root_, *args):
+                if args == ("--version",):
+                    return subprocess.CompletedProcess(["git"], 0, "git version 2.45.0\n", "")
+                if args[:3] == ("rev-parse", "-q", "--verify") and args[3].startswith("refs/tags/"):
+                    return subprocess.CompletedProcess(["git"], 128, "", "fatal")
+                return real_git(root_, *args)
+
+            rel.git = tag_query_fails
+            try:
+                res_t = rel.check(p.resolve(), "2.3.0")
+            finally:
+                rel.git = real_git
+            self.assertFalse(res_t["ok"])
+            self.assertEqual(res_t["errors"], ["Cannot check whether tag v2.3.0 exists (git failed)",
+                                               "Cannot check whether tag 2.3.0 exists (git failed)"])
+            self.assertEqual(res_t["checked"], ["version_files", "changelog", "worktree"])
+            subprocess.run(["git", "tag", "-d", "v2.3.0"], cwd=str(p), check=True, capture_output=True)
             # A full run still lists all four
             res3, _ = run_as(p, version="2.45.0")
             self.assertEqual(res3["checked"], ["version_files", "changelog", "tag", "worktree"])

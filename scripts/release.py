@@ -403,10 +403,16 @@ def check(root: Path, raw_version: str) -> dict:
     if not is_git:
         errors.append("Not a git repository: cannot check tags or the working tree")
     else:
+        tag_ok = True
         for t in (tag, version):
-            if git(root, "rev-parse", "-q", "--verify", f"refs/tags/{t}").returncode == 0:
+            rc = git(root, "rev-parse", "-q", "--verify", f"refs/tags/{t}").returncode
+            if rc == 0:
                 errors.append(f"Tag {t} already exists")
-        checked.append("tag")
+            elif rc != 1:  # 1 = absent; anything else is a failed query, never "absent"
+                errors.append(f"Cannot check whether tag {t} exists (git failed)")
+                tag_ok = False
+        if tag_ok:
+            checked.append("tag")
         st = git(root, "status", "--porcelain", "--untracked-files=normal")
         if st.returncode != 0:
             errors.append(f"git status failed: {st.stderr.strip()}")
