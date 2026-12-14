@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.5.0 (2026-12-14)
+
+- **Pre-existing issues no longer block a review**:
+  - `templates/REVIEW.md` gains a "既有问题" (pre-existing issues) rule: judged against the diff base, an issue that existed before the change and that the change neither introduced nor made worse (wider impact or easier to trigger) is listed separately as "既有问题（不阻断）" with its usual high / medium / low grade, for the user to schedule, and is never a reason to send the change back. Issues the change introduces or worsens are graded as usual; so are pre-existing issues the linked spec explicitly asks this requirement to fix. The verdict rule states that out-of-boundary and pre-existing issues do not count towards blocking.
+  - `references/collaboration.md` §6: the Lead records pre-existing issues listed by a review in the `HANDOFF.md` to-do list for the user to schedule, instead of reworking them within the current requirement.
+  - Found in the first end-to-end workflow trial (v2.4.1), where a pre-existing detector behaviour was graded high and had to be resolved by narrowing the spec boundary.
+  - New golden case for the review brief; regression scenario 72 extended.
+
 ## v2.4.1 (2026-12-14)
 
 - **`detect.py` recognises Python projects without a dependency manifest**:

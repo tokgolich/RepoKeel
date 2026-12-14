@@ -2839,7 +2839,7 @@ class TestRepoKeel(unittest.TestCase):
         collab = (SKILL_DIR / "references" / "collaboration.md").read_text(encoding="utf-8")
         rule = next((ln for ln in collab.splitlines() if ln.startswith("- **审查收口**")), "")
         for needle in ("连续 3 轮判「退回修改」", "Lead 停止自动返工", "缩小范围", "把剩余问题登记为已知限制", "继续修",
-                       "「不防」", "CHANGELOG"):
+                       "「不防」", "CHANGELOG", "「既有问题（不阻断）」由 Lead 记入 `HANDOFF.md` 待办"):
             self.assertIn(needle, rule)
         self.assertIn("Reviewer 退回不计入连续失败 3 次", collab)
 
