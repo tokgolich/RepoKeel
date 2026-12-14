@@ -4,7 +4,7 @@
 
 ---
 
-## 未发布（Skill 增量，不改框架版本号 `2026-12-13`：质量与发布规范）
+## v2.3.0（Skill 增量，不改框架版本号 `2026-12-13`：质量与发布规范）
 
 ### 新增机制
 - 发版前置检查 `scripts/release.py check <dir> <version>`（只读）与发版清单 `references/release.md`，新增 `release` 意图；版本号位置登记在仓库根 `release.json`，缺省自动识别 `package.json`，以及 Python 3.11+ 下的 `pyproject.toml` / `Cargo.toml`。

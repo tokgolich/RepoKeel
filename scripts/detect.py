@@ -23,7 +23,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from _common import ensure_utf8_stdio, parse_agents_header  # noqa: E402
 
 CURRENT_VERSION = "2026-12-13"
-SKILL_VERSION = "2.2.5"
+SKILL_VERSION = "2.3.0"
 
 PUBLIC_GIT_HOSTS = {
     "github.com", "gitlab.com", "gitee.com", "codeberg.org", "bitbucket.org",
