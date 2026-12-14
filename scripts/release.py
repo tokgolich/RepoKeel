@@ -106,21 +106,25 @@ def toml_section_version(text: str, sections: tuple[str, ...]) -> list[str]:
     return found
 
 
-def present(root: Path, commit: str | None, rel: str) -> bool:
-    """rel exists in the pinned commit, or (to be reported by the gate) in the working tree."""
+def present(root: Path, commit: str | None, rel: str) -> bool | None:
+    """True when rel exists in the pinned commit or (to be reported by the gate) in the working tree,
+    False only when git proves it is absent, None when git could not answer."""
     p = root / rel
     if p.exists() or p.is_symlink():
         return True
     if commit is None:
         return False
     entry = committed_entry(root, commit, rel)
-    return entry is not None and bool(entry[0])
+    if entry is None:
+        return None
+    return bool(entry[0])
 
 
 def detect_locations(root: Path, commit: str | None) -> list[dict]:
     """Built-in version locations used when release.json is absent."""
     known = (("pyproject.toml", "pyproject"), ("package.json", "package.json"), ("Cargo.toml", "cargo"))
-    return [{"path": rel, "kind": kind} for rel, kind in known if present(root, commit, rel)]
+    # A candidate git could not answer for is kept: the gate then reports the failure instead of skipping it
+    return [{"path": rel, "kind": kind} for rel, kind in known if present(root, commit, rel) is not False]
 
 
 def extract_versions(text: str, loc: dict) -> list[str]:
@@ -152,7 +156,10 @@ def load_config(root: Path, commit: str | None) -> tuple[list[dict], str, list[s
     other file and is read from the pinned commit; a config that fails the gate is an error (no silent
     fallback to detection).
     """
-    if not present(root, commit, CONFIG_NAME):
+    cfg_present = present(root, commit, CONFIG_NAME)
+    if cfg_present is None:  # never fall back to auto-detection when the config's existence is unknown
+        return [], DEFAULT_CHANGELOG, [f"{CONFIG_NAME}: cannot verify whether it is committed (git failed)"]
+    if not cfg_present:
         locs = detect_locations(root, commit)
         if not locs:
             return [], DEFAULT_CHANGELOG, [
@@ -189,13 +196,32 @@ def load_config(root: Path, commit: str | None) -> tuple[list[dict], str, list[s
     return locs, changelog, errors
 
 
+# Every git call: no optional index refresh, no replacement objects (the pinned commit's real content), and no
+# on-demand fetch of missing objects in a partial clone (no network, no writes to the object store; Git 2.44+)
+GIT_ARGS = ["git", "--no-optional-locks", "--no-replace-objects"]
+
+
+def git_env() -> dict:
+    return dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
+
+
 def git(root: Path, *args: str) -> subprocess.CompletedProcess:
-    """Run a git query that never writes: --no-optional-locks stops `git status` from refreshing the index."""
-    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+    """Run a read-only git query (see GIT_ARGS / git_env)."""
     return subprocess.run(
-        ["git", "--no-optional-locks", *args],
-        cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+        [*GIT_ARGS, *args],
+        cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace", env=git_env(),
     )
+
+
+def lazy_fetch_unsafe(root: Path) -> bool:
+    """A partial clone on Git older than 2.44 could fetch missing objects from the network while reading."""
+    partial = git(root, "config", "--get", "extensions.partialClone").returncode == 0 or bool(
+        git(root, "config", "--get-regexp", r"^remote\..*\.promisor$").stdout.strip()
+    )
+    if not partial:
+        return False
+    m = re.search(r"(\d+)\.(\d+)", git(root, "--version").stdout)
+    return not m or (int(m.group(1)), int(m.group(2))) < (2, 44)
 
 
 def changelog_has_heading(text: str, version: str) -> bool:
@@ -235,8 +261,8 @@ def committed_entry(root: Path, commit: str, rel: str) -> tuple[str, str] | None
 def read_committed(root: Path, rel: str, oid: str) -> str:
     """Content of a committed blob (never the working-tree file)."""
     r = subprocess.run(
-        ["git", "--no-optional-locks", "cat-file", "blob", oid],
-        cwd=str(root), capture_output=True, env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"),
+        [*GIT_ARGS, "cat-file", "blob", oid],
+        cwd=str(root), capture_output=True, env=git_env(),
     )
     if r.returncode != 0:
         raise OSError(f"git cat-file failed for {rel}")
@@ -291,7 +317,10 @@ def check(root: Path, raw_version: str) -> dict:
     if is_git and not git_ok:
         errors.append("Run the check on the repository root (git rev-parse --show-toplevel), not a subdirectory")
     commit: str | None = None  # every file is read from this one commit
-    if git_ok:
+    if git_ok and lazy_fetch_unsafe(root):
+        errors.append("Partial clone: reading committed files could fetch from the network; use Git 2.44+ "
+                      "(GIT_NO_LAZY_FETCH) or a full clone")
+    elif git_ok:
         head = git(root, "rev-parse", "-q", "--verify", "HEAD^{commit}")
         if head.returncode == 0 and head.stdout.strip():
             commit = head.stdout.strip()

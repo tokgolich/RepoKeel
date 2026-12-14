@@ -2538,5 +2538,108 @@ class TestRepoKeel(unittest.TestCase):
                 self.assertEqual(r3["version_files"], [{"path": "VERSION.txt", "found": "2.3.0"},
                                                        {"path": "lib.py", "found": "2.2.9"}])
 
+    def test_70_release_check_git_failures_replace_refs_and_lazy_fetch(self) -> None:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        import importlib
+        rel = importlib.import_module("release")
+
+        def git_(p: Path, *args: str, stdin: str | None = None) -> str:
+            return subprocess.run(["git", *args], cwd=str(p), check=True, capture_output=True, text=True,
+                                  input=stdin).stdout.strip()
+
+        with tempfile.TemporaryDirectory() as td:
+            # H2: a replace ref cannot swap the content of the pinned commit
+            p = self._release_repo(td)
+            (p / "lib.py").write_text("VERSION = \"2.2.9\"\n", encoding="utf-8")
+            git_(p, "commit", "-qam", "drift")
+            old_blob = git_(p, "rev-parse", "HEAD:lib.py")
+            new_blob = git_(p, "hash-object", "-w", "--stdin", stdin="VERSION = \"2.3.0\"\n")
+            git_(p, "replace", old_blob, new_blob)
+            self.assertEqual(git_(p, "cat-file", "blob", old_blob), "VERSION = \"2.3.0\"")  # git does follow it
+            rc, r = run_script("release.py", "check", str(p), "2.3.0")
+            self.assertEqual(rc, 1, r)
+            self.assertIn({"path": "lib.py", "found": "2.2.9"}, r["version_files"])
+            self.assertIn("lib.py: version is 2.2.9, expected 2.3.0", r["errors"])
+
+            # H1: a git failure is never mistaken for "no release.json" (no fallback to auto-detection)
+            q = Path(td) / "Fail"
+            q.mkdir()
+            init_git(q)
+            (q / "package.json").write_text(json.dumps({"name": "x", "version": "2.3.0"}), encoding="utf-8")
+            (q / "V.txt").write_text("v=2.2.9\n", encoding="utf-8")
+            (q / "CHANGELOG.md").write_text("## v2.3.0\n", encoding="utf-8")
+            (q / "release.json").write_text(json.dumps({"version_files": [{"path": "V.txt", "pattern": "^v=(?P<version>.+)$"}]}),
+                                            encoding="utf-8")
+            git_(q, "add", "-A")
+            git_(q, "commit", "-qm", "init")
+            git_(q, "update-index", "--assume-unchanged", "release.json")
+            (q / "release.json").unlink()  # not checked out, git status still clean
+            real_entry = rel.committed_entry
+
+            def failing(fail_for: str):
+                def entry(root_, commit_, rel_path):
+                    return None if rel_path == fail_for else real_entry(root_, commit_, rel_path)
+                return entry
+
+            rel.committed_entry = failing("release.json")
+            try:
+                res = rel.check(q.resolve(), "2.3.0")
+            finally:
+                rel.committed_entry = real_entry
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["version_files"], [])
+            self.assertIn("release.json: cannot verify whether it is committed (git failed)", res["errors"])
+            # ... and a candidate git cannot answer for is reported, not skipped
+            git_(q, "update-index", "--no-assume-unchanged", "release.json")
+            git_(q, "rm", "-q", "release.json")
+            git_(q, "commit", "-qm", "auto")
+            git_(q, "update-index", "--assume-unchanged", "package.json")
+            (q / "package.json").unlink()
+            rel.committed_entry = failing("package.json")
+            try:
+                res2 = rel.check(q.resolve(), "2.3.0")
+            finally:
+                rel.committed_entry = real_entry
+            self.assertFalse(res2["ok"])
+            self.assertEqual(res2["version_files"], [{"path": "package.json", "found": None}])
+            self.assertIn("package.json: cannot verify that it is committed (git failed)", res2["errors"])
+
+            # M1: every git call disables replacement objects and lazy fetching
+            calls: list[tuple[list, dict]] = []
+            real_run = rel.subprocess.run
+
+            def spy_run(cmd, *a, **k):
+                calls.append((list(cmd), k.get("env") or {}))
+                return real_run(cmd, *a, **k)
+
+            rel.subprocess.run = spy_run
+            try:
+                rel.check(p.resolve(), "2.3.0")
+            finally:
+                rel.subprocess.run = real_run
+            self.assertTrue(any("cat-file" in c for c, _ in calls))
+            for cmd, env in calls:
+                self.assertEqual(cmd[:3], ["git", "--no-optional-locks", "--no-replace-objects"], cmd)
+                self.assertEqual((env.get("GIT_NO_LAZY_FETCH"), env.get("GIT_NO_REPLACE_OBJECTS")), ("1", "1"), cmd)
+            # A partial clone on Git < 2.44 is refused before anything is read
+            git_(p, "config", "remote.origin.promisor", "true")
+            real_git = rel.git
+
+            def old_git(root_, *args):
+                if args == ("--version",):
+                    return subprocess.CompletedProcess(["git"], 0, "git version 2.39.5\n", "")
+                return real_git(root_, *args)
+
+            rel.git = old_git
+            try:
+                res3 = rel.check(p.resolve(), "2.3.0")
+            finally:
+                rel.git = real_git
+            self.assertIsNone(res3["commit"])
+            self.assertEqual(res3["version_files"], [])
+            self.assertIn("Partial clone: reading committed files could fetch from the network; use Git 2.44+ "
+                          "(GIT_NO_LAZY_FETCH) or a full clone", res3["errors"])
+            self.assertIsNotNone(rel.check(p.resolve(), "2.3.0")["commit"])  # current git: allowed
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
