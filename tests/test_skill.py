@@ -1136,6 +1136,40 @@ class TestRepoKeel(unittest.TestCase):
             )
             self.assertIn("handoff/note.md", st)
 
+    def test_42_ignore_files_are_written_with_lf_and_existing_crlf_lines_are_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # New .gitignore (none mode) and .git/info/exclude (OSS exclude mode) are LF-only on every OS
+            p = Path(td) / "LfPrivate"
+            p.mkdir()
+            init_git(p)
+            rc_b, res = run_script("bootstrap.py", str(p), "--summary", "lf")
+            self.assertEqual(rc_b, 0, res)
+            self.assertNotIn(b"\r", (p / ".gitignore").read_bytes())
+
+            q = Path(td) / "LfOss"
+            q.mkdir()
+            init_git(q)
+            (q / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            exc = q / ".git" / "info" / "exclude"
+            exc_before = exc.read_bytes()
+            rc_q, rq = run_script("bootstrap.py", str(q), "--summary", "lf-oss")
+            self.assertEqual(rc_q, 0, rq)
+            self.assertNotIn(b"\r", exc.read_bytes()[len(exc_before):])
+            self.assertIn(b"/docs/internal/\n", exc.read_bytes())
+
+            # Existing CRLF .gitignore: user lines kept byte-for-byte, appended part is LF
+            r = Path(td) / "CrlfExisting"
+            r.mkdir()
+            init_git(r)
+            user = b"# my rules\r\nsecret.txt\r\n\r\n*.bak\r\n"
+            (r / ".gitignore").write_bytes(user)
+            rc_r, rr = run_script("bootstrap.py", str(r), "--summary", "crlf-existing")
+            self.assertEqual(rc_r, 0, rr)
+            data = (r / ".gitignore").read_bytes()
+            self.assertTrue(data.startswith(user))
+            self.assertNotIn(b"\r", data[len(user):])
+            self.assertIn(b"\n.worktrees/\n", data)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

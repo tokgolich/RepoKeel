@@ -149,7 +149,9 @@ def append_unique_lines(root: Path, path: Path, snippet: str, dry_run: bool, act
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     prefix = "\n" if (existing_lines and existing_lines[-1].strip() != "") else ""
-    with path.open("a", encoding="utf-8") as f:
+    # Always LF (no Windows text-mode CRLF translation): ignore files are shared across platforms, and blank
+    # CRLF lines make `git check-ignore` report false matches for 'dir/' paths. Existing lines are never rewritten.
+    with path.open("a", encoding="utf-8", newline="\n") as f:
         f.write(prefix + "\n".join(to_add).rstrip() + "\n")
 
 

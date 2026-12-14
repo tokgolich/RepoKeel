@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- **Ignore files always use LF (`scripts/bootstrap.py`)**: `.gitignore` and `.git/info/exclude` are appended with `newline="\n"`, so Windows no longer writes CRLF; existing user lines (including CRLF ones) are kept byte-for-byte. Added regression scenario 42 (42 total).
+
 ## v2.2.3 (2026-12-14)
 - **Windows CRLF false positive in `tracked` mode (`scripts/bootstrap.py`)**: stale-rule detection now probes a file inside `handoff/` / `tasks/` instead of the directory path with a trailing slash, which made `git check-ignore -v` report blank CRLF `.gitignore` lines as matching rules on Windows. Added regression scenario 41 (41 total).
 
