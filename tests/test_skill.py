@@ -2040,5 +2040,20 @@ class TestRepoKeel(unittest.TestCase):
             self.assertEqual([f["path"] for f in rs["version_files"]], ["SKILL.md", "scripts/detect.py"])
             self.assertEqual({f["found"] for f in rs["version_files"]}, {SKILL_VERSION})
 
+    def test_61_release_intent_and_checklist(self) -> None:
+        skill = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+        row = next((l for l in skill.splitlines() if l.startswith("| `release` |")), "")
+        self.assertTrue(row, "SKILL.md intent table lacks a release row")
+        self.assertIn("references/release.md", row)
+        self.assertIn("release.py check", row)
+        self.assertIn("用户确认", row)
+        checklist = (SKILL_DIR / "references" / "release.md").read_text(encoding="utf-8")
+        for needle in ("SemVer", "release.json", "CHANGELOG", "MIGRATIONS", "release.py check", "全量测试",
+                       "merge --ff-only", "git tag -a", "向用户确认", "CI", "gh release create", "回滚", "--force"):
+            self.assertIn(needle, checklist, needle)
+        # Generic: the checklist never hard-codes RepoKeel's own version files
+        self.assertNotIn("detect.py", checklist)
+        self.assertNotIn("SKILL.md", checklist)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
