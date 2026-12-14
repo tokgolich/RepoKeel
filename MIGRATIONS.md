@@ -4,6 +4,17 @@
 
 ---
 
+## v2.4.1（Skill 增量，不改框架版本号 `2026-12-13`：侦察识别纯标准库 Python 项目）
+
+### 新增机制
+- `detect.py` 无依赖清单时也能凭 `.py` 源文件（两级目录、总计 2000 项内）或 `setup.py` / `setup.cfg` / `Pipfile` 识别 Python 并推荐 Profile A；测试命令按 pytest 线索给 `pytest`，否则 `tests/` 下有 `test_*.py` 时给 `python3 -m unittest discover -s tests`，都没有不给。
+
+### 增量升级检查项
+- [ ] 无需改动已有项目；升级不会改写 `AGENTS.md`。之前初始化时技术栈为「待选型」或常用命令为「待补充」的纯标准库 Python 项目，可重跑 `detect.py` 参考结果，手动补 `AGENTS.md`。
+- [ ] 有依赖清单但无 pytest 线索的项目，新初始化时不再默认写入 `pytest`。
+
+---
+
 ## v2.4.0（Skill 增量，不改框架版本号 `2026-12-13`：防护边界与审查收口）
 
 ### 新增机制

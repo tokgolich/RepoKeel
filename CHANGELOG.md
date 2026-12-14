@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.4.1 (2026-12-14)
+
+- **`detect.py` recognises Python projects without a dependency manifest**:
+  - `setup.py`, `setup.cfg` and `Pipfile` now count as Python manifests and signal Profile A; `setup.py` is matched by name only, never read.
+  - Standard-library projects are detected from `.py` files found by one bounded breadth-first scan: at most two directory levels and 2,000 entries in total, never following symbolic links, skipping `venv`, `node_modules`, `site-packages`, `__pycache__` and hidden directories, and skipping unreadable subdirectories. Profile A then cites `python_sources`.
+  - Test command: `pytest` when there is a pytest clue (`pytest.ini`, `conftest.py`, a `[pytest]` section in `tox.ini`, or `pytest` in a manifest), otherwise `python3 -m unittest discover -s tests` when `tests/` directly holds `test_*.py`, otherwise none. Projects with a manifest but no pytest clue no longer get `pytest` by default. Manifests are read line by line, at most 256 KiB each; Profile B / D dependency matching still uses the first 8,192 characters.
+  - Known limitations: Python code only three or more levels deep, or beyond the scan budget, is not detected; the rest of the detector still lists the root directory without a cap, follows links for `src`-style directories and `AGENTS.md`, and fails when the root itself is unreadable.
+  - Implemented by Codex through `dispatch.py work` on task card T001 and accepted after two `dispatch.py review --card` rounds. Added regression scenario 73 (73 total).
+
 ## v2.4.0 (2026-12-14)
 
 - **Guard boundaries and review convergence**:
