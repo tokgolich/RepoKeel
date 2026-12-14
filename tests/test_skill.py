@@ -2051,6 +2051,15 @@ class TestRepoKeel(unittest.TestCase):
         for needle in ("SemVer", "release.json", "CHANGELOG", "MIGRATIONS", "release.py check", "全量测试",
                        "merge --ff-only", "git tag -a", "向用户确认", "CI", "gh release create", "回滚", "--force"):
             self.assertIn(needle, checklist, needle)
+        # CI gate comes first: CI on the release commit -> fast-forward merge -> tag (never tag before CI)
+        i_ci, i_merge, i_tag = (checklist.index(x) for x in ("## 5. 先让 CI 验证发版提交", "## 6. 合并到主分支", "## 7. 打标签并推送"))
+        self.assertLess(i_ci, i_merge)
+        self.assertLess(i_merge, i_tag)
+        self.assertIn("gh pr create", checklist[i_ci:i_merge])
+        self.assertIn("同一个 SHA", checklist[i_merge:i_tag])
+        # Pre-releases are never marked latest
+        self.assertIn("--prerelease", checklist)
+        self.assertIn("不加 `--latest`", checklist)
         # Generic: the checklist never hard-codes RepoKeel's own version files
         self.assertNotIn("detect.py", checklist)
         self.assertNotIn("SKILL.md", checklist)
@@ -2125,6 +2134,88 @@ class TestRepoKeel(unittest.TestCase):
             self.assertIn(case["intent"], rows, case)
             for kw in case["keywords"]:
                 self.assertIn(kw, rows[case["intent"]], (case["utterance"], kw))
+
+    def test_64_release_check_hardening(self) -> None:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        import importlib
+        rel = importlib.import_module("release")
+        # M1: SemVer digits are ASCII only
+        for bad in ("1\uff12.0.0", "1.0.0-1\u0663", "1.0.0-rc.\u0661"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                rel.normalize_version(bad)
+        # H4: real heading lines only, outside fenced code, brackets balanced
+        good = "# C\n\n## [2.3.0] - 2026-12-14\n"
+        self.assertTrue(rel.changelog_has_heading(good, "2.3.0"))
+        self.assertTrue(rel.changelog_has_heading("## v2.3.0 (2026-12-14)\n", "2.3.0"))
+        for bad in ("## Unreleased\n```md\n## v2.3.0\n```\n", "## Unreleased\n~~~\n## 2.3.0\n~~~\n",
+                    "##\n2.3.0\n", "## [2.3.0\n", "## 2.3.0]\n", "## v2.3.0.1\n", "### v2.3.0\n"):
+            self.assertFalse(rel.changelog_has_heading(bad, "2.3.0"), repr(bad))
+        # M2: TOML array tables and multi-line strings are not the project version (also on 3.10 fallback)
+        toml = ('[project]\nname = "x"\ndescription = """\nversion = "2.2.0"\n"""\nversion = "2.3.0"\n'
+                '[[project.authors]]\nversion = "9.9.9"\n')
+        self.assertEqual(rel.toml_section_version(toml, ("project",)), ["2.3.0"])
+        real_import = __builtins__["__import__"] if isinstance(__builtins__, dict) else __builtins__.__import__
+        import builtins
+
+        def no_tomllib(name, *a, **k):
+            if name == "tomllib":
+                raise ModuleNotFoundError(name)
+            return real_import(name, *a, **k)
+
+        builtins.__import__ = no_tomllib
+        try:
+            self.assertEqual(rel.toml_section_version(toml, ("project",)), ["2.3.0"])
+        finally:
+            builtins.__import__ = real_import
+
+        with tempfile.TemporaryDirectory() as td:
+            p = self._release_repo(td)
+            # H1: a stat-dirty index (content unchanged, mtime changed) is never rewritten by the check
+            os.utime(p / "lib.py", (1_000_000_000, 1_000_000_000))
+            idx = (p / ".git" / "index").read_bytes()
+            rc, res = run_script("release.py", "check", str(p), "2.3.0")
+            self.assertEqual(rc, 0, res)
+            self.assertEqual((p / ".git" / "index").read_bytes(), idx)
+
+            # H3: untracked files count even when status.showUntrackedFiles=no
+            subprocess.run(["git", "config", "status.showUntrackedFiles", "no"], cwd=str(p), check=True)
+            (p / "forgotten.py").write_text("x = 1\n", encoding="utf-8")
+            rc_u, ru = run_script("release.py", "check", str(p), "2.3.0")
+            self.assertEqual(rc_u, 1, ru)
+            self.assertTrue(any("Working tree is not clean" in e and "forgotten.py" in e for e in ru["errors"]), ru)
+            (p / "forgotten.py").unlink()
+
+            # H2: version files must be committed (ignored/private files refused) and captures never echoed
+            (p / "local-notes.md").write_text("token = 'SECRET-VALUE-123'\n", encoding="utf-8")
+            (p / "release.json").write_text(json.dumps({"version_files": [
+                {"path": "local-notes.md", "pattern": "^token = '(?P<version>[^']+)'"}]}), encoding="utf-8")
+            subprocess.run(["git", "commit", "-qam", "cfg"], cwd=str(p), check=True)
+            rc_s, rs = run_script("release.py", "check", str(p), "2.3.0")
+            self.assertEqual(rc_s, 1, rs)
+            self.assertNotIn("SECRET-VALUE-123", json.dumps(rs, ensure_ascii=False))
+            self.assertTrue(any("not tracked by git" in e for e in rs["errors"]), rs)
+            self.assertTrue(any("not SemVer" in e for e in rs["errors"]), rs)
+            # release.json itself may not point outside the repository
+            outside = Path(td) / "outside.json"
+            outside.write_text(json.dumps({"version_files": [{"path": "lib.py", "pattern": "(?P<version>.+)"}]}), encoding="utf-8")
+            (p / "release.json").unlink()
+            if probe_symlink():
+                os.symlink(outside, p / "release.json")
+                rc_l, rl = run_script("release.py", "check", str(p), "2.3.0")
+                self.assertEqual(rc_l, 1, rl)
+                self.assertTrue(any("regular file inside the repository" in e for e in rl["errors"]), rl)
+                (p / "release.json").unlink()
+
+            # M3: optional group not matched, missing directory -> JSON errors, never a traceback
+            (p / "release.json").write_text(json.dumps({"version_files": [
+                {"path": "lib.py", "pattern": "^VERSION = (?:\"(?P<version>[^\"]+)\"|other)"},
+                {"path": "lib.py", "pattern": "^(?:nothing(?P<version>x))?VERSION"}]}), encoding="utf-8")
+            rc_o, ro = run_script("release.py", "check", str(p), "2.3.0")
+            self.assertIn("errors", ro, ro)
+            self.assertTrue(any("lib.py: no version found" in e for e in ro["errors"]), ro)
+            rc_m, rm = run_script("release.py", "check", str(Path(td) / "nope"), "2.3.0")
+            self.assertEqual(rc_m, 1, rm)
+            self.assertIn("not found", rm["error"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

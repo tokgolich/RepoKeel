@@ -17,22 +17,25 @@
 ## 3. 跑测试与校验
 - 全量测试通过；用 RepoKeel 的项目再跑 `validate.py <dir> --strict`。
 
-## 4. 提交并做前置检查
+## 4. 提交并做前置检查（本地）
 - 提交：`chore: release vX.Y.Z`（Conventional Commits）。
 - 运行 `python3 <skill>/scripts/release.py check "<dir>" X.Y.Z`，必须 `ok: true`。它只读，检查版本号一致、CHANGELOG 有对应小节、标签不存在、工作区干净；先提交再检查，能顺带确认发版提交没有漏文件。
 
-## 5. 合并、打标签、推送（先向用户确认）
-- 合并到主分支，优先快进（`git merge --ff-only`）；不能快进时说明原因再决定。
-- 打附注标签：`git tag -a vX.Y.Z -m "<项目> vX.Y.Z"`。
-- 推送主分支与标签：`git push origin <主分支> vX.Y.Z`。**严禁 `--force`。**
+## 5. 先让 CI 验证发版提交（合并前）
+- **CI 全绿才能合并或发版**：先把发版分支推送到远端（向用户确认后），并向主分支开 PR（`gh pr create --base <主分支>`），等 CI 在**这个发版提交**上全部通过。
+- CI 红了：修复后回到第 3 步；**不合并、不打标签**。
+- 项目没有可在合并前触发的 CI 时，向用户说明，经用户明确同意后才可在合并后补验，且第 7 步打标签前必须等主分支 CI 全绿。
 
-## 6. 等 CI 全绿
-- 所有平台 / 版本的 CI 任务通过才算发版成功；看日志确认测试数量与跳过项符合预期。
-- CI 红了：先修复（走第 8 步的修订版流程），**不建 Release**。
+## 6. 合并到主分支（先向用户确认）
+- 只用快进合并（`git merge --ff-only <发版分支>`），保证主分支提交与 CI 验证过的提交是同一个 SHA；不能快进说明主分支已有新提交，回到第 3 步重新验证。
+- 推送主分支：`git push origin <主分支>`。**严禁 `--force`。**
 
-## 7. 建 Release 与清理（用户同意后）
-- 建 Release，说明取自 CHANGELOG 对应小节：`gh release create vX.Y.Z --verify-tag --latest --title "<项目> vX.Y.Z" --notes-file <小节内容>`。
-- 删除已合并的本地分支（`git branch -d`）；远端分支删除须单独确认。
+## 7. 打标签并推送（先向用户确认）
+- 确认主分支 CI 在同一 SHA 上全绿后再打附注标签：`git tag -a vX.Y.Z -m "<项目> vX.Y.Z"`，推送：`git push origin vX.Y.Z`。
+- 建 Release，说明取自 CHANGELOG 对应小节：
+  - 正式版：`gh release create vX.Y.Z --verify-tag --latest --title "<项目> vX.Y.Z" --notes-file <小节内容>`；
+  - 预发布（`X.Y.Z-rc.N` 等带 `-` 的版本）：用 `--prerelease`，**不加 `--latest`**。
+- 用户同意后删除已合并的本地分支（`git branch -d`）；远端分支、PR 关闭须单独确认。
 - 刷新 `HANDOFF.md` 当前阶段，交接日志记录版本、提交、标签与 CI 结果。
 
 ## 8. 回滚

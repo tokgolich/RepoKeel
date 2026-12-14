@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -33,10 +34,11 @@ from _common import ensure_utf8_stdio  # noqa: E402
 
 CONFIG_NAME = "release.json"
 DEFAULT_CHANGELOG = "CHANGELOG.md"
+# ASCII digits only ([0-9], never \d: '1２.0.0' must be rejected)
 SEMVER_RE = re.compile(
-    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
-    r"(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?"
-    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\Z"
 )
 
 
@@ -64,20 +66,58 @@ def inside_repo(root: Path, rel: str) -> Path:
 
 
 def toml_section_version(text: str, sections: tuple[str, ...]) -> list[str]:
-    """`version = "x"` lines inside the given [sections] of a simple TOML file."""
-    found: list[str] = []
+    """`version` of the first matching [section] of a TOML file.
+
+    Uses tomllib (Python 3.11+). On 3.10 a conservative line parser is used: it tracks [table] and
+    [[array-of-tables]] headers (array tables never match) and skips multi-line strings, so versions
+    inside descriptions or other tables are not picked up.
+    """
+    try:
+        import tomllib  # type: ignore[import-not-found]
+    except ModuleNotFoundError:
+        tomllib = None
+    if tomllib is not None:
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as exc:
+            raise ValueError(f"invalid TOML: {exc}") from exc
+        for sec in sections:
+            node = data
+            for part in sec.split("."):
+                node = node.get(part) if isinstance(node, dict) else None
+            if isinstance(node, dict) and "version" in node:
+                v = node["version"]
+                return [v] if isinstance(v, str) else []
+        return []
+    found: dict[str, list[str]] = {}
     current = ""
+    in_multiline: str | None = None
     for line in text.split("\n"):
+        if in_multiline:
+            if in_multiline in line:
+                in_multiline = None
+            continue
         s = line.strip()
+        if s.startswith("[["):
+            current = ""  # array of tables: never a package/project table
+            continue
         m_sec = re.match(r"^\[([^\[\]]+)\]\s*(?:#.*)?$", s)
         if m_sec:
             current = m_sec.group(1).strip()
             continue
+        for q in ('"""', "'''"):
+            if q in s and s.count(q) == 1:
+                in_multiline = q
+        if in_multiline:
+            continue
         if current in sections:
             m = re.match(r"""^version\s*=\s*["']([^"']+)["']\s*(?:#.*)?$""", s)
             if m:
-                found.append(m.group(1))
-    return found
+                found.setdefault(current, []).append(m.group(1))
+    for sec in sections:
+        if sec in found:
+            return found[sec]
+    return []
 
 
 def detect_locations(root: Path) -> list[dict]:
@@ -103,7 +143,10 @@ def extract_versions(root: Path, loc: dict) -> list[str]:
     if kind == "cargo":
         return toml_section_version(text, ("package",))
     if kind == "package.json":
-        data = json.loads(text)
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{loc['path']}: invalid JSON: {exc}") from exc
         v = data.get("version") if isinstance(data, dict) else None
         return [v] if isinstance(v, str) else []
     try:
@@ -112,13 +155,13 @@ def extract_versions(root: Path, loc: dict) -> list[str]:
         raise ValueError(f"{loc['path']}: invalid pattern: {exc}") from exc
     if "version" not in rx.groupindex:
         raise ValueError(f"{loc['path']}: pattern must contain a named group (?P<version>...)")
-    return [m.group("version") for m in rx.finditer(text)]
+    return [m.group("version") for m in rx.finditer(text) if m.group("version") is not None]
 
 
 def load_config(root: Path) -> tuple[list[dict], str, list[str]]:
     """(version locations, changelog path, config errors)."""
     cfg_path = root / CONFIG_NAME
-    if not cfg_path.is_file():
+    if not (cfg_path.exists() or cfg_path.is_symlink()):
         locs = detect_locations(root)
         if not locs:
             return [], DEFAULT_CHANGELOG, [
@@ -126,10 +169,14 @@ def load_config(root: Path) -> tuple[list[dict], str, list[str]]:
                 "(pyproject.toml / package.json / Cargo.toml are detected automatically)"
             ]
         return locs, DEFAULT_CHANGELOG, []
+    if not cfg_path.resolve().is_relative_to(root) or not cfg_path.is_file():
+        return [], DEFAULT_CHANGELOG, [f"{CONFIG_NAME} must be a regular file inside the repository"]
     try:
         cfg = json.loads(read_text(cfg_path))
     except json.JSONDecodeError as exc:
         return [], DEFAULT_CHANGELOG, [f"{CONFIG_NAME} is not valid JSON: {exc}"]
+    except OSError as exc:
+        return [], DEFAULT_CHANGELOG, [f"{CONFIG_NAME} cannot be read: {exc.strerror or exc}"]
     if not isinstance(cfg, dict):
         return [], DEFAULT_CHANGELOG, [f"{CONFIG_NAME} must be a JSON object"]
     changelog = cfg.get("changelog", DEFAULT_CHANGELOG)
@@ -151,53 +198,101 @@ def load_config(root: Path) -> tuple[list[dict], str, list[str]]:
 
 
 def git(root: Path, *args: str) -> subprocess.CompletedProcess:
+    """Run a git query that never writes: --no-optional-locks stops `git status` from refreshing the index."""
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
     return subprocess.run(
-        ["git", *args], cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace"
+        ["git", "--no-optional-locks", *args],
+        cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
     )
+
+
+def changelog_has_heading(text: str, version: str) -> bool:
+    """A real '## v<version>' / '## <version>' / '## [<version>]' heading line, outside fenced code blocks."""
+    heading = re.compile(rf"^##[ \t]+(?:\[v?{re.escape(version)}\]|v?{re.escape(version)})(?:[ \t].*)?$")
+    fence: str | None = None
+    for line in text.split("\n"):
+        m_f = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if m_f:
+            mark = m_f.group(1)
+            if fence is None:
+                fence = mark[0] * len(mark)
+                continue
+            if mark[0] == fence[0] and len(mark) >= len(fence):
+                fence = None
+            continue
+        if fence is None and heading.match(line):
+            return True
+    return False
+
+
+def tracked_paths(root: Path, rels: list[str]) -> set[str] | None:
+    """Which of rels are tracked by git (None when git cannot answer)."""
+    if not rels:
+        return set()
+    r = git(root, "-c", "core.quotePath=false", "ls-files", "-z", "--", *(f":(literal){x}" for x in rels))
+    if r.returncode != 0:
+        return None
+    return {x for x in r.stdout.split("\0") if x}
 
 
 def check(root: Path, raw_version: str) -> dict:
     version = normalize_version(raw_version)  # invalid SemVer stops here (ValueError)
+    if not root.is_dir():
+        raise ValueError(f"Repository directory not found: {root}")
     tag = f"v{version}"
     errors: list[str] = []
     files_report: list[dict] = []
+    is_git = git(root, "rev-parse", "--is-inside-work-tree").returncode == 0
 
-    # 1. Version locations
+    # 1. Version locations: must be committed files (never ignored or private files), values must be SemVer
     locs, changelog, cfg_errors = load_config(root)
     errors.extend(cfg_errors)
+    tracked = tracked_paths(root, [Path(l["path"]).as_posix() for l in locs]) if is_git else set()
     for loc in locs:
+        rel = Path(loc["path"]).as_posix()
         try:
             found = extract_versions(root, loc)
         except (OSError, ValueError) as exc:
-            errors.append(str(exc))
+            msg = str(exc) if isinstance(exc, ValueError) else f"{loc['path']}: cannot be read ({exc.strerror or exc})"
+            errors.append(msg)
             files_report.append({"path": loc["path"], "found": None})
             continue
-        files_report.append({"path": loc["path"], "found": found[0] if len(set(found)) == 1 else found})
+        if is_git and tracked is not None and rel not in tracked:
+            errors.append(f"{loc['path']}: not tracked by git (version files must be committed)")
+        valid = [v for v in found if SEMVER_RE.match(v.removeprefix("v"))]
+        invalid = len(found) - len(valid)
+        values = sorted({v.removeprefix("v") for v in valid})
+        files_report.append({"path": loc["path"], "found": values[0] if len(values) == 1 else (values or None)})
+        if invalid:
+            # Never echo a non-version capture: it may come from a file that should stay private
+            errors.append(f"{loc['path']}: {invalid} captured value(s) are not SemVer versions")
         if not found:
             errors.append(f"{loc['path']}: no version found")
-        elif set(found) != {version}:
-            shown = ", ".join(sorted(set(found)))
-            errors.append(f"{loc['path']}: version is {shown}, expected {version}")
+        elif values and set(values) != {version}:
+            errors.append(f"{loc['path']}: version is {', '.join(values)}, expected {version}")
 
     # 2. Changelog heading
     try:
         cl_path = inside_repo(root, changelog)
-        heading = re.compile(rf"^##\s+\[?v?{re.escape(version)}\]?(?=\s|$)", re.M)
         if not cl_path.is_file():
             errors.append(f"{changelog}: file not found")
-        elif not heading.search(read_text(cl_path)):
+        elif not changelog_has_heading(read_text(cl_path), version):
             errors.append(f"{changelog}: no '## v{version}' section (an 'Unreleased' heading does not count)")
     except ValueError as exc:
         errors.append(str(exc))
+    except OSError as exc:
+        errors.append(f"{changelog}: cannot be read ({exc.strerror or exc})")
 
-    # 3. Tags and 4. working tree
-    if git(root, "rev-parse", "--is-inside-work-tree").returncode != 0:
+    # 3. Tags and 4. working tree (untracked files always count, whatever status.showUntrackedFiles says)
+    if not is_git:
         errors.append("Not a git repository: cannot check tags or the working tree")
     else:
+        if tracked is None:
+            errors.append("git ls-files failed: cannot verify that version files are committed")
         for t in (tag, version):
             if git(root, "rev-parse", "-q", "--verify", f"refs/tags/{t}").returncode == 0:
                 errors.append(f"Tag {t} already exists")
-        st = git(root, "status", "--porcelain")
+        st = git(root, "status", "--porcelain", "--untracked-files=normal")
         if st.returncode != 0:
             errors.append(f"git status failed: {st.stderr.strip()}")
         elif st.stdout.strip():
@@ -226,7 +321,7 @@ def main() -> int:
     root = Path(args.repo).resolve()
     try:
         result = check(root, args.version)
-    except ValueError as exc:
+    except Exception as exc:  # always answer in JSON, never with a traceback
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=2))

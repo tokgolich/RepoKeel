@@ -8,7 +8,8 @@
   - `templates/REVIEW.md`: seven review dimensions (design, correctness, complexity, tests, naming and comments, docs, security) and a required test-effectiveness verdict: would the new tests fail on the code before the fix?
   - Profile A §12: every change ships with tests, fix tests must fail on the old code, assertions check the concrete reason, flaky tests are fixed or quarantined (never rerun until green), CI must be green to merge or release, plus dependency and secret scanning advice. New Profile A projects get the rule in `AGENTS.md`.
   - `samples/`: golden cases for the dispatch briefs and the intent table (Profile D), compared by the regression suite.
-  - Added regression scenarios 59–63 (63 total).
+  - Hardening from an independent read-only review: `release.py` runs git with `--no-optional-locks` (a status check can no longer rewrite `.git/index`), always counts untracked files whatever `status.showUntrackedFiles` says, accepts only committed version files and never echoes a non-version capture, keeps `release.json` inside the repository, recognises CHANGELOG headings only on real heading lines outside fenced code, accepts ASCII digits only, parses TOML with `tomllib` (with a safer fallback on Python 3.10), and always answers in JSON. The checklist now requires CI to pass on the release commit (via a PR) before the fast-forward merge and before tagging, and pre-releases use `--prerelease` instead of `--latest`.
+  - Added regression scenarios 59–64 (64 total); each new test fails on the code before the change.
 
 ## v2.2.5 (2026-12-14)
 - **Spec-driven development workflow (P0 engineering practices)**:
