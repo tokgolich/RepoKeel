@@ -2726,11 +2726,19 @@ class TestRepoKeel(unittest.TestCase):
             self.assertFalse(res_t["ok"])
             self.assertEqual(res_t["errors"], ["Cannot list tags (git failed)"])
             self.assertEqual(res_t["checked"], ["version_files", "changelog", "worktree"])
-            # Real git: a tag whose name is too long for a loose ref file, kept in packed-refs, is still found
-            # (a name lookup exits 1 here, exactly as for a missing tag)
-            long_v = "2.3.0-" + "a" * 249
+            # Real git from here on: not a partial clone, so the host's git version does not matter
+            subprocess.run(["git", "config", "--unset", "remote.origin.promisor"], cwd=str(p), check=True)
             head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(p), check=True, capture_output=True,
                                   text=True).stdout.strip()
+            # A legal tag containing U+2028 is one tag, not "v2.3.0" plus a second line
+            with open(p / ".git" / "packed-refs", "a", encoding="utf-8", newline="\n") as fh:
+                fh.write(f"{head} refs/tags/v2.3.0\u2028x\n")
+            res_u = rel.check(p.resolve(), "2.3.0")
+            self.assertIn("tag", res_u["checked"])
+            self.assertFalse(any(e.startswith("Tag ") for e in res_u["errors"]), res_u["errors"])
+            # A tag whose name is too long for a loose ref file, kept in packed-refs, is still found
+            # (a name lookup exits 1 here, exactly as for a missing tag)
+            long_v = "2.3.0-" + "a" * 249
             with open(p / ".git" / "packed-refs", "a", encoding="utf-8", newline="\n") as fh:
                 fh.write(f"{head} refs/tags/v{long_v}\n")
             res_l = rel.check(p.resolve(), long_v)

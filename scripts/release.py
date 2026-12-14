@@ -409,7 +409,7 @@ def check(root: Path, raw_version: str) -> dict:
         if tags.returncode != 0:
             errors.append("Cannot list tags (git failed)")
         else:
-            existing = set(tags.stdout.splitlines())
+            existing = set(tags.stdout.split("\n"))  # git separates with LF only; str.splitlines() also splits on U+2028 etc.
             for t in (tag, version):
                 if f"refs/tags/{t}" in existing:
                     errors.append(f"Tag {t} already exists")
