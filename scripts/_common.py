@@ -60,6 +60,20 @@ def assert_safe_write_path(root: Path, target: Path, allow_git_dir: Path | None 
         cur = cur.parent
 
 
+def main_worktree_root(repo: Path) -> Path | None:
+    """The main checkout of this repository (first entry of `git worktree list`), or None."""
+    r = subprocess.run(
+        ["git", "worktree", "list", "--porcelain"],
+        cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if r.returncode != 0:
+        return None
+    for line in r.stdout.splitlines():
+        if line.startswith("worktree "):
+            return Path(line[len("worktree "):]).resolve()  # keep the path verbatim: trailing spaces are legal
+    return None
+
+
 def infer_coord_ref(repo: Path) -> str | None:
     r = subprocess.run(
         ["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],

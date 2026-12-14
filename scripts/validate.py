@@ -37,6 +37,7 @@ from _common import (  # noqa: E402
     git_tracked_under,
     infer_coord_ref,
     load_spec_bundle,
+    main_worktree_root,
     parse_agents_header,
     parse_card_field,
     split_card,
@@ -198,7 +199,26 @@ def check_merged_worktrees(root: Path, done_task_ids: set[str]) -> list[str]:
     return leftovers
 
 
+def governance_root(target: Path) -> Path:
+    """Use the main checkout only when a linked worktree lacks local governance."""
+    if (target / "AGENTS.md").exists():
+        return target
+    r = subprocess.run(
+        ["git", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
+        cwd=target, capture_output=True,
+    )
+    dirs = r.stdout.splitlines()
+    if r.returncode != 0 or len(dirs) != 2 or dirs[0] == dirs[1]:
+        return target
+    main_root = main_worktree_root(target)
+    if main_root is not None and (main_root / "AGENTS.md").is_file():
+        return main_root
+    return target
+
+
 def validate_workspace(root: Path, strict: bool = False, since_ref: str = "") -> dict:
+    target_dir = root
+    root = governance_root(target_dir)
     errors: list[str] = []
     warnings: list[str] = []
     checks: dict[str, object] = {}
@@ -417,14 +437,18 @@ def validate_workspace(root: Path, strict: bool = False, since_ref: str = "") ->
         msg = f"HANDOFF.md recent log index has {idx_count} entries (limit <= 10; archive older logs)"
         (errors if strict else warnings).append(msg)
 
-    return {
+    result = {
         "ok": len(errors) == 0,
         "strict": strict,
-        "target_dir": str(root),
+        "target_dir": str(target_dir),
         "checks": checks,
         "warnings": warnings,
         "errors": errors,
     }
+    if root != target_dir:
+        result["governance_root"] = str(root)
+        result["note"] = "治理文件只在主工作区，已对主工作区校验"
+    return result
 
 
 def main() -> int:

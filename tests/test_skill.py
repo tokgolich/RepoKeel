@@ -3200,6 +3200,72 @@ class TestRepoKeel(unittest.TestCase):
                                 card = task.cmd_new(args)
                                 self.assertIn(f"  - {scope}\n", (root / card["card"]).read_text(encoding="utf-8"))
 
+    def test_75b_main_worktree_root_keeps_path_verbatim(self) -> None:
+        # T003 review M1: a main checkout whose name ends in a space must not resolve to its neighbour
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        import _common
+        from unittest import mock
+        fake = subprocess.CompletedProcess([], 0, stdout="worktree /tmp/repo \nHEAD 0\n\nworktree /tmp/repo/.worktrees/T1\n", stderr="")
+        with mock.patch.object(_common.subprocess, "run", return_value=fake):
+            self.assertEqual(_common.main_worktree_root(Path(".")), Path("/tmp/repo ").resolve())
+
+    def test_75_validate_worktree_governance(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve() / "public repo"
+            root.mkdir()
+            init_git(root)
+            (root / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            subprocess.run(["git", "add", "LICENSE"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+            rc, setup = run_script("bootstrap.py", str(root), "--oss-mode", "exclude")
+            self.assertEqual(rc, 0, setup)
+            wt = root / ".worktrees" / "T003"
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "agent/codex/T003", str(wt)], cwd=root, check=True)
+
+            # AC-4: the main checkout and an ordinary non-Git directory keep their original output.
+            rc, main = run_script("validate.py", str(root), "--strict")
+            self.assertEqual(rc, 0, main)
+            self.assertEqual(main["checks"]["oss_mode"], "exclude")
+            rc, plain = run_script("validate.py", td, "--strict")
+            self.assertEqual(rc, 1, plain)
+            self.assertFalse(plain["checks"]["is_git"])
+            self.assertIn("Missing AGENTS.md", plain["errors"])
+            for result in (main, plain):
+                self.assertNotIn("governance_root", result)
+                self.assertNotIn("note", result)
+
+            # AC-3: all checks use the main checkout, while target_dir still identifies the worktree.
+            self.assertFalse((wt / "AGENTS.md").exists())
+            rc, result = run_script("validate.py", str(wt), "--strict")
+            self.assertEqual(rc, 0, result)
+            self.assertEqual(result, {
+                **main, "target_dir": str(wt), "governance_root": str(root),
+                "note": "治理文件只在主工作区，已对主工作区校验",
+            })
+            self.assertFalse((wt / "AGENTS.md").exists())
+
+            # AC-3: a real governance failure in the main checkout must still fail strict validation.
+            (root / "tmp").rmdir()
+            rc, result = run_script("validate.py", str(wt), "--strict")
+            self.assertEqual(rc, 1, result)
+            self.assertEqual(result["governance_root"], str(root))
+            self.assertEqual(result["errors"], ["Missing required path: tmp"])
+
+            # AC-3: use local checks if the worktree has its own entry or neither checkout has one.
+            (wt / "AGENTS.md").write_text("# Local\n", encoding="utf-8")
+            rc, result = run_script("validate.py", str(wt), "--strict")
+            self.assertEqual(rc, 1, result)
+            self.assertEqual(result["checks"]["agents_lines"], 1)
+            self.assertNotIn("governance_root", result)
+            self.assertNotIn("note", result)
+            (wt / "AGENTS.md").unlink()
+            (root / "AGENTS.md").unlink()
+            rc, result = run_script("validate.py", str(wt), "--strict")
+            self.assertEqual(rc, 1, result)
+            self.assertIn("Missing AGENTS.md", result["errors"])
+            self.assertNotIn("governance_root", result)
+            self.assertNotIn("note", result)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
