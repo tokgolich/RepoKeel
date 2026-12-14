@@ -2298,7 +2298,7 @@ class TestRepoKeel(unittest.TestCase):
             rc_u, ru = run_script("release.py", "check", str(p), "2.3.0")
             self.assertEqual(rc_u, 1, ru)
             self.assertNotIn("7.7.7", json.dumps(ru, ensure_ascii=False))
-            self.assertIn("local-notes.md: not committed in HEAD (version files must be committed; staged is not enough)", ru["errors"])
+            self.assertIn("local-notes.md: not committed in HEAD (files read by the check must be committed; staged is not enough)", ru["errors"])
             # ... and a committed symlink pointing at an ignored file is refused as well
             if probe_symlink():
                 os.symlink("local-notes.md", p / "ver-link.md")
@@ -2309,7 +2309,7 @@ class TestRepoKeel(unittest.TestCase):
                 rc_l, rl = run_script("release.py", "check", str(p), "2.3.0")
                 self.assertEqual(rc_l, 1, rl)
                 self.assertNotIn("7.7.7", json.dumps(rl, ensure_ascii=False))
-                self.assertIn("ver-link.md: version files must be regular files, not symlinks", rl["errors"])
+                self.assertIn("ver-link.md: must be a regular file, not a symlink", rl["errors"])
 
             # M2: running the check never writes __pycache__ next to the scripts (read-only for this checkout too)
             copy = Path(td) / "skillcopy"
@@ -2360,7 +2360,7 @@ class TestRepoKeel(unittest.TestCase):
             rc_n, rn = run_script("release.py", "check", str(e), "7.7.7")
             self.assertEqual(rc_n, 1, rn)
             self.assertNotIn("7.7.7", json.dumps(rn["version_files"]))
-            self.assertIn("pyproject.toml: cannot verify that it is committed (not a git repository or git failed)", rn["errors"])
+            self.assertIn("pyproject.toml: cannot verify that it is committed (not a git repository root, or git failed)", rn["errors"])
 
             p = self._release_repo(td)
             rc_g, rg = run_script("release.py", "check", str(p), "2.3.0", env_extra={"GIT_DIR": str(Path(td) / "no-such-git")})
@@ -2375,7 +2375,7 @@ class TestRepoKeel(unittest.TestCase):
             subprocess.run(["git", "add", "staged.py"], cwd=str(p), check=True)
             rc_s, rs = run_script("release.py", "check", str(p), "2.3.0")
             self.assertEqual(rc_s, 1, rs)
-            self.assertIn("staged.py: not committed in HEAD (version files must be committed; staged is not enough)", rs["errors"])
+            self.assertIn("staged.py: not committed in HEAD (files read by the check must be committed; staged is not enough)", rs["errors"])
             self.assertEqual(rs["version_files"], [{"path": "staged.py", "found": None}])
 
         # M1: merge and tag are pinned to the CI-verified SHA
@@ -2384,6 +2384,59 @@ class TestRepoKeel(unittest.TestCase):
         self.assertIn("git rev-parse <主分支>` 等于 `$SHA`", checklist)
         self.assertIn('git tag -a vX.Y.Z $SHA -m', checklist)
         self.assertIn("git rev-parse vX.Y.Z^{commit}` 等于 `$SHA`", checklist)
+
+    def test_67_release_check_reads_only_committed_files_from_repo_root(self) -> None:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        import importlib
+        rel = importlib.import_module("release")
+        with tempfile.TemporaryDirectory() as td:
+            p = self._release_repo(td)
+            # H1: a subdirectory is refused (committed paths are looked up from the root), nothing read
+            sub = p / "sub"
+            sub.mkdir()
+            (sub / "lib.py").write_text("VERSION = \"2.3.0\"\n", encoding="utf-8")  # untracked twin of a root file
+            (sub / "CHANGELOG.md").write_text("## v2.3.0\n", encoding="utf-8")
+            (sub / "release.json").write_text(json.dumps({"version_files": [
+                {"path": "lib.py", "pattern": "^VERSION = \"(?P<version>[^\"]+)\""}]}), encoding="utf-8")
+            rc_s, rs = run_script("release.py", "check", str(sub), "2.3.0")
+            self.assertEqual(rc_s, 1, rs)
+            self.assertIn("Run the check on the repository root (git rev-parse --show-toplevel), not a subdirectory", rs["errors"])
+            self.assertEqual(rs["version_files"], [{"path": "lib.py", "found": None}])
+            shutil.rmtree(sub)
+
+            # H3: the changelog goes through the same gate; an ignored file is never read, by any config path
+            (p / "local-notes.md").write_text("## v2.3.0\nVERSION = \"2.3.0\"\n", encoding="utf-8")
+            (p / "release.json").write_text(json.dumps({
+                "version_files": [{"path": "local-notes.md", "pattern": "^VERSION = \"(?P<version>[^\"]+)\""},
+                                  {"path": "./local-notes.md", "pattern": "^VERSION = \"(?P<version>[^\"]+)\""}],
+                "changelog": "local-notes.md"}), encoding="utf-8")
+            subprocess.run(["git", "commit", "-qam", "cfg"], cwd=str(p), check=True)
+            reads: list[str] = []
+            real_read = rel.read_text
+
+            def spy(path):
+                reads.append(Path(path).name)
+                return real_read(path)
+
+            rel.read_text = spy
+            try:
+                res = rel.check(p.resolve(), "2.3.0")
+                old_git_dir = os.environ.get("GIT_DIR")
+                os.environ["GIT_DIR"] = str(Path(td) / "no-such-git")  # git unavailable: still nothing read
+                try:
+                    res_nogit = rel.check(p.resolve(), "2.3.0")
+                finally:
+                    if old_git_dir is None:
+                        os.environ.pop("GIT_DIR", None)
+                    else:
+                        os.environ["GIT_DIR"] = old_git_dir
+            finally:
+                rel.read_text = real_read
+            self.assertNotIn("local-notes.md", reads)
+            self.assertFalse(res["ok"])
+            self.assertIn("local-notes.md: not committed in HEAD (files read by the check must be committed; staged is not enough)",
+                          res["errors"])
+            self.assertFalse(res_nogit["ok"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

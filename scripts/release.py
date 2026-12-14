@@ -244,6 +244,42 @@ def committed_mode(root: Path, rel: str) -> str | None:
     return ""
 
 
+def committed_file_problem(root: Path, rel: str, git_ok: bool) -> str | None:
+    """Why a repository file may NOT be read, or None when git proves it is a regular file committed in HEAD.
+
+    Applied to every file the check reads (version files and the changelog), so no path - including two
+    config entries pointing at the same file - can make the check read an ignored, private or staged file.
+    """
+    try:
+        target = inside_repo(root, rel)
+    except ValueError as exc:
+        return str(exc)
+    lexical = root / rel
+    if lexical.is_symlink() or any(p.is_symlink() for p in lexical.parents if p.is_relative_to(root) and p != root):
+        return f"{rel}: must be a regular file, not a symlink"
+    if not git_ok:
+        return f"{rel}: cannot verify that it is committed (not a git repository root, or git failed)"
+    mode = committed_mode(root, target.relative_to(root).as_posix())
+    if mode is None:
+        return f"{rel}: cannot verify that it is committed (git failed)"
+    if not mode:
+        return f"{rel}: not committed in HEAD (files read by the check must be committed; staged is not enough)"
+    if mode not in ("100644", "100755"):
+        return f"{rel}: must be a regular file, not a symlink"
+    return None
+
+
+def is_repo_root(root: Path) -> bool:
+    """The check must run on the repository root: committed paths are looked up relative to it."""
+    r = git(root, "rev-parse", "--show-toplevel")
+    if r.returncode != 0 or not r.stdout.strip():
+        return False
+    try:
+        return Path(r.stdout.strip()).resolve().samefile(root)
+    except OSError:
+        return False
+
+
 def check(root: Path, raw_version: str) -> dict:
     version = normalize_version(raw_version)  # invalid SemVer stops here (ValueError)
     if not root.is_dir():
@@ -252,38 +288,17 @@ def check(root: Path, raw_version: str) -> dict:
     errors: list[str] = []
     files_report: list[dict] = []
     is_git = git(root, "rev-parse", "--is-inside-work-tree").returncode == 0
+    git_ok = is_git and is_repo_root(root)
+    if is_git and not git_ok:
+        errors.append("Run the check on the repository root (git rev-parse --show-toplevel), not a subdirectory")
 
-    # 1. Version locations: must be committed files (never ignored or private files), values must be SemVer
+    # 1. Version locations: read only committed regular files; values must be SemVer
     locs, changelog, cfg_errors = load_config(root)
     errors.extend(cfg_errors)
     for loc in locs:
-        # Nothing is read from a version file before it is known to be a committed regular file:
-        # symlinks are refused (the committed link could point at an ignored, uncommitted target)
-        try:
-            target = inside_repo(root, loc["path"])
-        except ValueError as exc:
-            errors.append(str(exc))
-            files_report.append({"path": loc["path"], "found": None})
-            continue
-        lexical = root / loc["path"]
-        if lexical.is_symlink() or target != lexical.absolute().resolve(strict=False) or any(
-            p.is_symlink() for p in lexical.parents if p.is_relative_to(root) and p != root
-        ):
-            errors.append(f"{loc['path']}: version files must be regular files, not symlinks")
-            files_report.append({"path": loc["path"], "found": None})
-            continue
-        # Without a working git answer nothing can be proven committed, so nothing is read
-        mode = committed_mode(root, target.relative_to(root).as_posix()) if is_git else None
-        if mode is None:
-            errors.append(f"{loc['path']}: cannot verify that it is committed (not a git repository or git failed)")
-            files_report.append({"path": loc["path"], "found": None})
-            continue
-        if not mode:
-            errors.append(f"{loc['path']}: not committed in HEAD (version files must be committed; staged is not enough)")
-            files_report.append({"path": loc["path"], "found": None})
-            continue
-        if mode not in ("100644", "100755"):
-            errors.append(f"{loc['path']}: version files must be regular files, not symlinks")
+        problem = committed_file_problem(root, loc["path"], git_ok)
+        if problem:
+            errors.append(problem)
             files_report.append({"path": loc["path"], "found": None})
             continue
         try:
@@ -307,17 +322,16 @@ def check(root: Path, raw_version: str) -> dict:
         elif values and set(values) != {version}:
             errors.append(f"{loc['path']}: version is {', '.join(values)}, expected {version}")
 
-    # 2. Changelog heading
-    try:
-        cl_path = inside_repo(root, changelog)
-        if not cl_path.is_file():
-            errors.append(f"{changelog}: file not found")
-        elif not changelog_has_heading(read_text(cl_path), version):
-            errors.append(f"{changelog}: no '## v{version}' section (an 'Unreleased' heading does not count)")
-    except ValueError as exc:
-        errors.append(str(exc))
-    except OSError as exc:
-        errors.append(f"{changelog}: cannot be read ({exc.strerror or exc})")
+    # 2. Changelog heading (same read gate as version files)
+    problem = committed_file_problem(root, changelog, git_ok)
+    if problem:
+        errors.append(problem)
+    else:
+        try:
+            if not changelog_has_heading(read_text(inside_repo(root, changelog)), version):
+                errors.append(f"{changelog}: no '## v{version}' section (an 'Unreleased' heading does not count)")
+        except OSError as exc:
+            errors.append(f"{changelog}: cannot be read ({exc.strerror or exc})")
 
     # 3. Tags and 4. working tree (untracked files always count, whatever status.showUntrackedFiles says)
     if not is_git:
