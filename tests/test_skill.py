@@ -2999,5 +2999,207 @@ class TestRepoKeel(unittest.TestCase):
                 if extra:
                     (root / extra).unlink()
 
+    def test_74_task_new(self) -> None:
+        import socket
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            tasks = root / "tasks"
+
+            def new(*args: str) -> tuple[int, dict]:
+                return run_script("task.py", "new", str(root), *args)
+
+            def snapshot() -> dict[str, bytes]:
+                return {p.name: p.read_bytes() for p in tasks.iterdir()}
+
+            # AC-1: preview creates nothing, then a non-Git project starts at T001.
+            args = ("First Task", "--scope", "lib/")
+            rc, preview = new(*args, "--dry-run")
+            self.assertEqual(rc, 0, preview)
+            self.assertEqual(preview, {"ok": True, "task_id": "T001", "card": "tasks/T001-first-task.md",
+                                       "dry_run": True})
+            self.assertFalse(tasks.exists())
+            rc, first = new(*args)
+            self.assertEqual(rc, 0, first)
+            self.assertEqual(first, {**preview, "dry_run": False})
+            text = (root / first["card"]).read_text(encoding="utf-8")
+            self.assertIn("workspace: outputs/T001/", text)
+            self.assertIn("｜lead｜", text)
+
+            # AC-1: explicit ID, draft spec, multiple scopes/dependencies and template fields.
+            init_git(root)
+            rc, result = run_script("bootstrap.py", str(root), "--tier", "standard")
+            self.assertEqual(rc, 0, result)
+            self._write_card(root, "T004", "done", "", "src/")
+            rc, spec = run_script("spec.py", "new", str(root), "Login")
+            self.assertEqual(rc, 0, spec)
+            ref = spec["spec_ref"]
+            title = r'登录 "API": C:\demo'
+            rc, card = new(title, "--id", "T999", "--slug", "Login", "--agent", "claude",
+                           "--scope", "src/auth/", "--scope", "tests/login.py", "--spec", ref,
+                           "--depends", "T001", "--depends", "T004", "--reviewer", "gemini")
+            self.assertEqual(rc, 0, card)
+            self.assertEqual(card["card"], "tasks/T999-login.md")
+            path = root / card["card"]
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("title: " + json.dumps(title, ensure_ascii=False), text)
+            self.assertIn("status: todo\nwrite_scope:\n  - src/auth/\n  - tests/login.py\n", text)
+            self.assertIn("workspace: agent/claude/T999", text)
+            with self.subTest("AC-1: repeated --depends keeps both groups in order"):
+                self.assertIn("depends_on: [T001, T004]", text)
+            self.assertIn(f"spec: {ref}\n", text)
+            self.assertIn("reviewer: gemini\n", text)
+            self.assertIn("## 背景与目标\n" + title, text)
+            self.assertIn("｜claude｜", text)
+            self.assertNotIn("{{", text)
+
+            # AC-1: claim, validate and dispatch must agree on the generated card.
+            self._fill_spec(root / ref)
+            rc, result = run_script("claim.py", "claim", str(root), card["card"], "--agent", "codex", "--no-commit")
+            self.assertEqual(rc, 0, result)
+            self.assertIn("status: claimed", path.read_text(encoding="utf-8"))
+            rc, result = run_script("validate.py", str(root), "--strict")
+            self.assertEqual(rc, 0, result)
+            rc, result = run_script("dispatch.py", "work", str(root), card["card"], "--to", "codex", "--dry-run")
+            self.assertEqual(rc, 0, result)
+            self.assertEqual(result["task_id"], "T999")
+            self.assertIn("src/auth, tests/login.py", result["prompt"])
+            self.assertIn(f"{ref}/design.md", result["prompt"])
+
+            # AC-2: failures explain the problem, leave no files and preserve existing cards byte for byte.
+            before = snapshot()
+            for options, reason in (
+                ([], "scope"),
+                (["--scope", "src"], "overlap"),
+                (["--scope", "src/auth/user.py"], "overlap"),
+                (["--scope", "lib/file"], "overlap"),
+                (["--scope", "a/../b"], "scope"),
+                (["--scope", "/root"], "scope"),
+                (["--scope", r"C:\project"], "scope"),
+                (["--scope", "D:relative"], "scope"),
+                (["--scope", "./C:/project"], "scope"),
+                (["--scope", r"dir\..\file"], "scope"),
+                (["--scope", "a\nstatus: done"], "scope"),
+                (["--scope", "a", "--spec", "missing"], "spec"),
+                (["--scope", "a", "--spec", "docs"], "spec.md"),
+                (["--scope", "a", "--depends", "T001", "T008"], "T008"),
+                (["--scope", "a", "--depends", "T008", "--depends", "T001", "--dry-run"], "T008"),
+                (["--scope", "a", "--id", "T999"], "T999"),
+                (["--scope", "a", "--id", "T999", "--slug", "login"], "T999"),
+                (["--scope", "a", "--id", "../T007"], "ID"),
+                (["--scope", "a", "--id", "T007\n"], "ID"),
+            ):
+                with self.subTest(options=options):
+                    rc, error = new("Other", *options)
+                    self.assertEqual(rc, 1, error)
+                    self.assertFalse(error["ok"])
+                    self.assertIn(reason.lower(), error["error"].lower())
+                    self.assertEqual(snapshot(), before)
+
+            # AC-2: a failed post-write check must remove only the new card.
+            import task
+
+            args = argparse.Namespace(repo=str(root), title="Rollback", slug="", scope=["rollback"],
+                                      agent="lead", reviewer=None, id=None, depends=[], spec=None, dry_run=False)
+            with mock.patch.object(task, "split_card", return_value=None) as check:
+                with self.assertRaises(ValueError):
+                    task.cmd_new(args)
+                check.assert_called_once()
+            self.assertEqual(snapshot(), before)
+
+            # AC-2: a waiting process reports the holder without removing even an old lock.
+            lock = tasks / ".task-new.lock"
+            with self.subTest("AC-2: lock diagnostics"), task.creation_lock(tasks):
+                owner = (lock / "owner.txt").read_text(encoding="utf-8").strip()
+                self.assertIn(f"pid={os.getpid()}", owner)
+                self.assertIn(f"host={socket.gethostname()}", owner)
+                self.assertRegex(owner, r"time=\d{4}-\d{2}-\d{2}T")
+                os.utime(lock, (1, 1))
+                with mock.patch.object(task.time, "monotonic", side_effect=[0, 6]):
+                    with self.assertRaises(TimeoutError) as caught:
+                        with task.creation_lock(tasks):
+                            self.fail("stole an existing lock")
+                for detail in (str(lock), owner, "确认没有建卡进程在运行后手动删除该目录"):
+                    self.assertIn(detail, str(caught.exception))
+                self.assertEqual((lock / "owner.txt").read_text(encoding="utf-8").strip(), owner)
+            self.assertFalse(lock.exists())
+
+            # AC-2: concurrent processes with distinct slugs still compete for the same ID.
+            # AC-1: allocation uses the highest ID, including the transition past T999.
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                results = list(pool.map(lambda i: new(f"Task {i}", "--scope", f"pkg/{i}"), range(6)))
+            self.assertTrue(all(rc == 0 for rc, _ in results), results)
+            self.assertEqual(sorted(data["task_id"] for _, data in results), [f"T{n}" for n in range(1000, 1006)])
+            for _, data in results:
+                self.assertIn(f"id: {data['task_id']}\n", (root / data["card"]).read_text(encoding="utf-8"))
+            self.assertEqual(len(list(tasks.iterdir())), len(before) + 6)
+
+            # AC-2: concurrent requests for one explicit ID or one scope have just one winner.
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                same_id = list(pool.map(lambda i: new(f"Id {i}", "--id", "T2000", "--scope", f"id/{i}"), range(3)))
+                same_scope = list(pool.map(lambda i: new(f"Same {i}", "--scope", "shared"), range(3)))
+            for results in (same_id, same_scope):
+                self.assertEqual(sorted(rc for rc, _ in results), [0, 1, 1], results)
+            self.assertEqual(len(list(tasks.iterdir())), len(before) + 8)
+
+            # AC-1/AC-2: slug generation cannot escape tasks/, even through a linked directory.
+            rc, preview = new("../...", "--slug", "../../Safe", "--scope", "other", "--dry-run")
+            self.assertEqual(rc, 0, preview)
+            self.assertEqual(preview["card"], "tasks/T2002-safe.md")
+            if probe_symlink():
+                linked = Path(td) / "linked"
+                linked.mkdir()
+                (linked / "tasks").symlink_to(tasks, target_is_directory=True)
+                rc, error = run_script("task.py", "new", str(linked), "Escape", "--scope", "escape")
+                self.assertEqual(rc, 1, error)
+                self.assertIn("symlink", error["error"])
+                self.assertEqual(len(list(tasks.iterdir())), len(before) + 8)
+
+            # AC-2: failure reading one existing card must also abort the operation.
+            before = snapshot()
+            with mock.patch.object(task, "parse_write_scopes", side_effect=OSError("read denied")):
+                with self.assertRaisesRegex(OSError, "read denied"):
+                    task.cmd_new(args)
+            self.assertEqual(snapshot(), before)
+
+            # AC-2: an undecodable card cannot be safely checked for conflicts.
+            broken = tasks / "T3000-broken.md"
+            invalid = b"---\nid: T3000\nwrite_scope: [\xff]\n---\n"
+            broken.write_bytes(invalid)
+            rc, error = new("Other", "--scope", "free")
+            self.assertEqual(rc, 1, error)
+            self.assertIn(broken.name, error["error"])
+            self.assertEqual(snapshot(), {**before, broken.name: invalid})
+            broken.unlink()
+
+            # AC-2: neither auto-allocation, explicit IDs nor overlap checks may use an incomplete scan.
+            for tid, scope in ((None, "free"), ("T999", "free"), (None, "lib/file")):
+                with self.subTest(scan=(tid, scope)):
+                    args.id, args.scope = tid, [scope]
+                    with mock.patch.object(os, "scandir", side_effect=PermissionError("scan denied")):
+                        with self.assertRaisesRegex(OSError, "scan denied"):
+                            task.cmd_new(args)
+                    self.assertEqual(snapshot(), before)
+
+            # AC-2: simulate both filesystem modes independently of the machine running the suite.
+            args.id = None
+            for git_case, fs_case in (("true", False), ("false", True), ("false", False)):
+                subprocess.run(["git", "config", "core.ignorecase", git_case], cwd=root, check=True)
+                for scope in ("Tests/LOGIN.py", "LIB/file", "SRC/"):
+                    with self.subTest(git=git_case, filesystem=fs_case, scope=scope):
+                        args.scope = [scope]
+                        with mock.patch.object(Path, "samefile", return_value=fs_case):
+                            if git_case == "true" or fs_case:
+                                with self.assertRaisesRegex(ValueError, "overlap"):
+                                    task.cmd_new(args)
+                                self.assertEqual(snapshot(), before)
+                            else:
+                                card = task.cmd_new(args)
+                                self.assertIn(f"  - {scope}\n", (root / card["card"]).read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
