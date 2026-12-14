@@ -2843,5 +2843,153 @@ class TestRepoKeel(unittest.TestCase):
             self.assertIn(needle, rule)
         self.assertIn("Reviewer 退回不计入连续失败 3 次", collab)
 
+    def test_73_detect_stdlib_python(self) -> None:
+        import detect
+        from contextlib import contextmanager
+        from unittest import mock
+
+        discover = "python3 -m unittest discover -s tests"
+
+        def inspect(files: dict[str, str]) -> dict:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                for name, content in files.items():
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(content, encoding="utf-8")
+                return detect.detect_workspace(root)
+
+        # AC-1, AC-2: root, first and second level sources, including mixed case.
+        for name in ("a.py", "scripts/x.py", "src/pkg/X.PY"):
+            with self.subTest(source=name):
+                info = inspect({name: "import pytest"})
+                self.assertIn("Python", info["tech_stack"])
+                self.assertIn("A", info["recommended_profiles"])
+                self.assertIn("python_sources", info["profile_reasons"]["A"])
+                self.assertEqual(info["detected_commands"], [])  # AC-5: ignore source text
+
+        # AC-2, AC-3: deeper sources, hidden directories, environments and dependencies.
+        for directory in ("a/b/c", ".venv", "venv", "node_modules", "x/site-packages",
+                          "__pycache__", ".git", ".hidden", "x/.hidden"):
+            with self.subTest(directory=directory):
+                self.assertNotIn("Python", inspect({f"{directory}/x.py": ""})["tech_stack"])
+
+        # AC-3, AC-5: links cannot supply sources, manifests or test signals.
+        if probe_symlink():
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td) / "repo"
+                root.mkdir()
+                outside = Path(td) / "test_x.py"
+                outside.write_text("pytest", encoding="utf-8")
+                (root / "tests").symlink_to(outside.parent, target_is_directory=True)
+                for name in ("link.py", "setup.py", "requirements.txt", "pytest.ini", "conftest.py"):
+                    (root / name).symlink_to(outside)
+                info = detect.detect_workspace(root)
+                self.assertNotIn("Python", info["tech_stack"])
+                self.assertNotIn("A", info["recommended_profiles"])
+                self.assertEqual(info["detected_commands"], [])
+                (root / "a.py").touch()
+                info = detect.detect_workspace(root)
+                self.assertIn("Python", info["tech_stack"])
+                self.assertEqual(info["detected_commands"], [])
+                (root / "tests").unlink()
+                (root / "tests").mkdir()
+                (root / "tests/test_x.py").symlink_to(outside)
+                self.assertEqual(detect.detect_workspace(root)["detected_commands"], [])
+
+        # AC-4, AC-5: only the filename matters for setup.py. New manifests do not add B/D.
+        for name in ("setup.py", "setup.cfg", "Pipfile"):
+            with self.subTest(manifest=name):
+                info = inspect({name: "import pytest" if name == "setup.py" else "ccxt openai"})
+                self.assertIn("Python", info["tech_stack"])
+                self.assertEqual(info["recommended_profiles"], ["A"])
+                self.assertEqual(info["profile_reasons"]["A"], [f"files:['{name}']"])
+                self.assertEqual(info["detected_commands"], [])
+
+        # AC-5: pytest signals take priority over unittest. Only direct test files qualify.
+        for files, expected in (
+            ({"pytest.ini": ""}, ["pytest"]),
+            ({"conftest.py": ""}, ["pytest"]),
+            ({"requirements.txt": "pytest>=7"}, ["pytest"]),
+            ({"requirements.txt": "# long line\n" * 800 + "pytest\n"}, ["pytest"]),
+            ({"pyproject.toml": "[tool.pytest.ini_options]"}, ["pytest"]),
+            ({"setup.cfg": "[tool:pytest]"}, ["pytest"]),
+            ({"Pipfile": 'pytest = "*"'}, ["pytest"]),
+            ({"tox.ini": "[pytest]\n", "tests/test_x.py": ""}, ["pytest"]),
+            ({"tests/test_x.py": ""}, [discover]),
+            ({"requirements.txt": "", "tests/Test_X.PY": ""}, [discover]),
+            ({"Tests/test_x.py": ""}, []),  # the command names `-s tests`; other casings would not run
+            ({"tests/sub/test_x.py": ""}, []),
+            ({"a.py": "", "tests": "", "tox.ini": "[testenv]\ncommands = pytest"}, []),
+            ({"requirements.txt": "requests"}, []),
+            ({"pyproject.toml": "nopytest pytesthelper"}, []),
+        ):
+            with self.subTest(files=files):
+                self.assertEqual(inspect(files)["detected_commands"], expected)
+
+        # AC-5, AC-7: cap each file at 256 KiB of bytes, even for a single long UTF-8 line.
+        byte_limit = 256 * 1024
+        padding = "字" * (byte_limit // 3) + " "
+        for name in ("requirements.txt", "pyproject.toml", "setup.cfg", "Pipfile", "tox.ini"):
+            with self.subTest(oversized=name):
+                clue = "\n[pytest]" if name == "tox.ini" else "pytest"
+                self.assertEqual(inspect({name: padding + clue})["detected_commands"], [])
+        at_limit = " " * (byte_limit - len("pytest")) + "pytest"
+        self.assertEqual(inspect({"requirements.txt": at_limit})["detected_commands"], ["pytest"])
+
+        # AC-5: B/D use only the first 8192 characters, even when pytest occurs later.
+        for name in ("requirements.txt", "pyproject.toml"):
+            with self.subTest(dependencies=name):
+                info = inspect({name: "字" * 8186 + " ccxt openai pytest"})
+                self.assertEqual(info["recommended_profiles"], ["A", "B"])
+                self.assertEqual(info["detected_commands"], ["pytest"])
+
+        # AC-6: exercise the CLI on RepoKeel itself. Run discovery separately to avoid recursion.
+        rc, info = run_script("detect.py", str(SKILL_DIR))
+        self.assertEqual(rc, 0, info)
+        self.assertEqual(info["tech_stack"], ["Python"])
+        self.assertIn("A", info["recommended_profiles"])
+        self.assertEqual(info["detected_commands"], [discover])
+
+        # AC-2, AC-5, AC-7: count every entry yielded across all directories and scans.
+        scandir = os.scandir
+        visited = []
+
+        @contextmanager
+        def counted_scandir(directory):
+            def record(entry):
+                visited.append(entry.name)
+                return entry
+
+            with scandir(directory) as entries:
+                yield map(record, entries)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "tests").mkdir()
+            (root / "tests/test_x.py").touch()
+            with mock.patch.object(detect, "PY_SCAN_LIMIT", 2):
+                self.assertEqual(detect.detect_tech_stack(root)[:2], (["Python"], [discover]))
+            with mock.patch.object(detect.os, "scandir", side_effect=PermissionError):
+                self.assertEqual(detect.detect_tech_stack(root)[:2], ([], []))
+
+            # Only root entries fit. A source or manifest must not unlock another tests scan.
+            (root / "scripts").mkdir()
+            (root / "scripts/x.py").touch()
+            for extra, expected in ((None, []), ("a.py", ["Python"]), ("setup.cfg", ["Python"])):
+                if extra:
+                    (root / extra).touch()
+                limit = 2 if extra is None else 3
+                visited.clear()
+                with (
+                    self.subTest(extra=extra),
+                    mock.patch.object(detect, "PY_SCAN_LIMIT", limit),
+                    mock.patch.object(detect.os, "scandir", counted_scandir),
+                ):
+                    self.assertEqual(detect.detect_tech_stack(root)[:2], (expected, []))
+                    self.assertEqual(len(visited), limit, visited)
+                if extra:
+                    (root / extra).unlink()
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

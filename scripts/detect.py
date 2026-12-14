@@ -12,9 +12,11 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+from collections import deque
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -29,8 +31,15 @@ PUBLIC_GIT_HOSTS = {
     "github.com", "gitlab.com", "gitee.com", "codeberg.org", "bitbucket.org",
 }
 
+PYTHON_MANIFESTS = ("pyproject.toml", "requirements.txt", "setup.py", "setup.cfg", "Pipfile")
+PY_SKIP_DIRS = {"venv", "node_modules", "site-packages", "__pycache__"}
+PY_SCAN_DEPTH = 2
+PY_SCAN_LIMIT = 2000
+PY_CONFIG_BYTE_LIMIT = 256 * 1024
+DEP_TEXT_LIMIT = 8192
+
 ENGINEERING_FILES = {
-    "package.json", "pyproject.toml", "requirements.txt", "Cargo.toml",
+    "package.json", *PYTHON_MANIFESTS, "Cargo.toml",
     "go.mod", "pom.xml", "build.gradle", "Makefile", "Dockerfile",
     "docker-compose.yml", "tsconfig.json",
 }
@@ -67,7 +76,7 @@ def run_git(cwd: Path, *args: str) -> tuple[int, str]:
         return 1, ""
 
 
-def read_text_safe(path: Path, limit: int = 8192) -> str:
+def read_text_safe(path: Path, limit: int = DEP_TEXT_LIMIT) -> str:
     try:
         return path.read_text(encoding="utf-8", errors="ignore")[:limit]
     except Exception:
@@ -127,7 +136,87 @@ def match_dep_tokens(text: str, candidates: set[str]) -> set[str]:
     return found
 
 
-def detect_tech_stack(root: Path) -> tuple[list[str], list[str], set[str]]:
+def is_regular_file(path: Path) -> bool:
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
+def scan_python_sources(root: Path) -> tuple[bool, bool]:
+    """Return (has_sources, has_direct_tests) from one bounded breadth-first scan."""
+    pending = deque([(root, 0)])
+    remaining = PY_SCAN_LIMIT
+    has_sources = False
+    while pending and remaining:
+        directory, depth = pending.popleft()
+        in_tests = depth == 1 and directory.name == "tests"  # exact: the command names `-s tests`
+        if has_sources and not in_tests:
+            continue  # Only direct test files can add information now.
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    remaining -= 1
+                    name = entry.name.lower()
+                    if name.endswith(".py") and entry.is_file(follow_symlinks=False):
+                        has_sources = True
+                        if in_tests and name.startswith("test_"):
+                            return True, True
+                    if not remaining:
+                        break
+                    if (depth < PY_SCAN_DEPTH and not name.startswith(".")
+                            and name not in PY_SKIP_DIRS and entry.is_dir(follow_symlinks=False)):
+                        pending.append((Path(entry.path), depth + 1))
+        except OSError:
+            continue
+    return has_sources, False
+
+
+def read_python_config(path: Path) -> tuple[bool, set[str]]:
+    """Look for pytest by line, retaining only the legacy dependency prefix."""
+    is_tox = path.name == "tox.ini"
+    pattern = re.compile(r"^[ \t]*\[pytest\][ \t]*$" if is_tox else r"\bpytest\b", re.I)
+    dep_limit = DEP_TEXT_LIMIT if path.name in ("pyproject.toml", "requirements.txt") else 0
+    prefix = ""
+    has_pytest = False
+    remaining = PY_CONFIG_BYTE_LIMIT
+    try:
+        # Align buffered reads with the byte cap, including for a single oversized line.
+        with path.open("rb", buffering=8192) as stream:
+            while remaining:
+                raw = stream.readline(remaining)
+                if not raw:
+                    break
+                remaining -= len(raw)
+                line = raw.decode("utf-8", errors="ignore").replace("\r\n", "\n")
+                if len(prefix) < dep_limit:
+                    prefix += line[:dep_limit - len(prefix)]
+                if not has_pytest and pattern.search(line):
+                    has_pytest = True
+                if has_pytest and len(prefix) >= dep_limit:
+                    break
+    except OSError:
+        pass
+    deps = match_dep_tokens(prefix, FINANCE_DEPS | AI_DEPS) if prefix else set()
+    return has_pytest, deps
+
+
+def python_test_command(root: Path, has_pytest: bool, has_direct_tests: bool) -> str | None:
+    if has_pytest or any(is_regular_file(root / name) for name in ("pytest.ini", "conftest.py")):
+        return "pytest"
+    tox = root / "tox.ini"
+    if is_regular_file(tox) and read_python_config(tox)[0]:
+        return "pytest"
+    if has_direct_tests:
+        return "python3 -m unittest discover -s tests"
+    return None
+
+
+def python_manifests(root: Path) -> set[str]:
+    return {name for name in PYTHON_MANIFESTS if is_regular_file(root / name)}
+
+
+def detect_tech_stack(root: Path, manifests: set[str] | None = None) -> tuple[list[str], list[str], set[str]]:
     stack: list[str] = []
     cmds: list[str] = []
     deps: set[str] = set()
@@ -152,13 +241,19 @@ def detect_tech_stack(root: Path) -> tuple[list[str], list[str], set[str]]:
         cmds.extend(["cargo check", "cargo test"])
         deps |= match_dep_tokens(read_text_safe(root / "Cargo.toml"), FINANCE_DEPS | AI_DEPS)
 
-    for py_file in ("pyproject.toml", "requirements.txt"):
-        pf = root / py_file
-        if pf.is_file():
-            if "Python" not in stack:
-                stack.append("Python")
-                cmds.append("pytest")
-            deps |= match_dep_tokens(read_text_safe(pf), FINANCE_DEPS | AI_DEPS)
+    if manifests is None:
+        manifests = python_manifests(root)
+    has_sources, has_direct_tests = scan_python_sources(root)
+    if manifests or has_sources:
+        stack.append("Python")
+    has_pytest = False
+    for name in manifests - {"setup.py"}:
+        found_pytest, manifest_deps = read_python_config(root / name)
+        has_pytest |= found_pytest
+        deps |= manifest_deps
+    command = python_test_command(root, has_pytest, has_direct_tests)
+    if command:
+        cmds.append(command)
 
     if (root / "go.mod").is_file():
         stack.append("Go")
@@ -267,15 +362,19 @@ def detect_workspace(target: Path, summary: str = "", include_guide: bool = Fals
         recommended_oss_mode = existing_oss_mode
 
     # Weighted Profile detection
-    stack, cmds, deps = detect_tech_stack(root)
+    manifests = python_manifests(root)
+    stack, cmds, deps = detect_tech_stack(root, manifests)
     profiles: list[str] = []
     reasons: dict[str, list[str]] = {}
 
     a_signals = []
-    if entry_names & ENGINEERING_FILES:
-        a_signals.append(f"files:{sorted(entry_names & ENGINEERING_FILES)[:3]}")
+    engineering_files = (entry_names & ENGINEERING_FILES).difference(PYTHON_MANIFESTS) | manifests
+    if engineering_files:
+        a_signals.append(f"files:{sorted(engineering_files)[:3]}")
     if dir_names & ENGINEERING_DIRS:
         a_signals.append(f"dirs:{sorted(dir_names & ENGINEERING_DIRS)[:3]}")
+    if "Python" in stack and not manifests:
+        a_signals.append("python_sources")
     if not a_signals and is_empty and re.search(r"开发|后端|前端|应用|网站|脚本|CLI|SDK|工具台|桌面", summary, re.I):
         a_signals.append("summary_empty_dir")
     if a_signals:
