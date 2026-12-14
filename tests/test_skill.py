@@ -3047,7 +3047,8 @@ class TestRepoKeel(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             self.assertIn("title: " + json.dumps(title, ensure_ascii=False), text)
             self.assertIn("status: todo\nwrite_scope:\n  - src/auth/\n  - tests/login.py\n", text)
-            self.assertIn("workspace: agent/claude/T999", text)
+            with self.subTest("workspace names the worker branch placeholder, not the creator"):
+                self.assertIn("workspace: agent/<agent>/T999", text)
             with self.subTest("AC-1: repeated --depends keeps both groups in order"):
                 self.assertIn("depends_on: [T001, T004]", text)
             self.assertIn(f"spec: {ref}\n", text)
@@ -3430,6 +3431,14 @@ class TestRepoKeel(unittest.TestCase):
                         self.assertEqual(re.sub(r"^- .*dispatch 代记：.*\n", "", text, flags=re.M), claimed)
                     else:
                         self.assertIn("  - 状态：", text)
+
+            with self.subTest("failed run keeps the end of stderr, where the error is"):
+                card.write_text(claimed, encoding="utf-8")
+                noisy = "import sys; sys.stderr.write('banner\\n' * 400 + 'REAL-ERROR-AT-END\\n')"
+                result = work("无进度块", noisy, exit_code=1, expected=1)
+                self.assertTrue(result["stderr"].startswith("banner"), result["stderr"][:50])
+                self.assertTrue(result["stderr"].endswith("REAL-ERROR-AT-END"), result["stderr"][-50:])
+                self.assertLessEqual(len(result["stderr"]), 1100)
 
             # AC-6: a violation is recorded even with a successful worker and a valid request.
             card.write_text(claimed, encoding="utf-8")

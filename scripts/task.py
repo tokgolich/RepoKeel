@@ -167,7 +167,7 @@ def render(args: argparse.Namespace, tid: str, is_git: bool) -> str:
         "TASK_TITLE": json.dumps(args.title, ensure_ascii=False),
         "TASK_TITLE_RAW": args.title,
         "WRITE_SCOPE": "\n  - ".join(args.scope),
-        "WORKSPACE": f"agent/{args.agent}/{tid}" if is_git else f"outputs/{tid}/",
+        "WORKSPACE": f"agent/<agent>/{tid}" if is_git else f"outputs/{tid}/",
         "DEPENDS": ", ".join(args.depends),
         "SPEC": f" {args.spec}" if args.spec else "",
         "REVIEWER": f" {args.reviewer}" if args.reviewer else "",

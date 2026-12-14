@@ -379,8 +379,16 @@ def invoke_agent(
         "readonly_violation": len(mutated_files) > 0,
         "mutated_files": mutated_files[:20],
         "stdout": proc.stdout.strip(),
-        "stderr": proc.stderr.strip()[:1000] if proc.returncode != 0 else "",
+        "stderr": clip_stderr(proc.stderr) if proc.returncode != 0 else "",
     }
+
+
+def clip_stderr(text: str, head: int = 200, tail: int = 800) -> str:
+    """Agent CLIs print a startup banner first; the actual error is usually at the end."""
+    text = text.strip()
+    if len(text) <= head + tail:
+        return text
+    return f"{text[:head]}\n…（中间省略 {len(text) - head - tail} 字）…\n{text[-tail:]}"
 
 
 def cmd_scan() -> dict:
