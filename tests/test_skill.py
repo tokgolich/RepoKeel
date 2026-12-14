@@ -2055,5 +2055,35 @@ class TestRepoKeel(unittest.TestCase):
         self.assertNotIn("detect.py", checklist)
         self.assertNotIn("SKILL.md", checklist)
 
+    def test_62_review_dimensions_test_rules_and_ci_gate(self) -> None:
+        dims = ("设计", "功能正确性", "复杂度", "测试", "命名与注释", "文档", "安全")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "Gate"
+            p.mkdir()
+            init_git(p)
+            (p / "pyproject.toml").write_text("[project]\nname = \"g\"\nversion = \"0.1.0\"\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+            rc_b, rb = run_script("bootstrap.py", str(p), "--summary", "g", "--profiles", "A", "--tier", "standard")
+            self.assertEqual(rc_b, 0, rb)
+            agents = (p / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("新逻辑须带测试且修复类测试先在旧代码上失败", agents)
+            self.assertIn("CI 全绿才能合并或发版", agents)
+            self.assertLessEqual(len(agents.splitlines()), 200)
+            # AC-7: the review brief carries every dimension and the test-effectiveness verdict
+            (p / "pyproject.toml").write_text("[project]\nname = \"g\"\nversion = \"0.2.0\"\n", encoding="utf-8")
+            rc_r, rr = run_script("dispatch.py", "review", str(p), "--to", "claude", "--dry-run")
+            self.assertEqual(rc_r, 0, rr)
+            for d in dims:
+                self.assertIn(f"**{d}**", rr["prompt"], d)
+            self.assertIn("测试有效性", rr["prompt"])
+            self.assertIn("修复前的代码上失败", rr["prompt"])
+        # AC-8: Profile A section 12
+        prof = (SKILL_DIR / "references" / "profiles" / "A-engineering.md").read_text(encoding="utf-8")
+        sec = prof[prof.index("12. **测试要求与合并门禁**"):]
+        for needle in ("必须带测试", "修复前的代码上失败", "断言校验具体原因", "flaky", "禁止靠重跑", "CI 全部通过才能合并或发版",
+                       "references/release.md", "依赖漏洞扫描", "密钥扫描"):
+            self.assertIn(needle, sec, needle)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
