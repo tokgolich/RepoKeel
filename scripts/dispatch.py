@@ -216,18 +216,17 @@ def review_card_and_spec(repo: Path, card: str) -> str:
     A requested card that exists nowhere is an error, never silently skipped.
     """
     main_root = main_worktree_root(repo) or repo
+    # Normalise the card path by the registered worktree that owns it (longest match), so that e.g.
+    # '.worktrees/T001/tasks/T001.md' given from the main checkout is compared with 'tasks/T001.md'
     raw = Path(card)
-    rel: Path | None = None
-    if raw.is_absolute():
-        for root in (repo, main_root):
-            if raw.resolve().is_relative_to(root):
-                rel = raw.resolve().relative_to(root)
-                break
-    else:
-        rel = raw
-    if rel is None:
+    abs_card = (raw if raw.is_absolute() else repo / raw).resolve()
+    candidates = {main_root, repo, *get_registered_worktrees(repo).keys()}
+    owners = [r for r in candidates if abs_card.is_relative_to(r)]
+    if not owners:
         raise RuntimeError(f"Task card must reside inside the repository: {card}")
-    roots = [main_root] + ([repo] if repo != main_root else [])
+    owner = max(owners, key=lambda r: len(r.parts))
+    rel = abs_card.relative_to(owner)
+    roots = list(dict.fromkeys([main_root, repo, owner]))
     found: dict[Path, Path] = {}
     for root in roots:
         cp = (root / rel).resolve()
@@ -244,21 +243,26 @@ def review_card_and_spec(repo: Path, card: str) -> str:
             + "; ".join(f"{r}: '{v}'" for r, v in refs.items())
             + " (sync the card from the main checkout before reviewing)"
         )
-    card_root = main_root if main_root in found else repo
+    card_root = next(r for r in roots if r in found)  # main checkout first: it is the authority
     cp = found[card_root]
-    origin = "" if card_root == repo else f"，读取自主工作区 {card_root}"
+    origin = "" if card_root == repo else (f"，读取自主工作区 {card_root}" if card_root == main_root else f"，读取自 {card_root}")
     note = f"\n关联任务卡（{rel.as_posix()}{origin}）：\n{cp.read_text(encoding='utf-8', errors='ignore')[:4000]}\n"
     spec_ref = refs[card_root]
     if spec_ref:
+        if card_root == main_root and not (main_root / spec_ref).is_dir():
+            # The official card lives in the main checkout: its spec must too; never fall back to a copy
+            raise FileNotFoundError(f"Spec {spec_ref} referenced by {rel.as_posix()} is missing in the main checkout {main_root}")
         holders = [r for r in roots if (r / spec_ref).is_dir()]
         if len(holders) > 1:
-            a_b, b_b = load_spec_bundle(holders[0], spec_ref), load_spec_bundle(holders[1], spec_ref)
-            if a_b["files"] != b_b["files"] or a_b["error"] or b_b["error"]:
-                raise RuntimeError(
-                    f"Spec {spec_ref} differs between {holders[0]} and {holders[1]}; "
-                    "sync it from the main checkout before reviewing"
-                )
-        spec_root = holders[0] if holders else main_root
+            base = load_spec_bundle(holders[0], spec_ref)
+            for other in holders[1:]:
+                ob = load_spec_bundle(other, spec_ref)
+                if ob["files"] != base["files"] or ob["error"] or base["error"]:
+                    raise RuntimeError(
+                        f"Spec {spec_ref} differs between {holders[0]} and {other}; "
+                        "sync it from the main checkout before reviewing"
+                    )
+        spec_root = holders[0] if holders else card_root
         note += "\n" + spec_brief(spec_root, spec_ref, for_review=True)
     return note
 

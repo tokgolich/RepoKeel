@@ -1782,5 +1782,83 @@ class TestRepoKeel(unittest.TestCase):
             self.assertEqual(rc_o, 0, ro)
             self.assertIn("逐条对照 spec.md 的验收标准", ro["prompt"])
 
+    def test_57_fourth_review_round_guards(self) -> None:
+        today = __import__("datetime").date.today().strftime("%Y%m%d")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "Round4"
+            p.mkdir()
+            init_git(p)
+            (p / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            (p / "app.py").write_text("print(1)\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+            run_script("bootstrap.py", str(p), "--summary", "r4", "--tier", "parallel")
+            excl = p / ".git" / "info" / "exclude"
+            base_rules = excl.read_text(encoding="utf-8")
+
+            # H1: keys that only look different (no-break space before ':', leading tab) are refused everywhere
+            card = self._write_card(p, "T001", "todo", "", scope="app.py")
+            rel = card.relative_to(p).as_posix()
+            for extra in ("status\u00a0: done", "\tstatus: done", "write_scope\u00a0: [private/]"):
+                txt = self._write_card(p, "T001", "todo", "", scope="app.py").read_text(encoding="utf-8")
+                card.write_text(txt.replace("owner:\n", f"owner:\n{extra}\n", 1), encoding="utf-8")
+                rc_v, vres = run_script("validate.py", str(p))
+                self.assertNotEqual(rc_v, 0, (extra, vres))
+                rc_w, rw = run_script("dispatch.py", "work", str(p), rel, "--to", "codex", "--dry-run")
+                self.assertNotEqual(rc_w, 0, (extra, rw))
+                self.assertIn("malformed front-matter keys", rw["error"])
+                rc_c, rcl = run_script("claim.py", "claim", str(p), rel, "--agent", "codex", "--no-commit")
+                self.assertNotEqual(rc_c, 0, (extra, rcl))
+                self.assertIn("malformed front-matter keys", rcl["error"])
+            self._write_card(p, "T001", "todo", "", scope="app.py")
+
+            # H3: staging copies are protected like the final files (rule covering only dated folders)
+            excl.write_text(base_rules.replace("/docs/internal/\n", "/docs/internal/specs/20*/\n"),
+                            encoding="utf-8", newline="\n")
+            rc_s, rs = run_script("spec.py", "new", str(p), "Login", "--slug", "login")
+            self.assertNotEqual(rc_s, 0, rs)
+            self.assertIn(".staging-", rs["error"])
+            self.assertFalse((p / "docs" / "internal" / "specs").exists() and any((p / "docs" / "internal" / "specs").iterdir()))
+            excl.write_text(base_rules, encoding="utf-8", newline="\n")
+
+            # H2: on a case-insensitive filesystem a mixed-case tracked path is still caught
+            probe = Path(td) / "CaseProbe"
+            probe.write_text("x", encoding="utf-8")
+            if (Path(td) / "caseprobe").exists():
+                up = p / "Docs" / "Internal" / "specs" / f"{today}-login" / "spec.md"
+                up.parent.mkdir(parents=True)
+                up.write_text("public\n", encoding="utf-8")
+                subprocess.run(["git", "add", "-f", "--", up.relative_to(p).as_posix()], cwd=str(p), check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "tracked mixed case"], cwd=str(p), check=True)
+                up.unlink()
+                rc_t, rt = run_script("spec.py", "new", str(p), "Login", "--slug", "login")
+                self.assertNotEqual(rc_t, 0, rt)
+                self.assertIn("tracked by git", rt["error"])
+                subprocess.run(["git", "rm", "-q", "--cached", "--", up.relative_to(p).as_posix()], cwd=str(p), check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "untrack"], cwd=str(p), check=True)
+                shutil.rmtree(p / "Docs" / "Internal" / "specs")
+
+            # M1: from the main checkout, a nested worktree's stale card is compared with the official one
+            rc_n, rn = run_script("spec.py", "new", str(p), "Login", "--slug", "login")
+            self.assertEqual(rc_n, 0, rn)
+            ref = rn["spec_ref"]
+            self._fill_spec(p / ref)
+            self._write_card(p, "T001", "in-progress", ref, scope="app.py")
+            wt = p / ".worktrees" / "T001"
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "agent/codex/T001", str(wt)], cwd=str(p), check=True)
+            self._write_card(wt, "T001", "in-progress", "", scope="app.py")
+            nested_rel = ".worktrees/T001/tasks/T001-login.md"
+            for given in (nested_rel, str(p / nested_rel)):
+                rc_m, rm = run_script("dispatch.py", "review", str(p), "--to", "claude", "--card", given, "--dry-run")
+                self.assertNotEqual(rc_m, 0, (given, rm))
+                self.assertIn("disagrees between checkouts", rm["error"])
+            # Official card's spec missing in the main checkout: no fallback to the worktree's copy
+            self._write_card(wt, "T001", "in-progress", ref, scope="app.py")
+            shutil.copytree(p / ref, wt / ref)
+            shutil.rmtree(p / ref)
+            rc_x, rx = run_script("dispatch.py", "review", str(wt), "--to", "claude", "--card", rel, "--dry-run")
+            self.assertNotEqual(rc_x, 0, rx)
+            self.assertIn("missing in the main checkout", rx["error"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

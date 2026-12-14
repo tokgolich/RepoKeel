@@ -221,9 +221,15 @@ def assert_local_only(root: Path, docs_root: Path, targets: list[Path]) -> None:
     if r.returncode not in (0, 1):
         raise RuntimeError(f"Cannot verify that local-only docs stay out of git: {r.stderr.strip()}")
     ignored = {x for x in r.stdout.split("\0") if x}
-    # Ignore rules never protect files already in the index
+    # Ignore rules never protect files already in the index; on case-insensitive repos 'Docs/Internal/x.md'
+    # in the index is the same file as 'docs/internal/x.md' on disk (same rule as git_tracked_under)
+    r_case = subprocess.run(
+        ["git", "config", "--bool", "core.ignorecase"],
+        cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    magic = ":(icase,literal)" if r_case.stdout.strip() == "true" else ":(literal)"
     t = subprocess.run(
-        ["git", "ls-files", "--cached", "-z", "--", *rels],
+        ["git", "-c", "core.quotePath=false", "ls-files", "--cached", "-z", "--", *(magic + x for x in rels)],
         cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     if t.returncode != 0:
@@ -249,18 +255,35 @@ def clean_scalar(value: str) -> str:
     return re.sub(r"(?:^|\s+)#.*$", "", value).strip().strip("'\"")
 
 
-def card_duplicate_keys(frontmatter: str) -> list[str]:
-    """Top-level front-matter keys that appear more than once (claim/dispatch/validate must all refuse them)."""
+CARD_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*[ \t]*")
+
+
+def card_key_problems(frontmatter: str) -> tuple[list[str], list[str]]:
+    """(duplicated keys, malformed key lines) of a task card front matter.
+
+    Every line that the card parsers treat as a top-level `key: value` (not starting with an ASCII space,
+    not a list item or comment) must use a plain ASCII key, optionally followed by spaces/tabs; anything else
+    (e.g. a no-break space before the colon, a leading tab) is malformed, because parsers that strip() the key
+    would otherwise read it as a second copy of a real field.
+    """
     seen: dict[str, int] = {}
+    bad: list[str] = []
     for line in frontmatter.replace("\r\n", "\n").splitlines():
-        m = re.match(r"^([A-Za-z_][\w-]*)[ \t]*:", line)
-        if m:
-            seen[m.group(1)] = seen.get(m.group(1), 0) + 1
-    return sorted(k for k, n in seen.items() if n > 1)
+        if not line.strip() or line.startswith(" ") or line.lstrip().startswith(("#", "-")) or ":" not in line:
+            continue
+        raw_key = line.split(":", 1)[0]
+        if not CARD_KEY_RE.fullmatch(raw_key):
+            bad.append(repr(raw_key))
+            continue
+        k = raw_key.rstrip(" \t")
+        seen[k] = seen.get(k, 0) + 1
+    return sorted(k for k, n in seen.items() if n > 1), bad
 
 
 def assert_no_duplicate_keys(frontmatter: str, card_name: str) -> None:
-    dups = card_duplicate_keys(frontmatter)
+    dups, bad = card_key_problems(frontmatter)
+    if bad:
+        raise CardFieldError(f"{card_name}: malformed front-matter keys {bad} (use plain ASCII keys)")
     if dups:
         raise CardFieldError(f"{card_name}: front-matter fields appear more than once: {dups}")
 

@@ -75,6 +75,8 @@ def cmd_new(args: argparse.Namespace) -> dict:
         # our own staging folder, never files of another process.
         staging = folder.parent / f".staging-{folder.name}-{uuid.uuid4().hex}"
         assert_safe_write_path(root, staging / "spec.md")
+        # The staging copies hold the same private content: they must be protected exactly like the final files
+        assert_local_only(root, docs_root, [staging / "spec.md", staging / "design.md"])
         staging.mkdir()
         try:
             for tpl, name in files:
