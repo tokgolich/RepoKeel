@@ -19,6 +19,50 @@ from pathlib import Path
 SKILL_DIR = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = SKILL_DIR / "scripts"
 PYTHON = sys.executable
+EXE = ".exe" if os.name == "nt" else ""
+
+
+def _windows_script_launcher() -> bytes:
+    """Console launcher stub shipped with pip (distlib t64.exe); prepended to a shebang + zip it runs the zip."""
+    try:
+        import pip._vendor.distlib as distlib  # noqa: PLC0415
+    except ImportError as exc:  # pragma: no cover - only on Windows without pip
+        raise unittest.SkipTest(f"pip's distlib launcher unavailable: {exc}")
+    launcher = Path(distlib.__file__).resolve().parent / "t64.exe"
+    if not launcher.is_file():  # pragma: no cover
+        raise unittest.SkipTest("pip's distlib t64.exe launcher not found")
+    return launcher.read_bytes()
+
+
+def make_fake_exe(path: Path, source: str) -> Path:
+    """Create a runnable fake CLI from Python source. POSIX: shebang script + chmod.
+
+    Windows only accepts real executables (RepoKeel rejects .cmd/.bat), so the same source is wrapped
+    in pip's console launcher as `<name>.exe`, the way pip builds console scripts. Returns the real path.
+    """
+    if os.name != "nt":
+        path.write_text(source, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+    import io  # noqa: PLC0415
+    import zipfile  # noqa: PLC0415
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("__main__.py", source)
+    target = path.with_name(path.name + ".exe")
+    target.write_bytes(_windows_script_launcher() + b'#!"' + PYTHON.encode("utf-8") + b'"\n' + buf.getvalue())
+    return target
+
+
+def make_stat_exe(path: Path) -> Path:
+    """Create a file that stat-only discovery counts as executable; it is never meant to run."""
+    if os.name == "nt":
+        target = path.with_name(path.name + ".exe")
+        target.write_bytes(b"MZ")
+        return target
+    path.write_text(f"#!{PYTHON}\nraise SystemExit(0)\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
 
 sys.path.insert(0, str(SCRIPTS_DIR))
 from detect import CURRENT_VERSION, probe_symlink  # noqa: E402
@@ -3509,9 +3553,7 @@ class TestRepoKeel(unittest.TestCase):
 
             def make_exec(path: Path, body: str | None = None) -> Path:
                 code = body or f"#!{PYTHON}\nfrom pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n"
-                path.write_text(code, encoding="utf-8")
-                path.chmod(0o755)
-                return path
+                return make_fake_exe(path, code)
 
             # Same name in both PATH and common dir: PATH must win; binary must NEVER be executed.
             p_agy = make_exec(path_dir / "agy")
@@ -3521,10 +3563,10 @@ class TestRepoKeel(unittest.TestCase):
 
             # Truncation boundary: 505 executables -> max 500 scanned + truncated entry.
             for i in range(505):
-                make_exec(many_dir / f"tool_{i:03d}")
+                make_stat_exe(many_dir / f"tool_{i:03d}")
 
             # Unreadable directory via chmod (plus mock fallback in case tests run as root).
-            unreadable_dir.chmod(0o000)
+            unreadable_dir.chmod(0o000)  # no effect on Windows; the scandir mock below covers that path
             try:
                 with mock.patch.dict(os.environ, {"PATH": str(path_dir), "REPOKEEL_CONFIG_DIR": str(cfg)}):
                     res = agent.find_commands(
@@ -3537,13 +3579,13 @@ class TestRepoKeel(unittest.TestCase):
                 self.assertEqual(res["found"]["agy"], str(p_agy))
                 self.assertEqual(res["found"]["only-common"], str(c_only))
                 self.assertEqual(res["missing"], ["nonexistent-cli"])
-                self.assertIn("only-common", res["dirs"][str(common_dir)])
+                self.assertIn(c_only.name, res["dirs"][str(common_dir)])
                 self.assertNotIn("not-exec.txt", res["dirs"][str(common_dir)])
                 self.assertEqual(len(res["dirs"][str(many_dir)]), 500)
                 self.assertEqual(res["truncated"], [{"dir": str(many_dir), "limit": 500}])
                 skipped_map = {s["dir"]: s["reason"] for s in res["skipped"]}
                 self.assertEqual(skipped_map.get(str(missing_dir)), "not_found")
-                if os.geteuid() != 0:
+                if os.name != "nt" and os.geteuid() != 0:
                     self.assertEqual(skipped_map.get(str(unreadable_dir)), "unreadable")
                 # Explicitly test PermissionError path even under root.
                 with mock.patch.object(os, "scandir", side_effect=PermissionError("denied")):
@@ -3827,9 +3869,7 @@ print("\\n".join(out))
             cfg = root / "cfg"
             bin_dir = root / "bin"
             bin_dir.mkdir()
-            cli = bin_dir / "fake-agent"
-            cli.write_text(fake_cli_source, encoding="utf-8")
-            cli.chmod(0o755)
+            cli = make_fake_exe(bin_dir / "fake-agent", fake_cli_source)
             count_file = root / "invocations.txt"
 
             base_env = {
@@ -4315,10 +4355,7 @@ payload = {{
 }}
 print(json.dumps(payload, ensure_ascii=False))
 """
-        cli_path = bin_dir / name
-        cli_path.write_text(script, encoding="utf-8")
-        cli_path.chmod(0o755)
-        return cli_path
+        return make_fake_exe(bin_dir / name, script)
 
     def test_82_dispatch_template_invocation_and_scan(self) -> None:
         """AC-4 & AC-5 & scan: data-driven `-p={prompt}` and stdin templates, shell-safe argv, auto-probe caching."""
@@ -4944,12 +4981,10 @@ print(json.dumps(payload, ensure_ascii=False))
             marker = root / "executed.marker"
 
             # Put a fake executable named `codex` that would leave a marker if executed.
-            fake_codex = bin_dir / "codex"
-            fake_codex.write_text(
+            fake_codex = make_fake_exe(
+                bin_dir / "codex",
                 f"#!{PYTHON}\nfrom pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n",
-                encoding="utf-8",
             )
-            fake_codex.chmod(0o755)
 
             env = {
                 "REPOKEEL_CONFIG_DIR": str(cfg),
@@ -5057,10 +5092,7 @@ print(json.dumps(payload, ensure_ascii=False))
             before_repo = repo_snapshot()
 
             def make_cmd(directory: Path, name: str) -> Path:
-                p = directory / name
-                p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-                p.chmod(0o755)
-                return p
+                return make_stat_exe(directory / name)
 
             env = {
                 "REPOKEEL_CONFIG_DIR": str(cfg),
@@ -5092,7 +5124,7 @@ print(json.dumps(payload, ensure_ascii=False))
             self.assertTrue((cfg / "state.json").is_file())
             st1 = json.loads((cfg / "state.json").read_text(encoding="utf-8"))
             self.assertIn("rk-agent-a", st1["seen"]["agents"])
-            self.assertIn("rk-preexisting-cmd", st1["seen"]["commands"])
+            self.assertIn("rk-preexisting-cmd" + EXE, st1["seen"]["commands"])
 
             # 2. Between resume #1 and #2: install rk-agent-b + rk-new-tool, remove rk-agent-a.
             make_cmd(bin_dir, "rk-agent-b")
@@ -5103,8 +5135,8 @@ print(json.dumps(payload, ensure_ascii=False))
             self.assertEqual(rc2, 0, r2)
             self.assertEqual(r2["agents_changed"]["installed"], ["rk-agent-b"])
             self.assertEqual(r2["agents_changed"]["removed"], ["rk-agent-a"])
-            self.assertIn("rk-new-tool", r2["agents_changed"]["new_commands"])
-            self.assertNotIn("rk-preexisting-cmd", r2["agents_changed"]["new_commands"])
+            self.assertIn("rk-new-tool" + EXE, r2["agents_changed"]["new_commands"])
+            self.assertNotIn("rk-preexisting-cmd" + EXE, r2["agents_changed"]["new_commands"])
 
             # 3. Third resume with no further changes reports each item only once.
             rc3, r3 = run_script("session.py", "resume", str(repo), env_extra=env)
@@ -5122,7 +5154,7 @@ print(json.dumps(payload, ensure_ascii=False))
             make_cmd(bin_dir, "rk-after-consent")
             rc2_2, r2_2 = run_script("session.py", "resume", str(repo), env_extra=env2)
             self.assertEqual(rc2_2, 0, r2_2)
-            self.assertEqual(r2_2["agents_changed"]["new_commands"], ["rk-after-consent"])
+            self.assertEqual(r2_2["agents_changed"]["new_commands"], ["rk-after-consent" + EXE])
 
             # 5. Completely empty baseline snapshot still detects the very first command added afterwards.
             cfg3 = root / "cfg3"
@@ -5135,7 +5167,7 @@ print(json.dumps(payload, ensure_ascii=False))
                 make_cmd(empty_bin, "rk-first-cmd")
                 ch1, err1 = session.detect_agents_changed(search_dirs=[empty_bin], cfg_dir=cfg3)
                 self.assertIsNone(err1)
-                self.assertEqual(ch1, {"installed": [], "removed": [], "new_commands": ["rk-first-cmd"], "unscanned_dirs": []})
+                self.assertEqual(ch1, {"installed": [], "removed": [], "new_commands": ["rk-first-cmd" + EXE], "unscanned_dirs": []})
 
             # 5b. A directory over the listing cap lists an arbitrary subset, so it is left out of the comparison.
             cfg4 = root / "cfg4"
