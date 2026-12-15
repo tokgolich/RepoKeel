@@ -6321,17 +6321,39 @@ print(json.dumps(payload, ensure_ascii=False))
         def tpl(name: str) -> str:
             return (SKILL_DIR / "templates" / name).read_text(encoding="utf-8")
 
+        def section(text: str, head: str) -> str:
+            m = re.search(rf"(?ms)^## {re.escape(head)}\n(.*?)(?=^## |\Z)", text)
+            self.assertIsNotNone(m, head)
+            return m.group(1)
+
+        def header_row(body: str) -> list[str]:
+            row = next((l for l in body.splitlines() if l.startswith("|")), None)
+            self.assertIsNotNone(row, body[:40])
+            return [c.strip() for c in row.strip().strip("|").split("|")]
+
         pm = tpl("POSTMORTEM.md")
-        for part in ("无责", "## 概要", "## 时间线", "## 根因", "## 处置过程", "做得好", "做得不好",
-                     "## 改进项", "负责人", "截止日期", "状态"):
-            self.assertIn(part, pm)
+        self.assertIn("无责", pm)
+        summary = section(pm, "概要")
+        for part in ("影响范围", "持续时间"):
+            self.assertIn(part, summary)
+        self.assertEqual(header_row(section(pm, "时间线")), ["时间", "事件"])
+        for head in ("根因", "处置过程", "做得好的 / 做得不好的"):
+            self.assertTrue(section(pm, head).strip(), head)
+        self.assertEqual(header_row(section(pm, "改进项")), ["编号", "改进项", "负责人（角色）", "截止日期", "状态"])
         rb = tpl("RUNBOOK.md")
-        for part in ("## 适用场景与触发信号", "## 前置条件与所需权限", "## 诊断步骤", "## 处置步骤",
-                     "预期结果", "## 回滚", "## 升级路径", "最后验证日期"):
-            self.assertIn(part, rb)
+        self.assertIn("最后验证日期", rb.split("\n## ", 1)[0])
+        for head in ("适用场景与触发信号", "前置条件与所需权限", "诊断步骤", "回滚"):
+            self.assertTrue(section(rb, head).strip(), head)
+        steps = [l for l in section(rb, "处置步骤").splitlines() if re.match(r"\d+\. ", l)]
+        self.assertTrue(steps)
+        for l in steps:
+            self.assertIn("预期结果", l)
+        self.assertIn("联系谁（角色）", header_row(section(rb, "升级路径")))
         td = tpl("TECH-DEBT.md")
-        for part in ("TD-", "描述", "影响", "成因", "偿还方案", "优先级", "状态", "登记日期", "A 档"):
-            self.assertIn(part, td)
+        self.assertEqual(header_row(section(td, "登记表")),
+                         ["编号", "描述", "影响", "成因", "偿还方案", "优先级", "状态", "登记日期"])
+        self.assertRegex(section(td, "登记表"), r"\| TD-\d{3} \|")
+        self.assertIn("A 档", td)
         # AC-6: contacts are roles, never personal details
         for name, text in (("POSTMORTEM.md", pm), ("RUNBOOK.md", rb), ("TECH-DEBT.md", td)):
             self.assertNotRegex(text, r"[\w.+-]+@[\w-]+\.[\w.]+", name)
@@ -6370,9 +6392,12 @@ print(json.dumps(payload, ensure_ascii=False))
 
             def outcome() -> tuple:
                 rc, res = run_script("validate.py", str(p), "--strict")
-                return rc, sorted(map(str, res.get("warnings", []))), sorted(map(str, res.get("errors", [])))
+                self.assertIn("warnings", res, res)
+                self.assertIn("errors", res, res)
+                return rc, sorted(map(str, res["warnings"])), sorted(map(str, res["errors"]))
 
             before = outcome()
+            self.assertEqual(before, (0, [], []))
             for sub in ("docs", "docs/internal"):
                 d = p / sub
                 d.mkdir(parents=True, exist_ok=True)

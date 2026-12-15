@@ -20,7 +20,7 @@ description: >-
 | `handoff` | 今天先到这，写交接日志 | `python3 <skill>/scripts/session.py handoff "<dir>" --agent <me> --done "..." --next "..."` |
 | `agent` | 查看、发现、接入或配置本机 Agent | 读 [references/agents.md](./references/agents.md)，按流程调用 `python3 <skill>/scripts/agent.py <find\|save\|probe\|consent\|prefer\|fallback\|status> ...` |
 | `dispatch` | 让本机任意 AI CLI（如 Codex / Claude / Gemini 等）写、审、看（**首次使用须先问用户**） | `python3 <skill>/scripts/dispatch.py <scan\|ask\|work\|review> ...`（流程见 [references/agents.md](./references/agents.md)） |
-| `spec` | 写需求规格/技术设计、确认设计、核对设计与规格一致、记录架构决策（A 档需求先走这步） | `python3 <skill>/scripts/spec.py new "<dir>" "<需求标题>"`；用户确认设计后 `spec.py confirm-design "<dir>" <规格目录>`；一致性用 `spec.py check`（机械）或 `dispatch.py review` 的设计审查模式（语义，调 Agent）；决策用 `spec.py adr "<dir>" "<决策标题>"`（流程见 Profile A 第 8 节）；复盘、Runbook、技术债按需用 `templates/POSTMORTEM.md` / `RUNBOOK.md` / `TECH-DEBT.md`（Profile A 第 13 节） |
+| `spec` | 写需求规格/技术设计、确认设计、核对设计与规格一致、记录架构决策（A 档需求先走这步） | `python3 <skill>/scripts/spec.py new "<dir>" "<需求标题>"`；用户确认设计后 `spec.py confirm-design "<dir>" <规格目录>`；一致性用 `spec.py check`（机械）或 `dispatch.py review` 的设计审查模式（语义，调 Agent）；决策用 `spec.py adr "<dir>" "<决策标题>"`（流程见 Profile A 第 8 节）；复盘、Runbook、技术债按需用 `templates/POSTMORTEM.md` / `templates/RUNBOOK.md` / `templates/TECH-DEBT.md`（Profile A 第 13 节） |
 | `release` | 发版、发 vX.Y.Z、打标签发布（合并 / 打标签 / 推送前须用户确认） | 读 [references/release.md](./references/release.md) 按清单执行；提交后先跑 `python3 <skill>/scripts/release.py check "<dir>" <X.Y.Z>`（只读） |
 | `task` | 按技术设计建任务卡（自动编号、查写入边界重叠） | `python3 <skill>/scripts/task.py new "<dir>" "<任务标题>" --scope <路径> --spec <规格目录>` |
 | `claim` | 原子认领/流转任务卡 | `python3 <skill>/scripts/claim.py <claim\|renew\|status\|release> "<dir>" <card> --agent <me>` |
