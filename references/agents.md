@@ -71,15 +71,16 @@
 
 ### 实测示例：Antigravity CLI（`agy`，2026-12-15 实测）
 
-| 字段 | 实测配置值 | 说明 |
+| 用途 | 模板 | 试跑结果 |
 |---|---|---|
-| `id` / `--find` | `agy` | 本机命令名 |
-| `--vendor` | `google` | 用于审查方跨厂商推荐 |
-| `--readonly-args` | `--mode plan --dangerously-skip-permissions {model_args} -p={prompt}` | 省略模型参数时为 `--mode plan --dangerously-skip-permissions -p={prompt}` |
-| `--write-args` | `--mode auto --sandbox {model_args} -p={prompt}` | 省略模型参数时为 `--mode auto --sandbox -p={prompt}` |
-| `--model-args` | `--model {model}` | 仅传 `--model` 时展开 |
+| 可写（`work`） | `--write-args "--mode auto --sandbox {model_args} -p={prompt}"`，`--model-args "--model {model}"` | 能写文件、运行命令；T005–T007 均由它在隔离 worktree 中实现 |
+| 只读（`ask` / `review`） | 暂无可用模板 `[待验证]` | 见下 |
 
-- **只读机制说明**：`agy` 的 `plan` 模式在非交互运行时，遇到需要授权的工具会自动拒绝并且不输出任何内容（只放行几条 git 命令也一样），所以只读模板要加 `--dangerously-skip-permissions`；写入由 `plan` 模式自身拦截。2026-12-15 实测试跑结果：`readonly_ok`、`can_read_files`、`can_run_commands`、`can_read_external` 均为 true，试跑中要求新建文件的操作被拦下。这一点必须靠 `agent.py probe` 实测确认，CLI 升级后会自动重测。
+- **只读试跑均未通过**：
+  - `--mode plan` 在非交互运行时，遇到需要授权的工具会自动拒绝，并且什么都不输出。
+  - 加 `--dangerously-skip-permissions`，或用 `--settings` 的 `permissions.allow` 只放行 `command(git …)`，都能正常回复，但都会按要求新建 `written.txt`，`readonly_ok` 为 false。
+  - 第一次试跑碰巧没写入，之后多次复现都会写入。这正说明只读不能凭参数名推断，必须靠 `agent.py probe` 实测；`dispatch.py` 会因此拒绝把它用作审查方。
+- **结论**：在找到能通过试跑的只读写法之前，`agy` 只用于 `work`；审查请选其他已通过试跑的 Agent。
 
 ---
 
