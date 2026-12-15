@@ -69,6 +69,9 @@ def lock_holder(lock: Path) -> str:
     return "unknown"
 
 
+_IS_WINDOWS = os.name == "nt"
+
+
 @contextmanager
 def creation_lock(tasks: Path):
     # Different slugs can have the same ID. Serialize the scan and write, including scope checks.
@@ -76,17 +79,25 @@ def creation_lock(tasks: Path):
     lock = tasks / ".task-new.lock"
     owner = lock / "owner.txt"
     deadline = time.monotonic() + 5
+    last_denied: OSError | None = None
     while True:
         try:
             lock.mkdir()
             break
         except FileExistsError:
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"Timed out waiting for task creation lock: {lock} (owner: {lock_holder(lock)}). "
-                    "确认没有建卡进程在运行后手动删除该目录"
-                ) from None
-            time.sleep(0.02)
+            last_denied = None
+        except PermissionError as exc:
+            # Windows reports a lock directory another process is still deleting as access denied: busy, retry.
+            if not _IS_WINDOWS:
+                raise
+            last_denied = exc
+        if time.monotonic() >= deadline:
+            denied = f" Last error: {last_denied}." if last_denied is not None else ""
+            raise TimeoutError(
+                f"Timed out waiting for task creation lock: {lock} (owner: {lock_holder(lock)}).{denied} "
+                "确认没有建卡进程在运行后手动删除该目录"
+            ) from None
+        time.sleep(0.02)
     try:
         with owner.open("x", encoding="utf-8") as stream:
             now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")

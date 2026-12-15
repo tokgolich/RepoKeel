@@ -104,15 +104,20 @@ def get_lock_dir(repo: Path, is_git: bool) -> Path:
     return repo / "tasks" / ".agent-claim.lock"
 
 
+_IS_WINDOWS = os.name == "nt"
+
+
 def acquire_lock(lock_dir: Path, timeout: float = 5.0) -> None:
     lock_dir.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout
+    last_denied: OSError | None = None
     while True:
         try:
             lock_dir.mkdir(parents=False, exist_ok=False)
             (lock_dir / "owner.txt").write_text(f"pid={os.getpid()} ts={time.time()}\n", encoding="utf-8")
             return
         except FileExistsError:
+            last_denied = None
             try:
                 age = time.time() - lock_dir.stat().st_mtime
                 if age > STALE_LOCK_SECONDS:
@@ -120,9 +125,15 @@ def acquire_lock(lock_dir: Path, timeout: float = 5.0) -> None:
                     continue
             except FileNotFoundError:
                 continue
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Could not acquire claim lock: {lock_dir}")
-            time.sleep(0.05)
+        except PermissionError as exc:
+            # Windows reports a lock directory another process is still deleting as access denied: busy, retry.
+            if not _IS_WINDOWS:
+                raise
+            last_denied = exc
+        if time.monotonic() >= deadline:
+            denied = f" Last error: {last_denied}." if last_denied is not None else ""
+            raise TimeoutError(f"Could not acquire claim lock: {lock_dir}.{denied}")
+        time.sleep(0.05)
 
 
 def check_card_clean(repo: Path, rel_path: str) -> None:

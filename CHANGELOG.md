@@ -7,7 +7,8 @@
   - double-quoted escapes (as `task.py` writes them) are decoded, and `''` inside single quotes is one quote;
   - unquoted values still drop a ` # comment`.
 - `session.py` and the `write_scope` readers in `dispatch.py` and `validate.py` had their own copies of the old rule; they now share `clean_scalar`. A comment-only `write_scope` item (`- # note`) is now ignored in `dispatch.py`; before, it was read as a scope named `# note`.
-- Added regression scenario 90.
+- **Fixed (since v2.6.0): Windows lock-directory races in `task.py new` and `claim.py`.** Windows reports creating a lock directory that another process is still deleting as access denied, so concurrent card creation or claiming could fail with `PermissionError` (seen once in CI). As with the `state.json` lock in v2.8.0, that now counts as a busy lock and is retried until the usual timeout, and the timeout message names the last error; on other systems `PermissionError` still fails immediately.
+- Added regression scenarios 90 and 91.
 
 ## v2.8.0 (2026-12-15)
 

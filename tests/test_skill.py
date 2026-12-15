@@ -5643,5 +5643,68 @@ print(json.dumps(payload, ensure_ascii=False))
             self.assertEqual(disp.parse_card(card_path)["scopes"], ["src/a.py", "docs/#notes"])
             self.assertEqual(val_mod.parse_write_scopes(card_path)[2], ["src/a.py", "docs/#notes"])
 
+    def test_91_windows_lock_dir_busy_is_retried(self) -> None:
+        """Windows reports creating a lock directory that another process is still deleting as access
+        denied; task.py and claim.py treat that as a busy lock and retry. Elsewhere it is a real error."""
+        from unittest import mock
+        import claim as claim_mod
+        import task as task_mod
+
+        real_mkdir = Path.mkdir
+
+        def make_flaky(target_name: str, calls: dict):
+            def flaky_mkdir(self, *args, **kwargs):
+                if self.name == target_name:
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        raise PermissionError(13, "Access is denied", str(self))
+                return real_mkdir(self, *args, **kwargs)
+            return flaky_mkdir
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            tasks = root / "tasks"
+            for module, lock_name, acquire in (
+                (task_mod, ".task-new.lock", lambda: task_mod.creation_lock(tasks)),
+                (claim_mod, "lock", None),
+            ):
+                with self.subTest(module=module.__name__):
+                    calls = {"n": 0}
+                    lock_dir = root / "claim" / "lock"
+                    with mock.patch.object(module, "_IS_WINDOWS", True), \
+                            mock.patch.object(Path, "mkdir", make_flaky(lock_name, calls)):
+                        if acquire is not None:
+                            with acquire():
+                                pass
+                        else:
+                            claim_mod.acquire_lock(lock_dir)
+                            shutil.rmtree(lock_dir)
+                    self.assertEqual(calls["n"], 2, "busy lock must be retried once, then acquired")
+                    calls["n"] = 0
+                    with mock.patch.object(module, "_IS_WINDOWS", False), \
+                            mock.patch.object(Path, "mkdir", make_flaky(lock_name, calls)):
+                        with self.assertRaises(PermissionError):
+                            if acquire is not None:
+                                with acquire():
+                                    pass
+                            else:
+                                claim_mod.acquire_lock(lock_dir)
+                    # A lock directory that can never be created ends in a timeout naming the error.
+                    def always_denied(self, *args, _name=lock_name, **kwargs):
+                        if self.name == _name:
+                            raise PermissionError(13, "Access is denied", str(self))
+                        return real_mkdir(self, *args, **kwargs)
+
+                    with mock.patch.object(module, "_IS_WINDOWS", True), \
+                            mock.patch.object(Path, "mkdir", always_denied), \
+                            mock.patch.object(module.time, "monotonic", side_effect=[0.0, 60.0]):
+                        with self.assertRaises(TimeoutError) as denied:
+                            if acquire is not None:
+                                with acquire():
+                                    pass
+                            else:
+                                claim_mod.acquire_lock(lock_dir)
+                    self.assertIn("Access is denied", str(denied.exception))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
