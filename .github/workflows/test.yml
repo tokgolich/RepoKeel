@@ -23,6 +23,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Test the pushed commit itself, not GitHub's PR merge commit, so a green run
+          # matches the exact SHA that release.md fast-forwards onto main and tags.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
