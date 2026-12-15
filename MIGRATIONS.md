@@ -4,6 +4,22 @@
 
 ---
 
+## Unreleased（Skill 增量，不改框架版本号 `2026-12-13`：设计与规格一致性检查）
+
+### 新增机制
+- `spec.py check "<dir>" <规格目录>`：只读机械检查设计与规格是否一致（AC 覆盖、编号、状态顺序、规格指纹）。
+- `spec.py confirm-design "<dir>" <规格目录>`：用户确认设计后运行，把 `design.md` 标为已确认并记录 `spec.md` 的指纹；之后规格正文再改，设计即视为过期。
+- `dispatch.py work` 在机械检查不通过时拒绝派活；`validate.py` 对进行中的任务报错、`todo` 告警、`done` 不检查；`dispatch.py review --card` 的审查单附上检查结果。
+- `dispatch.py review --spec <规格目录>`：让另一个 Agent 只读核对设计是否违背规格（可选，花一次 Agent 额度）。
+
+### 增量升级检查项
+- [ ] **在途任务（非 `done`）补确认**：对每个引用了 `spec:` 的未完成任务，运行 `spec.py check`；报 `design_unconfirmed` / `fingerprint_missing` 时，确认设计无误后运行 `spec.py confirm-design`，否则派活被拒、`validate.py` 报错。`done` 的任务无需处理。
+- [ ] 规格状态须为「已确认」或「已实现」、设计须为「已确认」才能派活；还在写的草稿（任务 `todo`）只告警。
+- [ ] 设计的测试策略须逐条列出规格的 AC（`AC-1～AC-3` 区间与一行多个都算）；标题为「测试计划」或「测试方案」也认。
+- [ ] 新建的 `design.md` 多一行「基于规格指纹」，测试策略表多一行 AC-2，与规格模板的两条 AC 对齐；已有设计无需手动加，`confirm-design` 会自动插入。
+
+---
+
 ## v2.8.1（Skill 补丁，不改框架版本号 `2026-12-13`：任务卡引号内的 `#` 不再被截断）
 
 ### 增量升级检查项

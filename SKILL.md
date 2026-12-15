@@ -20,7 +20,7 @@ description: >-
 | `handoff` | 今天先到这，写交接日志 | `python3 <skill>/scripts/session.py handoff "<dir>" --agent <me> --done "..." --next "..."` |
 | `agent` | 查看、发现、接入或配置本机 Agent | 读 [references/agents.md](./references/agents.md)，按流程调用 `python3 <skill>/scripts/agent.py <find\|save\|probe\|consent\|prefer\|fallback\|status> ...` |
 | `dispatch` | 让本机任意 AI CLI（如 Codex / Claude / Gemini 等）写、审、看（**首次使用须先问用户**） | `python3 <skill>/scripts/dispatch.py <scan\|ask\|work\|review> ...`（流程见 [references/agents.md](./references/agents.md)） |
-| `spec` | 写需求规格/技术设计、记录架构决策（A 档需求先走这步） | `python3 <skill>/scripts/spec.py new "<dir>" "<需求标题>"`；决策用 `spec.py adr "<dir>" "<决策标题>"`（流程见 Profile A 第 8 节） |
+| `spec` | 写需求规格/技术设计、确认设计、核对设计与规格一致、记录架构决策（A 档需求先走这步） | `python3 <skill>/scripts/spec.py new "<dir>" "<需求标题>"`；用户确认设计后 `spec.py confirm-design "<dir>" <规格目录>`；一致性用 `spec.py check`（机械）或 `dispatch.py review` 的设计审查模式（语义，调 Agent）；决策用 `spec.py adr "<dir>" "<决策标题>"`（流程见 Profile A 第 8 节） |
 | `release` | 发版、发 vX.Y.Z、打标签发布（合并 / 打标签 / 推送前须用户确认） | 读 [references/release.md](./references/release.md) 按清单执行；提交后先跑 `python3 <skill>/scripts/release.py check "<dir>" <X.Y.Z>`（只读） |
 | `task` | 按技术设计建任务卡（自动编号、查写入边界重叠） | `python3 <skill>/scripts/task.py new "<dir>" "<任务标题>" --scope <路径> --spec <规格目录>` |
 | `claim` | 原子认领/流转任务卡 | `python3 <skill>/scripts/claim.py <claim\|renew\|status\|release> "<dir>" <card> --agent <me>` |
@@ -38,6 +38,8 @@ python3 <skill>/scripts/bootstrap.py "<dir>" --name "<名>" --summary "<定位>"
 
 # 规格驱动开发：需求规格 + 技术设计 → 任务卡（frontmatter 写 spec: <规格目录>）→ 派活/审查自动带上规格
 python3 <skill>/scripts/spec.py new "<dir>" "<需求标题>" [--slug <ascii>]
+python3 <skill>/scripts/spec.py check "<dir>" <规格目录>              # 只读：AC 覆盖、状态顺序、规格指纹
+python3 <skill>/scripts/spec.py confirm-design "<dir>" <规格目录> [--by <确认人>] [--dry-run]   # 用户确认设计后：标为已确认并记录规格指纹
 python3 <skill>/scripts/spec.py adr "<dir>" "<决策标题>"
 
 # 建任务卡（自动分配 T 号；与未完成卡的 write_scope 重叠、编号重复、依赖或规格缺失时拒绝；--dry-run 只预览）
@@ -62,6 +64,7 @@ python3 <skill>/scripts/agent.py status "<dir>"
 python3 <skill>/scripts/dispatch.py scan
 python3 <skill>/scripts/dispatch.py work "<dir>" tasks/T001-xxx.md --to codex --worktree
 python3 <skill>/scripts/dispatch.py review "<dir>" [--to claude] [--card tasks/T001-xxx.md] [--implementer <id>]
+python3 <skill>/scripts/dispatch.py review "<dir>" --spec <规格目录> [--to codex]   # 设计审查：只读核对 design.md 是否忠实于 spec.md（不带 Diff）
 python3 <skill>/scripts/dispatch.py ask "<dir>" --to gemini --prompt "<问题>"
 ```
 

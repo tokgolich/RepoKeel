@@ -88,5 +88,45 @@
       "Diff 基线：`HEAD`（",
       "判断问题是否为「既有问题」时以该基线的代码为准。"
     ]
+  },
+  {
+    "name": "review brief separates design drift from code drift (design-spec AC-8)",
+    "command": "review",
+    "must_contain": [
+      "并核对 design.md 是否偏离 spec.md：设计本身违背验收标准、越出「不做」或突破「防护边界」的问题，单列为「设计偏离规格」，与「代码偏离设计」分开；由此导致的 AC 不满足照常分级。",
+      "【设计与规格机械检查】通过（AC 覆盖、状态顺序、规格指纹均无问题）。"
+    ]
+  },
+  {
+    "name": "design review brief is read-only and embeds spec + design (design-spec AC-9)",
+    "command": "review_spec",
+    "must_contain": [
+      "【RepoKeel 设计审查｜只读】严禁修改任何文件、严禁执行 git commit；只审查技术设计是否忠实于需求规格，不审查代码。",
+      "（内容已内嵌如下，无需在工作目录中查找）",
+      "【设计与规格机械检查】未通过：\n- design_unconfirmed：",
+      "/spec.md ---",
+      "/design.md ---",
+      "请严格按以下设计审查规范输出结论："
+    ]
+  },
+  {
+    "name": "design review rubric checks every AC, non-goals and guard rails (design-spec AC-9)",
+    "command": "review_spec",
+    "must_contain": [
+      "`spec.md` 的每条 AC 一行，写 `AC-n：一致 / 冲突 / 未涉及｜依据`。",
+      "**越出「不做」**：设计里做了规格「不做（Non-goals）」明确排除的事",
+      "**突破「防护边界」**",
+      "规格本身有问题时，作为「规格问题」单独提出",
+      "任一 AC 为「冲突」或「未涉及」、存在「越出不做」或「突破防护边界」、或有高风险问题时判「退回」"
+    ]
+  },
+  {
+    "name": "design review replays the v2.4.1 conflict (design-spec AC-10)",
+    "command": "review_spec",
+    "must_contain": [
+      "不读取 `.py` 文件内容（含 `setup.py`，只看文件名与位置）。",
+      "读取 `setup.py` 正文，出现 `pytest` 字样",
+      "- **AC-3**：假如有 pytest 线索"
+    ]
   }
 ]

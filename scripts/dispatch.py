@@ -34,6 +34,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_DIR = SCRIPT_DIR.parent
 DEFAULT_AGENTS_FILE = SKILL_DIR / "agents.json"
 REVIEW_TEMPLATE = SKILL_DIR / "templates" / "REVIEW.md"
+DESIGN_REVIEW_TEMPLATE = SKILL_DIR / "templates" / "DESIGN-REVIEW.md"
 
 sys.path.insert(0, str(SCRIPT_DIR))
 import agent  # noqa: E402
@@ -41,8 +42,11 @@ import claim  # noqa: E402
 from _common import (  # noqa: E402
     SPEC_EMBED_LIMIT,
     CardFieldError,
+    check_spec_consistency,
     clean_scalar,
     ensure_utf8_stdio,
+    format_issues,
+    has_unfilled,
     load_spec_bundle,
     main_worktree_root,
     parse_card_field,
@@ -496,9 +500,14 @@ def parse_card(card_path: Path) -> dict:
     return meta
 
 
-def spec_brief(repo: Path, spec_ref: str, for_review: bool) -> str:
-    """Embed spec.md / design.md into a brief. Specs may live in ignored docs/internal/ that a fresh
-    worktree does not contain, so the content is inlined. Missing or unfilled specs block dispatch."""
+def consistency_note(issues: list[dict[str, str]]) -> str:
+    """Mechanical spec/design check result as shown to reviewers (spec.py check)."""
+    if not issues:
+        return "【设计与规格机械检查】通过（AC 覆盖、状态顺序、规格指纹均无问题）。\n"
+    return "【设计与规格机械检查】未通过：\n" + "".join(f"- {i['code']}：{i['detail']}\n" for i in issues)
+
+
+def _load_spec_for_brief(repo: Path, spec_ref: str) -> dict:
     b = load_spec_bundle(repo, spec_ref)
     if b["error"]:
         raise RuntimeError(f"Task card spec is invalid: {b['error']}")
@@ -509,22 +518,59 @@ def spec_brief(repo: Path, spec_ref: str, for_review: bool) -> str:
             f"Spec files {b['too_long']} under {spec_ref} exceed {SPEC_EMBED_LIMIT} characters; "
             "split the requirement instead of sending a truncated spec"
         )
+    return b
+
+
+def _embedded_spec(spec_ref: str, files: dict[str, str]) -> str:
+    return "".join(f"--- {spec_ref}/{name} ---\n{txt}\n" for name, txt in files.items())
+
+
+def spec_brief(repo: Path, spec_ref: str, for_review: bool) -> str:
+    """Embed spec.md / design.md into a brief. Specs may live in ignored docs/internal/ that a fresh
+    worktree does not contain, so the content is inlined. Missing or unfilled specs, and (for work) a
+    design that fails the mechanical consistency check, block dispatch; a review still runs and is told
+    the check result."""
+    b = _load_spec_for_brief(repo, spec_ref)
     if b["unfilled"] and not for_review:
         raise RuntimeError(
             f"Spec not ready: {b['unfilled']} under {spec_ref} still contain '[待填写' markers; "
             "finish and confirm the spec/design before dispatching work"
         )
-    parts = []
-    for name, txt in b["files"].items():
-        parts.append(f"--- {spec_ref}/{name} ---\n{txt}\n")
+    issues = check_spec_consistency(b["files"])
+    if issues and not for_review:
+        raise RuntimeError(
+            f"Spec/design inconsistent under {spec_ref}: {format_issues(issues)}. "
+            f"Fix them and run `spec.py confirm-design <repo> {spec_ref}` after the user confirms the design"
+        )
     head = (
         "【关联规格】请逐条对照 spec.md 的验收标准（AC-1、AC-2…）审查，并为每条 AC 给出「满足 / 不满足 / 无法验证」及依据。\n"
         "并对照 spec.md 的「防护边界」判断问题是否阻断：落在「不防」或超出承诺范围的问题单列为「边界外（登记为已知限制）」，不阻断合并。\n"
+        "并核对 design.md 是否偏离 spec.md：设计本身违背验收标准、越出「不做」或突破「防护边界」的问题，单列为「设计偏离规格」，"
+        "与「代码偏离设计」分开；由此导致的 AC 不满足照常分级。\n"
+        + consistency_note(issues)
         if for_review
         else "【关联规格】实现必须满足 spec.md 的每条验收标准（AC），按 design.md 的方案与接口实现；"
         "如发现规格或设计有问题，停下来回报，不要自行改动规格。\n"
     )
-    return head + "".join(parts)
+    return head + _embedded_spec(spec_ref, b["files"])
+
+
+def design_review_prompt(workdir: Path, repo: Path, spec_ref: str, rubric: str) -> str:
+    """Read-only semantic review of design.md against spec.md (`review --spec`, no diff)."""
+    b = _load_spec_for_brief(repo, spec_ref)
+    if has_unfilled(b["files"]["spec.md"]) or has_unfilled(b["files"]["design.md"], skip_confirmer=True):
+        raise RuntimeError(
+            f"Spec not ready: {spec_ref} still contains '[待填写' markers; finish spec.md / design.md before a design review"
+        )
+    return (
+        "【RepoKeel 设计审查｜只读】严禁修改任何文件、严禁执行 git commit；只审查技术设计是否忠实于需求规格，不审查代码。\n"
+        f"工作目录：{workdir}\n"
+        f"规格目录：`{spec_ref}`（内容已内嵌如下，无需在工作目录中查找）\n"
+        + consistency_note(check_spec_consistency(b["files"]))
+        + "\n"
+        + _embedded_spec(spec_ref, b["files"])
+        + f"\n请严格按以下设计审查规范输出结论：\n{rubric}\n"
+    )
 
 
 def card_spec_ref(card_path: Path) -> str:
@@ -1475,46 +1521,64 @@ def _truncate_diff_for_cmd_agent(raw_diff: str, diff_cmd: list[str]) -> tuple[st
 
 def cmd_review(args: argparse.Namespace) -> dict[str, Any]:
     repo = Path(args.repo).resolve()
-    if args.base:
-        r_chk = subprocess.run(["git", "rev-parse", "--verify", args.base], cwd=str(repo), capture_output=True, text=True)
-        if r_chk.returncode != 0:
-            raise RuntimeError(f"Invalid --base git ref '{args.base}'.")
-        diff_cmd = ["git", "diff", args.base]
-        base_ref = args.base
-    else:
-        has_head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=str(repo), capture_output=True).returncode == 0
-        diff_cmd = ["git", "diff", "HEAD"] if has_head else ["git", "diff"]
-        base_ref = "HEAD" if has_head else ""
-    # Name the base commit: the rubric grades pre-existing issues against it
-    base_sha = ""
-    if base_ref:
-        r_sha = subprocess.run(["git", "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"],
-                               cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace")
-        base_sha = r_sha.stdout.strip() if r_sha.returncode == 0 else ""
-    base_line = (
-        f"Diff 基线：`{base_ref}`（{base_sha or '无法解析为提交'}）；待审查 Diff 为该基线与当前工作树的差异，"
-        "判断问题是否为「既有问题」时以该基线的代码为准。\n"
-        if base_ref
-        else "Diff 基线：仓库尚无提交，所有内容都视为本次改动。\n"
-    )
-
-    r_diff = subprocess.run(diff_cmd, cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace")
-    raw_diff = r_diff.stdout.rstrip("\n")
-
-    # Include untracked file list so new modules are never silently skipped
-    r_untracked = subprocess.run(
-        ["git", "ls-files", "--others", "--exclude-standard"],
-        cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace",
-    )
-    untracked_files = [l.strip() for l in r_untracked.stdout.splitlines() if l.strip()] if r_untracked.returncode == 0 else []
-
-    rubric = REVIEW_TEMPLATE.read_text(encoding="utf-8") if REVIEW_TEMPLATE.is_file() else ""
+    spec_ref = (getattr(args, "spec", "") or "").strip()
+    mode = "design" if spec_ref else "diff"
     card_note = ""
     card_owner = ""
-    if args.card:
-        card_note, card_owner = _review_card_and_owner(repo, args.card)
+    if mode == "design":
+        # Semantic design review: spec.md + design.md only, no diff, no task card
+        if args.card or args.base:
+            raise ValueError("--spec reviews a design against its spec; it cannot be combined with --card or --base")
+        rubric = DESIGN_REVIEW_TEMPLATE.read_text(encoding="utf-8")
+        design_review_prompt(repo, repo, spec_ref, rubric)  # refuse unready / invalid specs before anything else
+        diff_cmd: list[str] = []
+        raw_diff = ""
+        base_ref = base_sha = base_line = ""
+        untracked_files: list[str] = []
+    else:
+        if args.base:
+            r_chk = subprocess.run(["git", "rev-parse", "--verify", args.base], cwd=str(repo), capture_output=True, text=True)
+            if r_chk.returncode != 0:
+                raise RuntimeError(f"Invalid --base git ref '{args.base}'.")
+            diff_cmd = ["git", "diff", args.base]
+            base_ref = args.base
+        else:
+            has_head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=str(repo), capture_output=True).returncode == 0
+            diff_cmd = ["git", "diff", "HEAD"] if has_head else ["git", "diff"]
+            base_ref = "HEAD" if has_head else ""
+        # Name the base commit: the rubric grades pre-existing issues against it
+        base_sha = ""
+        if base_ref:
+            r_sha = subprocess.run(["git", "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"],
+                                   cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace")
+            base_sha = r_sha.stdout.strip() if r_sha.returncode == 0 else ""
+        base_line = (
+            f"Diff 基线：`{base_ref}`（{base_sha or '无法解析为提交'}）；待审查 Diff 为该基线与当前工作树的差异，"
+            "判断问题是否为「既有问题」时以该基线的代码为准。\n"
+            if base_ref
+            else "Diff 基线：仓库尚无提交，所有内容都视为本次改动。\n"
+        )
+
+        r_diff = subprocess.run(diff_cmd, cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace")
+        raw_diff = r_diff.stdout.rstrip("\n")
+
+        # Include untracked file list so new modules are never silently skipped
+        r_untracked = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard"],
+            cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        untracked_files = [l.strip() for l in r_untracked.stdout.splitlines() if l.strip()] if r_untracked.returncode == 0 else []
+
+        rubric = REVIEW_TEMPLATE.read_text(encoding="utf-8") if REVIEW_TEMPLATE.is_file() else ""
+        if args.card:
+            card_note, card_owner = _review_card_and_owner(repo, args.card)
 
     implementer = _normalize_agent_id(card_owner) or _normalize_agent_id(args.implementer)
+
+    def build_prompt(workdir: Path, diff_txt: str) -> str:
+        if mode == "design":
+            return design_review_prompt(workdir, repo, spec_ref, rubric)
+        return _format_review_prompt(workdir, base_line, card_note, untracked_block, rubric, diff_txt)
 
     untracked_block = ""
     if untracked_files:
@@ -1541,21 +1605,23 @@ def cmd_review(args: argparse.Namespace) -> dict[str, Any]:
             "alternatives": alts,
             "truncated": False,
             "untracked_files": untracked_files,
+            "mode": mode,
         }
 
     if args.dry_run:
         diff_txt, truncated, diff_delivery = _truncate_diff_for_cmd_agent(raw_diff, diff_cmd)
-        prompt = _format_review_prompt(repo, base_line, card_note, untracked_block, rubric, diff_txt)
+        prompt = build_prompt(repo, diff_txt)
         return {
             "ok": True,
             "action": "review",
+            "mode": mode,
             "dry_run": True,
             "to": primary_id,
             "diff_base": base_ref,
             "diff_base_sha": base_sha,
             "diff_bytes": len(diff_txt),
             "truncated": truncated,
-            "diff_delivery": diff_delivery,
+            "diff_delivery": "none" if mode == "design" else diff_delivery,
             "untracked_files": untracked_files,
             "prompt": prompt,
         }
@@ -1623,7 +1689,7 @@ def cmd_review(args: argparse.Namespace) -> dict[str, Any]:
 
             if prepared["test_override"]:
                 diff_txt, truncated, diff_delivery = _truncate_diff_for_cmd_agent(raw_diff, diff_cmd)
-                prompt_to_send = _format_review_prompt(workdir, base_line, card_note, untracked_block, rubric, diff_txt)
+                prompt_to_send = build_prompt(workdir, diff_txt)
             else:
                 probe_rec = prepared["probe_record"] or {}
                 can_run_commands = bool(probe_rec.get("can_run_commands"))
@@ -1637,13 +1703,13 @@ def cmd_review(args: argparse.Namespace) -> dict[str, Any]:
 
                 if can_run_commands:
                     diff_txt, truncated, diff_delivery = _truncate_diff_for_cmd_agent(raw_diff, diff_cmd)
-                    prompt_to_send = _format_review_prompt(workdir, base_line, card_note, untracked_block, rubric, diff_txt)
+                    prompt_to_send = build_prompt(workdir, diff_txt)
                 elif uses_stdin:
                     truncated = False
                     diff_delivery = "inline_full"
-                    prompt_to_send = _format_review_prompt(workdir, base_line, card_note, untracked_block, rubric, review_diff)
+                    prompt_to_send = build_prompt(workdir, review_diff)
                 else:
-                    full_prompt = _format_review_prompt(workdir, base_line, card_note, untracked_block, rubric, review_diff)
+                    full_prompt = build_prompt(workdir, review_diff)
                     try:
                         test_argv, _ = agent.expand_template(
                             prepared["agent_cfg"],
@@ -1706,6 +1772,8 @@ def cmd_review(args: argparse.Namespace) -> dict[str, Any]:
                         last_res = fail
                         continue
 
+            if mode == "design" and diff_delivery != "file":
+                diff_delivery = "none"  # nothing but spec.md / design.md is sent
             try:
                 res = _execute_prepared(
                     prepared,
@@ -1791,6 +1859,7 @@ def cmd_review(args: argparse.Namespace) -> dict[str, Any]:
 
     try:
         result = _attempt_reviewers()
+        result["mode"] = mode
     finally:
         if iso_box["info"] is not None:
             remove_readonly_copy(iso_box["info"])
@@ -1824,12 +1893,14 @@ def main() -> int:
     p_work.add_argument("--timeout", type=int, default=300, help="Timeout in seconds")
     p_work.add_argument("--dry-run", action="store_true", help="Render work brief without executing")
 
-    p_rev = sub.add_parser("review", help="Run an independent read-only review with REVIEW.md rubric")
+    p_rev = sub.add_parser("review", help="Run an independent read-only review with REVIEW.md rubric (or a design review with --spec)")
     p_rev.add_argument("repo", nargs="?", default=".", help="Repository directory")
     p_rev.add_argument("--to", default="", help="Optional reviewer agent id (defaults to project's remembered reviewer)")
     p_rev.add_argument("--card", default="", help="Optional task card path")
     p_rev.add_argument("--implementer", default="", help="Optional implementer agent id (used when --card has no owner)")
     p_rev.add_argument("--base", default="", help="Optional git base ref for diff (e.g. main)")
+    p_rev.add_argument("--spec", default="",
+                       help="Review design.md against spec.md in this spec folder (no diff; not with --card/--base)")
     p_rev.add_argument("--model", default="", help="Optional model override")
     p_rev.add_argument("--timeout", type=int, default=180, help="Timeout in seconds")
     p_rev.add_argument("--dry-run", action="store_true", help="Render review brief without executing")

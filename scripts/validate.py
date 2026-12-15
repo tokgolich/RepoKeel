@@ -14,7 +14,8 @@
 10. HANDOFF.md recent index entries <= 10 (warning by default; error under --strict)
 11. No leftover merged worktrees under .worktrees/ (warning by default; error under --strict)
 12. Spec gate: task cards with `spec:` point to an in-repo folder holding spec.md + design.md;
-    unfilled '[待填写' markers or over-long files are an error once the task leaves 'todo' (warning while todo)
+    unfilled '[待填写' markers or over-long files are an error once the task leaves 'todo' (warning while todo);
+    so is a failed spec/design consistency check (spec.py check), except for 'done' tasks, which are not re-checked
 """
 
 from __future__ import annotations
@@ -32,9 +33,11 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from _common import (  # noqa: E402
     SPEC_DRAFT_OK_STATUSES,
     CardFieldError,
+    check_spec_consistency,
     clean_scalar,
     ensure_utf8_stdio,
     git_tracked_under,
+    format_issues,
     infer_coord_ref,
     load_spec_bundle,
     main_worktree_root,
@@ -428,6 +431,13 @@ def validate_workspace(root: Path, strict: bool = False, since_ref: str = "") ->
                 msg = f"Task {tid} ({st}): {b['too_long']} under {spec_ref} are too long to embed; split the requirement"
                 (warnings if draft_ok else errors).append(msg)
                 spec_issues.append(tid)
+            # Design/spec consistency (AC coverage, status order, spec fingerprint); finished tasks are not re-checked
+            if st != "done":
+                consistency = check_spec_consistency(b["files"])
+                if consistency:
+                    msg = f"Task {tid} ({st}): spec/design under {spec_ref} inconsistent: {format_issues(consistency)}"
+                    (warnings if draft_ok else errors).append(msg)
+                    spec_issues.append(tid)
     checks["spec_gate_issues"] = sorted(set(spec_issues))
 
     # 10. HANDOFF.md index limit (<= 10)

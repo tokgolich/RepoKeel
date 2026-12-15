@@ -85,6 +85,7 @@ python3 scripts/detect.py /path/to/repo --guide
 python3 scripts/bootstrap.py /path/to/repo --summary "一句话定位" --dry-run
 python3 scripts/validate.py /path/to/repo --strict
 python3 scripts/spec.py new /path/to/repo "用户登录"
+python3 scripts/spec.py check /path/to/repo docs/internal/specs/20261215-login
 python3 scripts/release.py check /path/to/repo 2.3.0
 python3 scripts/session.py resume /path/to/repo --agent codex
 python3 scripts/claim.py claim /path/to/repo tasks/T001-core.md --agent codex --instance 1
@@ -93,7 +94,7 @@ python3 scripts/dispatch.py review /path/to/repo --to claude
 
 ### 运行回归测试
 
-内置 **91 场景** 回归测试（含三平台 GitHub Actions CI 与文档-参数一致性 lint）：
+内置 **96 场景** 回归测试（含三平台 GitHub Actions CI 与文档-参数一致性 lint）：
 
 ```bash
 python3 tests/test_skill.py

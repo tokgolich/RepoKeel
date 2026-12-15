@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import hashlib
 import json
 import os
 import re
@@ -573,7 +574,7 @@ class TestRepoKeel(unittest.TestCase):
             # Also collect subcommand --help flags
             for sub in (
                 "claim", "renew", "status", "release", "resume", "handoff",
-                "scan", "ask", "work", "review", "new", "adr",
+                "scan", "ask", "work", "review", "new", "adr", "check", "confirm-design",
                 "find", "save", "probe", "consent", "prefer", "fallback",
             ):
                 r = subprocess.run([PYTHON, str(py), sub, "--help"], capture_output=True, text=True)
@@ -1289,10 +1290,32 @@ class TestRepoKeel(unittest.TestCase):
 
 
     def _fill_spec(self, folder: Path) -> None:
-        """Simulate a completed and confirmed spec/design: replace every '[待填写…]' marker."""
+        """Simulate a completed and confirmed spec/design: replace every '[待填写…]' marker, mark the spec
+        confirmed and confirm the design (AC coverage + spec fingerprint), as `spec.py confirm-design` would."""
         for name in ("spec.md", "design.md"):
             f = folder / name
             f.write_text(re.sub(r"\[待填写[^\]]*\]", "已填写", f.read_text(encoding="utf-8")), encoding="utf-8")
+        spec = folder / "spec.md"
+        spec.write_text(spec.read_text(encoding="utf-8").replace("- **状态**：草稿", "- **状态**：已确认", 1), encoding="utf-8")
+        self._confirm_spec(folder)
+
+    def _confirm_spec(self, folder: Path) -> None:
+        """Re-confirm a test design after its spec changed: cover every spec AC in the test strategy table
+        and record the current spec fingerprint (fixture shortcut for `spec.py confirm-design`)."""
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        import _common
+        import spec as spec_mod
+        spec_txt = (folder / "spec.md").read_text(encoding="utf-8")
+        design = folder / "design.md"
+        txt = design.read_text(encoding="utf-8")
+        section = _common.test_section(txt) or ""
+        missing = sorted(set(_common.ac_definitions(spec_txt)) - _common.ac_references(section))
+        if missing:
+            anchor = next(l for l in txt.splitlines() if l.startswith("| AC-"))
+            rows = "".join(f"\n| AC-{n} | 已填写 | 已填写 |" for n in missing)
+            txt = txt.replace(anchor, anchor + rows, 1)
+        txt = spec_mod.confirm_design_text(txt, _common.spec_fingerprint(spec_txt), "用户", "2026-12-15")
+        design.write_text(txt, encoding="utf-8")
 
     def _write_card(self, repo: Path, tid: str, status: str, spec: str, scope: str = "src/") -> Path:
         (repo / "tasks").mkdir(exist_ok=True)
@@ -1437,6 +1460,7 @@ class TestRepoKeel(unittest.TestCase):
                 (p / ref / "spec.md").read_text(encoding="utf-8") + "\n- **AC-9**：唯一标记 SPEC-MARK-42\n",
                 encoding="utf-8",
             )
+            self._confirm_spec(p / ref)
             rc_w, rw = run_script("dispatch.py", "work", str(p), rel_card, "--to", "codex", "--dry-run")
             self.assertEqual(rc_w, 0, rw)
             self.assertIn("【关联规格】", rw["prompt"])
@@ -1484,6 +1508,12 @@ class TestRepoKeel(unittest.TestCase):
                 self.assertFalse([l for l in lines if l.startswith(">") and "[待填写" in l], name)
                 body = "\n".join(l if l.startswith(">") else re.sub(r"\[待填写[^\]]*\]", "已填写", l) for l in lines)
                 (folder / name).write_text(body + "\n", encoding="utf-8")
+            # The templates agree with each other: once the spec is confirmed, confirm-design succeeds unchanged
+            spec = folder / "spec.md"
+            spec.write_text(spec.read_text(encoding="utf-8").replace("- **状态**：草稿", "- **状态**：已确认", 1),
+                            encoding="utf-8")
+            rc_c, rc_res = run_script("spec.py", "confirm-design", str(p), rn["spec_ref"])
+            self.assertEqual(rc_c, 0, rc_res)
             card = self._write_card(p, "T001", "in-progress", rn["spec_ref"])
             rc_v, vres = run_script("validate.py", str(p), "--strict")
             self.assertEqual(rc_v, 0, vres)
@@ -2261,6 +2291,7 @@ class TestRepoKeel(unittest.TestCase):
             self._fill_spec(p / ref)
             (p / ref / "spec.md").write_text(
                 (p / ref / "spec.md").read_text(encoding="utf-8") + "\n- **AC-3**：GOLDEN-AC-MARK\n", encoding="utf-8")
+            self._confirm_spec(p / ref)
             card = self._write_card(p, "T001", "todo", ref, scope="app.py")
             rel = card.relative_to(p).as_posix()
             (p / "app.py").write_text("print(2)\n", encoding="utf-8")
@@ -2276,7 +2307,14 @@ class TestRepoKeel(unittest.TestCase):
             rc_b, rb = run_script("dispatch.py", "review", str(p), "--to", "claude", "--base", head[:12], "--dry-run")
             self.assertEqual(rc_b, 0, rb)
             self.assertIn(f"Diff 基线：`{head[:12]}`（{head}）", rb["prompt"])
-            prompts = {"work": rw["prompt"], "review": rr["prompt"]}
+            # Design review of the v2.4.1 replay sample (spec + design only, no diff)
+            sample_ref = "docs/specs/design-review-v241"
+            shutil.copytree(samples / "design-review-v241", p / sample_ref)
+            rc_s, rs = run_script("dispatch.py", "review", str(p), "--to", "claude", "--spec", sample_ref, "--dry-run")
+            self.assertEqual(rc_s, 0, rs)
+            self.assertEqual((rs["mode"], rs["diff_delivery"]), ("design", "none"))
+            self.assertNotIn("待审查 Diff", rs["prompt"])
+            prompts = {"work": rw["prompt"], "review": rr["prompt"], "review_spec": rs["prompt"]}
             for case in briefs:
                 for needle in case["must_contain"]:
                     self.assertIn(needle, prompts[case["command"]], f"{case['name']}: {needle}")
@@ -5705,6 +5743,306 @@ print(json.dumps(payload, ensure_ascii=False))
                             else:
                                 claim_mod.acquire_lock(lock_dir)
                     self.assertIn("Access is denied", str(denied.exception))
+
+
+    # ---- Design/spec consistency (spec 20261215-design-spec-consistency) ----
+    @staticmethod
+    def _mk_spec(status: str = "已确认", acs=(1, 2, 3), extra: str = "") -> str:
+        defs = "".join(f"- **AC-{n}**：假如 {n}，那么 {n}。\n" for n in acs)
+        return (f"# 需求规格：X\n\n- **状态**：{status}（草稿 → 已确认 → 已实现）\n- **确认人 / 日期**：用户 / 2026-12-15\n\n"
+                f"## 4. 验收标准\n{defs}{extra}\n## 5. 防护边界\n不涉及。\n")
+
+    @staticmethod
+    def _mk_design(status: str = "草稿", rows: str = "| AC-1 | 单元 | t |\n| AC-2 | 单元 | t |\n| AC-3 | 单元 | t |\n",
+                   body: str = "方案。", fp_line: str = "") -> str:
+        return (f"# 技术设计：X\n\n- **状态**：{status}（草稿 → 已确认）\n- **确认人 / 日期**：用户 / 2026-12-15\n{fp_line}\n"
+                f"## 1. 方案概述\n{body}\n\n## 6. 测试策略（逐条对应 AC）\n| 验收标准 | 方式 | 位置 |\n|---|---|---|\n{rows}\n"
+                "## 7. 风险与回滚\n无。\n")
+
+    def test_92_spec_consistency_ac_coverage_and_status(self) -> None:
+        """design-spec AC-1 / AC-2: AC numbering and status order are checked mechanically."""
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        import _common as c
+
+        def codes(spec: str, design: str) -> dict[str, str]:
+            return {i["code"]: i["detail"] for i in c.check_spec_consistency({"spec.md": spec, "design.md": design})}
+
+        # A consistent draft design only reports that it is not confirmed yet
+        self.assertEqual(set(codes(self._mk_spec(), self._mk_design())), {"design_unconfirmed"})
+        # AC-1: an AC missing from the test strategy, one the spec does not define, a duplicate definition
+        got = codes(self._mk_spec(), self._mk_design(rows="| AC-1 | 单元 | t |\n| AC-2 | 单元 | t |\n"))
+        self.assertIn("AC-3", got["ac_not_covered"])
+        self.assertNotIn("AC-1", got["ac_not_covered"])
+        got = codes(self._mk_spec(), self._mk_design(body="另见 AC-4。"))
+        self.assertIn("AC-4", got["ac_unknown"])
+        got = codes(self._mk_spec(acs=(1, 2, 2, 3)), self._mk_design())
+        self.assertIn("AC-2", got["ac_duplicate"])
+        # Covering forms: a range (～ ~ – —) and several ACs on one row; AC-10 is not AC-1
+        for rows in ("| AC-1～AC-3 | 单元 | t |\n", "| AC-1~AC-3 | 单元 | t |\n", "| AC-1–AC-3 | 单元 | t |\n",
+                     "| AC-1 / AC-3 | 单元 | t |\n| AC-2 | 单元 | t |\n"):
+            self.assertNotIn("ac_not_covered", codes(self._mk_spec(), self._mk_design(rows=rows)), rows)
+        got = codes(self._mk_spec(acs=(1, 10)), self._mk_design(rows="| AC-10 | 单元 | t |\n"))
+        self.assertIn("AC-1", got["ac_not_covered"])
+        # Only `- **AC-n` lines define an AC: prose mentions do not
+        spec = self._mk_spec(extra="说明：AC-5 见后续需求。\n")
+        self.assertEqual(c.ac_definitions(spec), [1, 2, 3])
+        self.assertNotIn("ac_unknown", codes(spec, self._mk_design()))
+        self.assertIn("ac_none", codes(self._mk_spec(acs=()), self._mk_design(rows="")))
+        self.assertIn("test_section_missing", codes(self._mk_spec(), "# 技术设计\n\n- **状态**：草稿\n\n## 1. 方案\n无\n"))
+        # "测试计划" / "测试方案" headings count as the test strategy section
+        alt = self._mk_design().replace("## 6. 测试策略（逐条对应 AC）", "## 5. 测试计划（`tests/`）")
+        self.assertNotIn("test_section_missing", codes(self._mk_spec(), alt))
+        # AC-2: status order, missing status lines, unconfirmed documents
+        got = codes(self._mk_spec(status="草稿"), self._mk_design(status="已确认"))
+        self.assertIn("status_order", got)
+        self.assertIn("spec_unconfirmed", got)
+        self.assertNotIn("status_order", codes(self._mk_spec(status="已实现"), self._mk_design(status="已确认")))
+        no_status = self._mk_spec().replace("- **状态**：已确认（草稿 → 已确认 → 已实现）\n", "")
+        self.assertIn("spec.md", codes(no_status, self._mk_design())["status_missing"])
+        self.assertEqual(c.parse_doc_status("- **状态**:已确认 (x)\n"), "已确认")
+
+    def test_93_confirm_design_records_fingerprint(self) -> None:
+        """design-spec AC-3 / AC-4 / AC-5 / AC-11: confirm-design, stale and missing fingerprints."""
+
+        def sha(path: Path) -> str:
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "Confirm"
+            p.mkdir()
+            init_git(p)
+            run_script("bootstrap.py", str(p), "--summary", "c", "--tier", "standard")
+            rc_n, rn = run_script("spec.py", "new", str(p), "Login", "--slug", "login")
+            ref = rn["spec_ref"]
+            folder = p / ref
+            spec, design = folder / "spec.md", folder / "design.md"
+            spec.write_bytes(self._mk_spec(status="草稿").encode("utf-8"))
+            design.write_bytes(self._mk_design().replace("\n", "\r\n").encode("utf-8"))
+
+            # AC-3: refused (no write) while the spec is a draft, has markers, or an AC is not covered
+            before = sha(design)
+            rc, res = run_script("spec.py", "confirm-design", str(p), ref)
+            self.assertEqual(rc, 1, res)
+            self.assertIn("spec_unconfirmed", [i["code"] for i in res["issues"]])
+            self.assertEqual(sha(design), before)
+            spec.write_text(self._mk_spec(extra="- 备注：[待填写：x]\n"), encoding="utf-8")
+            rc, res = run_script("spec.py", "confirm-design", str(p), ref)
+            self.assertEqual([i["code"] for i in res["issues"]], ["spec_unfilled"])
+            spec.write_text(self._mk_spec(), encoding="utf-8")
+            design.write_bytes(self._mk_design(body="[待填写：方案]").replace("\n", "\r\n").encode("utf-8"))
+            rc, res = run_script("spec.py", "confirm-design", str(p), ref)
+            self.assertEqual([i["code"] for i in res["issues"]], ["design_unfilled"])
+            design.write_bytes(self._mk_design(rows="| AC-1 | 单元 | t |\n").replace("\n", "\r\n").encode("utf-8"))
+            rc, res = run_script("spec.py", "confirm-design", str(p), ref)
+            self.assertEqual([i["code"] for i in res["issues"]], ["ac_not_covered"])
+
+            # A template-style draft (confirmer still a marker, no fingerprint line) confirms; CRLF is kept
+            draft = self._mk_design().replace("- **确认人 / 日期**：用户 / 2026-12-15\n", "- **确认人 / 日期**：[待填写：用户确认后填写]\n")
+            design.write_bytes(draft.replace("\n", "\r\n").encode("utf-8"))
+            spec_sha = sha(spec)
+            listing = sorted(x.name for x in folder.iterdir())
+            rc, res = run_script("spec.py", "confirm-design", str(p), ref, "--dry-run")
+            self.assertEqual(rc, 0, res)
+            self.assertEqual(design.read_bytes(), draft.replace("\n", "\r\n").encode("utf-8"))
+            rc, res = run_script("spec.py", "confirm-design", str(p), ref, "--by", "Lead")
+            self.assertEqual(rc, 0, res)
+            self.assertEqual(res["changed"], [f"{ref}/design.md"])
+            raw = design.read_bytes()
+            self.assertNotIn(b"\n", raw.replace(b"\r\n", b""), "line endings must be kept")
+            new_lines = raw.decode("utf-8").split("\r\n")
+            old_lines = draft.split("\n")
+            today = __import__("datetime").date.today().isoformat()
+            self.assertIn("- **状态**：已确认（草稿 → 已确认）", new_lines)
+            self.assertIn(f"- **确认人 / 日期**：Lead / {today}", new_lines)
+            fp_line = f"- **基于规格指纹**：sha256:{res['fingerprint']}（由 spec.py confirm-design 写入，勿手改）"
+            self.assertEqual(new_lines.index(fp_line), new_lines.index(f"- **确认人 / 日期**：Lead / {today}") + 1)
+            # AC-11: only those lines changed, only design.md was written
+            changed = [l for l in new_lines if l not in old_lines]
+            self.assertEqual(len(changed), 3, changed)
+            self.assertEqual(len(new_lines), len(old_lines) + 1)
+            self.assertEqual(sha(spec), spec_sha)
+            self.assertEqual(sorted(x.name for x in folder.iterdir()), listing)
+            rc, res = run_script("spec.py", "check", str(p), ref)
+            self.assertEqual((rc, res["issues"]), (0, []), res)
+
+            # AC-4: a spec body change makes the design stale; status / confirmer / line endings do not
+            spec.write_text(self._mk_spec(status="已实现").replace("用户 / 2026-12-15", "用户 / 2027-01-01")
+                            .replace("\n", "\r\n") + "\r\n\r\n", encoding="utf-8", newline="")
+            design_sha = sha(design)
+            rc, res = run_script("spec.py", "check", str(p), ref)
+            self.assertEqual((rc, res["issues"]), (0, []), res)
+            self.assertEqual(sha(design), design_sha, "check is read-only")
+            spec.write_text(self._mk_spec(status="已实现").replace("那么 3", "那么 33"), encoding="utf-8")
+            rc, res = run_script("spec.py", "check", str(p), ref)
+            self.assertEqual([i["code"] for i in res["issues"]], ["design_stale"])
+            rc, res = run_script("spec.py", "confirm-design", str(p), ref)
+            self.assertEqual(rc, 0, res)
+            self.assertEqual(design.read_text(encoding="utf-8").count("基于规格指纹"), 1, "fingerprint is replaced, not added")
+            rc, res = run_script("spec.py", "check", str(p), ref)
+            self.assertEqual((rc, res["issues"]), (0, []), res)
+
+            # AC-5: confirmed by hand without a fingerprint, or with a malformed one
+            design.write_text(self._mk_design(status="已确认"), encoding="utf-8")
+            rc, res = run_script("spec.py", "check", str(p), ref)
+            self.assertEqual([i["code"] for i in res["issues"]], ["fingerprint_missing"])
+            self.assertIn("confirm-design", res["issues"][0]["detail"])
+            design.write_text(self._mk_design(status="已确认", fp_line="- **基于规格指纹**：sha256:xyz\n"), encoding="utf-8")
+            rc, res = run_script("spec.py", "check", str(p), ref)
+            self.assertEqual([i["code"] for i in res["issues"]], ["fingerprint_missing"])
+            # A spec folder outside the repo is refused
+            rc, res = run_script("spec.py", "check", str(p), "../x")
+            self.assertEqual(rc, 1, res)
+            self.assertIn("escapes", res["error"])
+
+    def test_94_spec_consistency_gates_work_validate_and_review(self) -> None:
+        """design-spec AC-6 / AC-7 / AC-8."""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "Gate"
+            p.mkdir()
+            init_git(p)
+            (p / "app.py").write_text("print(1)\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+            run_script("bootstrap.py", str(p), "--summary", "g", "--tier", "standard")
+            rc_n, rn = run_script("spec.py", "new", str(p), "Login", "--slug", "login")
+            ref = rn["spec_ref"]
+            folder = p / ref
+            (folder / "spec.md").write_text(self._mk_spec(), encoding="utf-8")
+            (folder / "design.md").write_text(self._mk_design(rows="| AC-1 | 单元 | t |\n"), encoding="utf-8")
+            card = self._write_card(p, "T001", "todo", ref, scope="app.py")
+            rel = card.relative_to(p).as_posix()
+            card_before = card.read_bytes()
+
+            # AC-6: work is refused, listing every issue, before any side effect (dry-run and real)
+            for extra in (("--dry-run",), ()):
+                rc, res = run_script("dispatch.py", "work", str(p), rel, "--to", "codex", "--worktree", *extra)
+                self.assertNotEqual(rc, 0, res)
+                self.assertIn("Spec/design inconsistent", res["error"])
+                for code in ("ac_not_covered", "design_unconfirmed"):
+                    self.assertIn(code, res["error"])
+                self.assertIn("spec.py confirm-design", res["error"])
+                self.assertEqual(card.read_bytes(), card_before)
+                self.assertFalse((p / ".worktrees").exists())
+
+            # AC-7: warning while todo, error once started, not checked when done
+            for status, where in (("todo", "warnings"), ("in-progress", "errors"), ("review", "errors"), ("done", None)):
+                self._write_card(p, "T001", status, ref, scope="app.py")
+                rc, res = run_script("validate.py", str(p))
+                hits = {k: [m for m in res[k] if "inconsistent" in m] for k in ("warnings", "errors")}
+                if where is None:
+                    self.assertEqual(hits, {"warnings": [], "errors": []}, status)
+                else:
+                    self.assertTrue(hits[where] and "ac_not_covered" in hits[where][0], (status, res))
+                    self.assertEqual(hits["errors" if where == "warnings" else "warnings"], [], status)
+            self._write_card(p, "T001", "todo", ref, scope="app.py")
+
+            # AC-8: review still runs and tells the reviewer the check result
+            (p / "app.py").write_text("print(2)\n", encoding="utf-8")
+            rc, res = run_script("dispatch.py", "review", str(p), "--to", "claude", "--card", rel, "--dry-run")
+            self.assertEqual(rc, 0, res)
+            self.assertIn("【设计与规格机械检查】未通过：", res["prompt"])
+            self.assertIn("- ac_not_covered：", res["prompt"])
+            self.assertIn("单列为「设计偏离规格」", res["prompt"])
+            self.assertEqual(res["mode"], "diff")
+
+            # Fixed and confirmed: work is dispatched and the review sees a passing check
+            (folder / "design.md").write_text(self._mk_design(), encoding="utf-8")
+            rc, res = run_script("spec.py", "confirm-design", str(p), ref)
+            self.assertEqual(rc, 0, res)
+            rc, res = run_script("dispatch.py", "work", str(p), rel, "--to", "codex", "--dry-run")
+            self.assertEqual(rc, 0, res)
+            rc, res = run_script("dispatch.py", "review", str(p), "--to", "claude", "--card", rel, "--dry-run")
+            self.assertIn("【设计与规格机械检查】通过", res["prompt"])
+
+    def test_95_design_review_mode(self) -> None:
+        """design-spec AC-9 / AC-11: `review --spec` sends spec + design read-only, never a diff."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            p = root / "Design"
+            p.mkdir()
+            init_git(p)
+            (p / "app.py").write_text("print(1)\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+            run_script("bootstrap.py", str(p), "--summary", "d", "--tier", "standard")
+            rc_n, rn = run_script("spec.py", "new", str(p), "Login", "--slug", "login")
+            ref = rn["spec_ref"]
+            folder = p / ref
+            (p / "app.py").write_text("print('UNRELATED-DIFF')\n", encoding="utf-8")
+
+            # Unfilled spec: refused before choosing or calling any agent
+            rc, res = run_script("dispatch.py", "review", str(p), "--to", "codex", "--spec", ref)
+            self.assertNotEqual(rc, 0, res)
+            self.assertIn("Spec not ready", res["error"])
+            # Markers left in either file are refused on their own
+            (folder / "design.md").write_text(self._mk_design(), encoding="utf-8")
+            rc, res = run_script("dispatch.py", "review", str(p), "--to", "codex", "--spec", ref, "--dry-run")
+            self.assertIn("Spec not ready", res.get("error", ""), res)
+            (folder / "spec.md").write_text(self._mk_spec(), encoding="utf-8")
+            (folder / "design.md").write_text(self._mk_design(body="[待填写：方案]"), encoding="utf-8")
+            rc, res = run_script("dispatch.py", "review", str(p), "--to", "codex", "--spec", ref, "--dry-run")
+            self.assertIn("Spec not ready", res.get("error", ""), res)
+            # A draft design whose only marker is the confirmer line is reviewable
+            (folder / "spec.md").write_text(self._mk_spec(extra="- **不做**：DESIGN-REVIEW-SPEC-MARK\n"), encoding="utf-8")
+            draft = self._mk_design(body="DESIGN-REVIEW-DESIGN-MARK").replace(
+                "- **确认人 / 日期**：用户 / 2026-12-15\n", "- **确认人 / 日期**：[待填写：用户确认后填写]\n")
+            (folder / "design.md").write_text(draft, encoding="utf-8")
+            rc, res = run_script("dispatch.py", "review", str(p), "--to", "codex", "--spec", ref, "--dry-run")
+            self.assertEqual(rc, 0, res)
+            prompt = res["prompt"]
+            for needle in ("【RepoKeel 设计审查｜只读】", "DESIGN-REVIEW-SPEC-MARK", "DESIGN-REVIEW-DESIGN-MARK",
+                           f"--- {ref}/spec.md ---", f"--- {ref}/design.md ---", "- design_unconfirmed：",
+                           "AC-n：一致 / 冲突 / 未涉及｜依据"):
+                self.assertIn(needle, prompt)
+            self.assertNotIn("UNRELATED-DIFF", prompt)
+            self.assertNotIn("独立代码与方案审查清单", prompt)
+            self.assertEqual((res["mode"], res["diff_delivery"], res["untracked_files"]), ("design", "none", []))
+            # Not combinable with --card / --base; paths outside the repo are refused
+            for extra in (("--card", "tasks/T001-login.md"), ("--base", "HEAD")):
+                rc, res = run_script("dispatch.py", "review", str(p), "--to", "codex", "--spec", ref, *extra, "--dry-run")
+                self.assertNotEqual(rc, 0, res)
+                self.assertIn("cannot be combined", res["error"])
+            rc, res = run_script("dispatch.py", "review", str(p), "--to", "codex", "--spec", "../outside", "--dry-run")
+            self.assertNotEqual(rc, 0, res)
+            self.assertIn("escapes", res["error"])
+
+            # Real run with a fake CLI: runs in the read-only copy, gets the design brief, repo untouched
+            report = (
+                "import json, os, sys\n"
+                "prompt = sys.stdin.read()\n"
+                "print(json.dumps({'cwd': os.getcwd(), 'design': '【RepoKeel 设计审查｜只读】' in prompt,"
+                " 'mark': 'DESIGN-REVIEW-DESIGN-MARK' in prompt, 'diff': 'UNRELATED-DIFF' in prompt}))\n"
+            )
+            before = {x.relative_to(p).as_posix(): x.read_bytes() for x in p.rglob("*") if x.is_file() and ".git" not in x.parts}
+            rc, res = run_script("dispatch.py", "review", str(p), "--to", "codex", "--spec", ref,
+                                 env_extra={"REPOKEEL_TEST_DISPATCH_CMD": report})
+            self.assertEqual(rc, 0, res)
+            seen = json.loads(res["stdout"])
+            self.assertEqual((seen["design"], seen["mark"], seen["diff"]), (True, True, False))
+            self.assertFalse(Path(seen["cwd"]).resolve().is_relative_to(p.resolve()))
+            self.assertEqual((res["mode"], res["diff_delivery"]), ("design", "none"))
+            self.assertTrue(res["isolation"]["user_repo_untouched"])
+            after = {x.relative_to(p).as_posix(): x.read_bytes() for x in p.rglob("*") if x.is_file() and ".git" not in x.parts}
+            self.assertEqual(after, before)
+
+
+    def test_96_design_spec_consistency_docs(self) -> None:
+        """design-spec AC-12: entry points, Profile A, templates and the upgrade checklist describe the feature."""
+        skill = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+        for needle in ("spec.py check", "spec.py confirm-design", "dispatch.py review \"<dir>\" --spec"):
+            self.assertIn(needle, skill)
+        prof = (SKILL_DIR / "references" / "profiles" / "A-engineering.md").read_text(encoding="utf-8")
+        sec = prof[prof.index("8. **规格驱动开发流程"):prof.index("9. **编码约定")]
+        for needle in ("spec.py confirm-design", "spec.py check", "review \"<dir>\" --spec", "机械一致性检查不通过时拒绝派活",
+                       "「设计偏离规格」与「代码偏离设计」分开列", "`done` 的任务不再检查"):
+            self.assertIn(needle, sec, needle)
+        design_tpl = (SKILL_DIR / "templates" / "DESIGN.md").read_text(encoding="utf-8")
+        self.assertIn("- **基于规格指纹**：未确认（由 spec.py confirm-design 写入，勿手改）", design_tpl)
+        self.assertTrue((SKILL_DIR / "templates" / "DESIGN-REVIEW.md").is_file())
+        mig = (SKILL_DIR / "MIGRATIONS.md").read_text(encoding="utf-8")
+        top = mig[mig.index("\n## "):mig.index("\n## v2.8.1")]
+        for needle in ("在途任务（非 `done`）补确认", "spec.py confirm-design", "`done` 的任务无需处理"):
+            self.assertIn(needle, top, needle)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

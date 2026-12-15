@@ -6,6 +6,8 @@ deterministic, tool-neutral location:
 
 - `new`: create <docs>/specs/YYYYMMDD-<slug>/{spec.md, design.md} from templates/SPEC.md and DESIGN.md
 - `adr`: create <docs>/adr/ADR-NNNN-<slug>.md (next free number) from templates/ADR.md
+- `check`: read-only mechanical spec/design consistency check (AC coverage, status order, spec fingerprint)
+- `confirm-design`: after the user confirms design.md, mark it confirmed and record the spec fingerprint
 
 <docs> is docs/internal/ in OSS exclude/gitignore mode (process docs stay local), docs/ otherwise.
 Existing files are never overwritten; all writes stay inside the repository.
@@ -27,7 +29,21 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_DIR = SCRIPT_DIR.parent
 TEMPLATES_DIR = SKILL_DIR / "templates"
 sys.path.insert(0, str(SCRIPT_DIR))
-from _common import assert_local_only, assert_safe_write_path, ensure_utf8_stdio, process_docs_root  # noqa: E402
+from _common import (  # noqa: E402
+    CONFIRM_RESOLVES,
+    CONFIRMER_LINE_RE,
+    FINGERPRINT_LINE_RE,
+    STATUS_LINE_RE,
+    UNFILLED_MARK,
+    assert_local_only,
+    assert_safe_write_path,
+    check_spec_consistency,
+    ensure_utf8_stdio,
+    has_unfilled,
+    load_spec_bundle,
+    process_docs_root,
+    spec_fingerprint,
+)
 
 
 def make_slug(title: str, slug: str = "") -> str:
@@ -146,6 +162,108 @@ def cmd_adr(args: argparse.Namespace) -> dict:
             "created": [path_for(n).relative_to(root).as_posix()]}
 
 
+def _load_pair(root: Path, spec_ref: str) -> dict:
+    b = load_spec_bundle(root, spec_ref)
+    if b["error"]:
+        raise RuntimeError(b["error"])
+    if b["missing"]:
+        raise RuntimeError(f"Spec folder {spec_ref} is missing {b['missing']} (run spec.py new first)")
+    return b
+
+
+def cmd_check(args: argparse.Namespace) -> dict:
+    root = Path(args.repo).resolve()
+    b = _load_pair(root, args.spec_ref)
+    issues = check_spec_consistency(b["files"])
+    return {"ok": not issues, "action": "check", "spec_ref": args.spec_ref, "issues": issues,
+            "fingerprint": spec_fingerprint(b["files"]["spec.md"])}
+
+
+_EOL_SPLIT_RE = re.compile(r"(\r\n|\n|\r)")
+FP_NOTE = "（由 spec.py confirm-design 写入，勿手改）"
+
+
+def confirm_design_text(design: str, fingerprint: str, by: str, date: str) -> str:
+    """Rewrite only the status, confirmer and fingerprint lines of design.md; every other byte (including
+    the line endings) is kept. A missing confirmer / fingerprint line is inserted after the status line."""
+    parts = _EOL_SPLIT_RE.split(design)
+    lines, eols = parts[0::2], parts[1::2] + [""]
+    eol = next((e for e in eols if e), "\n")
+    fp_line = f"sha256:{fingerprint}{FP_NOTE}"
+    i_status = i_conf = i_fp = None
+    for i, line in enumerate(lines):
+        if i_status is None and (m := STATUS_LINE_RE.match(line)):
+            lines[i] = line[:m.start(1)] + "已确认" + line[m.end(1):]
+            i_status = i
+        elif i_conf is None and (m := CONFIRMER_LINE_RE.match(line)):
+            lines[i] = line[:m.end()] + f"{by} / {date}"
+            i_conf = i
+        elif i_fp is None and (m := FINGERPRINT_LINE_RE.match(line)):
+            lines[i] = line[:m.start(1)] + fp_line
+            i_fp = i
+    if i_status is None:
+        raise RuntimeError("design.md has no '- **状态**：' line")
+    inserts = []
+    if i_conf is None:
+        inserts.append(f"- **确认人 / 日期**：{by} / {date}")
+    if i_fp is None:
+        inserts.append(f"- **基于规格指纹**：{fp_line}")
+    if inserts:
+        at = (i_conf if i_conf is not None else i_status) + 1
+        if eols[at - 1] == "":  # the anchor line was the last line without a line ending
+            eols[at - 1] = eol
+        for k, text in enumerate(inserts):
+            lines.insert(at + k, text)
+            eols.insert(at + k, eol)
+    return "".join(l + e for l, e in zip(lines, eols))
+
+
+def cmd_confirm_design(args: argparse.Namespace) -> dict:
+    root = Path(args.repo).resolve()
+    by = args.by.strip()
+    if not by or any(c in by for c in "\r\n") or UNFILLED_MARK in by:
+        raise ValueError("--by must be a single non-empty line")
+    b = _load_pair(root, args.spec_ref)
+    spec, design = b["files"]["spec.md"], b["files"]["design.md"]
+    issues = [i for i in check_spec_consistency(b["files"]) if i["code"] not in CONFIRM_RESOLVES]
+    if has_unfilled(spec):
+        issues.append({"code": "spec_unfilled", "detail": "spec.md still contains fill-in markers"})
+    if has_unfilled(design, skip_confirmer=True):
+        issues.append({"code": "design_unfilled", "detail": "design.md still contains fill-in markers"})
+    if b["too_long"]:
+        issues.append({"code": "too_long", "detail": f"{b['too_long']} exceed the embed limit; split the requirement"})
+    design_path = b["dir"] / "design.md"
+    rel = f"{args.spec_ref.strip().rstrip('/')}/design.md"
+    raw = design_path.read_bytes()
+    try:
+        original = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        issues.append({"code": "design_encoding", "detail": "design.md is not valid UTF-8"})
+        original = ""
+    fp = spec_fingerprint(spec)
+    if not issues:
+        updated = confirm_design_text(original, fp, by, datetime.date.today().isoformat())
+        # Never write a design the check would still reject
+        left = check_spec_consistency({"spec.md": spec, "design.md": updated})
+        issues.extend(left)
+    if issues:
+        return {"ok": False, "action": "confirm-design", "spec_ref": args.spec_ref, "issues": issues,
+                "fingerprint": fp, "changed": []}
+    if not args.dry_run:
+        target = design_path.resolve()
+        assert_safe_write_path(root, target)
+        tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            with tmp.open("xb") as f:
+                f.write(updated.encode("utf-8"))
+            os.replace(tmp, target)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+    return {"ok": True, "action": "confirm-design", "dry_run": args.dry_run, "spec_ref": args.spec_ref,
+            "fingerprint": fp, "changed": [rel]}
+
+
 def main() -> int:
     ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Spec-driven development helper (SPEC / DESIGN / ADR).")
@@ -160,14 +278,23 @@ def main() -> int:
     p_adr.add_argument("title", help="Decision title")
     p_adr.add_argument("--slug", default="", help="Optional ASCII slug for the file name")
     p_adr.add_argument("--dry-run", action="store_true", help="Preview without writing")
+    p_chk = sub.add_parser("check", help="Read-only spec/design consistency check")
+    p_chk.add_argument("repo", help="Repository directory")
+    p_chk.add_argument("spec_ref", help="Spec folder relative to the repo, e.g. docs/internal/specs/20261215-x")
+    p_cd = sub.add_parser("confirm-design", help="Mark design.md confirmed and record the spec fingerprint")
+    p_cd.add_argument("repo", help="Repository directory")
+    p_cd.add_argument("spec_ref", help="Spec folder relative to the repo")
+    p_cd.add_argument("--by", default="用户", help="Who confirmed the design (default: 用户)")
+    p_cd.add_argument("--dry-run", action="store_true", help="Check and preview without writing")
     args = parser.parse_args()
+    handlers = {"new": cmd_new, "adr": cmd_adr, "check": cmd_check, "confirm-design": cmd_confirm_design}
     try:
-        result = cmd_new(args) if args.cmd == "new" else cmd_adr(args)
+        result = handlers[args.cmd](args)
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0
+    return 0 if result.get("ok") else 1
 
 
 if __name__ == "__main__":

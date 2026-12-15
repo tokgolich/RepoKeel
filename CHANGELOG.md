@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Added: design/spec consistency checks**, so a design that drifts from its spec is caught before work is dispatched (found in the v2.4.1 trial, where the conflict only surfaced after the worker started).
+  - **`spec.py check <repo> <spec_ref>`** (read-only) reports: an AC of `spec.md` missing from the design's test strategy (`ac_not_covered`), a design reference to an AC the spec does not define (`ac_unknown`), duplicate or missing AC definitions, a design confirmed while the spec is a draft (`status_order`), an unconfirmed spec or design, and a design that is confirmed without a spec fingerprint (`fingerprint_missing`) or whose spec changed afterwards (`design_stale`). Exit code 1 when anything is reported.
+  - **`spec.py confirm-design <repo> <spec_ref> [--by <who>]`**, run after the user confirms the design, marks `design.md` confirmed and records a fingerprint of `spec.md`. The fingerprint ignores the status and confirmer lines, line endings and trailing whitespace, so marking the spec implemented does not make the design stale. It refuses, writing nothing, while the spec is unconfirmed, either file still has fill-in markers, or the AC check fails; only those lines of `design.md` change, and its line endings are kept.
+  - **Gates**: `dispatch.py work` refuses a card whose spec fails the check and lists every issue; `validate.py` reports it as an error once the task has started, a warning while `todo`, and skips `done` tasks; `dispatch.py review --card` still runs, adds the check result and asks the reviewer to list design-vs-spec drift separately from code-vs-design drift.
+  - **`dispatch.py review --spec <spec_ref>`** sends `spec.md` and `design.md` (no diff) to a read-only reviewer with the new `templates/DESIGN-REVIEW.md` rubric: per-AC consistent / conflicting / not covered, non-goals overstepped, guard rails broken, and a pass / return verdict. It uses the same reviewer choice, read-only copy and delivery as code reviews; results carry `mode: "design"` and `diff_delivery: "none"`. It cannot be combined with `--card` or `--base`.
+- `templates/DESIGN.md` gains the fingerprint line and an AC-2 row, so the two templates agree.
+- Added the `samples/design-review-v241/` Golden Case and regression scenarios 92–95.
+
 ## v2.8.1 (2026-12-15)
 
 - **Fixed: a `#` in a quoted task-card value no longer cuts it off.** `title: "Fix #42 login timeout"` was read as `Fix`, so `session.py resume` and the work brief showed a truncated title. Front-matter values are now read the YAML way:

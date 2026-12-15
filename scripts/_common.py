@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -418,3 +419,151 @@ def load_spec_bundle(repo: Path, spec_ref: str) -> dict:
         if len(txt) > SPEC_EMBED_LIMIT:
             res["too_long"].append(name)
     return res
+
+
+# ---- Design/spec consistency (mechanical, read-only; spec.py check, dispatch.py, validate.py) ----
+SPEC_OK_STATUSES = ("已确认", "已实现")
+DESIGN_OK_STATUS = "已确认"
+FINGERPRINT_LEN = 16
+# Issues that `spec.py confirm-design` itself resolves; every other issue blocks confirming
+CONFIRM_RESOLVES = frozenset({"design_unconfirmed", "fingerprint_missing", "design_stale"})
+STATUS_LINE_RE = re.compile(r"^\s*-\s*\*\*状态\*\*\s*[：:]\s*([^\s（(，,；;]*)")
+CONFIRMER_LINE_RE = re.compile(r"^\s*-\s*\*\*确认人\s*/\s*日期\*\*\s*[：:]")
+FINGERPRINT_LINE_RE = re.compile(r"^\s*-\s*\*\*基于规格指纹\*\*\s*[：:](.*)$")
+_FINGERPRINT_VALUE_RE = re.compile(rf"^\s*sha256:([0-9a-f]{{{FINGERPRINT_LEN}}})(?![0-9a-fA-F])")
+# An AC is defined only by the template form `- **AC-<n>` at the start of a line
+_AC_DEF_RE = re.compile(r"^\s*-\s*\*\*AC-(\d+)(?!\d)")
+_AC_RANGE_RE = re.compile(r"AC-(\d+)\s*[～~–—]\s*(?:AC-)?(\d+)(?!\d)")
+_AC_REF_RE = re.compile(r"AC-(\d+)(?!\d)")
+_AC_RANGE_MAX = 200
+_TEST_SECTION_RE = re.compile(r"^##\s.*测试(?:策略|计划|方案)")
+
+
+def _doc_lines(text: str) -> list[str]:
+    return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+
+def parse_doc_status(text: str) -> str:
+    """First word after `- **状态**：` in spec.md / design.md ('' when there is no status line)."""
+    for line in _doc_lines(text):
+        m = STATUS_LINE_RE.match(line)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def spec_fingerprint(text: str) -> str:
+    """Fingerprint of spec.md that ignores the status and confirmer lines, line endings and trailing
+    whitespace, so 'confirmed -> implemented' or a CRLF checkout never makes a confirmed design stale."""
+    lines = [l.rstrip() for l in _doc_lines(text) if not (STATUS_LINE_RE.match(l) or CONFIRMER_LINE_RE.match(l))]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:FINGERPRINT_LEN]
+
+
+def design_fingerprint(text: str) -> str:
+    """Spec fingerprint recorded in design.md by confirm-design ('' when absent or malformed)."""
+    for line in _doc_lines(text):
+        m = FINGERPRINT_LINE_RE.match(line)
+        if m:
+            v = _FINGERPRINT_VALUE_RE.match(m.group(1))
+            return v.group(1) if v else ""
+    return ""
+
+
+def has_unfilled(text: str, skip_confirmer: bool = False) -> bool:
+    """Whether text still holds a fill-in marker; the confirmer line may be skipped (it is filled on confirm)."""
+    lines = _doc_lines(text)
+    if skip_confirmer:
+        lines = [l for l in lines if not CONFIRMER_LINE_RE.match(l)]
+    return any(UNFILLED_MARK in l for l in lines)
+
+
+def ac_definitions(text: str) -> list[int]:
+    return [int(m.group(1)) for l in _doc_lines(text) if (m := _AC_DEF_RE.match(l))]
+
+
+def ac_references(text: str) -> set[int]:
+    """AC numbers mentioned in text; `AC-1～AC-3` (also ~ – —) expands to 1, 2, 3."""
+    refs: set[int] = set()
+
+    def expand(m: re.Match) -> str:
+        lo, hi = int(m.group(1)), int(m.group(2))
+        if lo <= hi and hi - lo <= _AC_RANGE_MAX:
+            refs.update(range(lo, hi + 1))
+        else:
+            refs.update((lo, hi))
+        return " "
+
+    rest = _AC_RANGE_RE.sub(expand, text)
+    refs.update(int(m.group(1)) for m in _AC_REF_RE.finditer(rest))
+    return refs
+
+
+def test_section(text: str) -> str | None:
+    """The `## …测试策略 / 测试计划 / 测试方案…` section of design.md up to the next `## ` heading (None when absent)."""
+    lines = _doc_lines(text)
+    for i, line in enumerate(lines):
+        if _TEST_SECTION_RE.match(line):
+            end = next((j for j in range(i + 1, len(lines)) if lines[j].startswith("## ")), len(lines))
+            return "\n".join(lines[i + 1:end])
+    return None
+
+
+def _fmt_acs(nums) -> str:
+    return ", ".join(f"AC-{n}" for n in sorted(nums))
+
+
+def check_spec_consistency(files: dict[str, str]) -> list[dict[str, str]]:
+    """Mechanical spec/design consistency check (design section 1). `files` is load_spec_bundle()['files'];
+    missing files are reported by load_spec_bundle itself, so an incomplete pair yields no issues here."""
+    spec, design = files.get("spec.md"), files.get("design.md")
+    if spec is None or design is None:
+        return []
+    issues: list[dict[str, str]] = []
+
+    def add(code: str, detail: str) -> None:
+        issues.append({"code": code, "detail": detail})
+
+    defs = ac_definitions(spec)
+    defined = set(defs)
+    if not defs:
+        add("ac_none", "spec.md defines no acceptance criteria (write them as '- **AC-1**：…')")
+    dups = sorted({n for n in defs if defs.count(n) > 1})
+    if dups:
+        add("ac_duplicate", f"spec.md defines {_fmt_acs(dups)} more than once")
+    section = test_section(design)
+    if section is None:
+        add("test_section_missing", "design.md has no '## … 测试策略' (or 测试计划 / 测试方案) section")
+    elif defined:
+        missing = defined - ac_references(section)
+        if missing:
+            add("ac_not_covered", f"design.md test strategy does not cover {_fmt_acs(missing)}")
+    if defined:
+        unknown = ac_references(design) - defined
+        if unknown:
+            add("ac_unknown", f"design.md refers to {_fmt_acs(unknown)}, which spec.md does not define")
+
+    s_status, d_status = parse_doc_status(spec), parse_doc_status(design)
+    for name, st in (("spec.md", s_status), ("design.md", d_status)):
+        if not st:
+            add("status_missing", f"{name} has no '- **状态**：' line")
+    if d_status == DESIGN_OK_STATUS and s_status == "草稿":
+        add("status_order", "design.md is confirmed while spec.md is still a draft")
+    if s_status and s_status not in SPEC_OK_STATUSES:
+        add("spec_unconfirmed", f"spec.md status is '{s_status}', not 已确认 / 已实现")
+    if d_status and d_status != DESIGN_OK_STATUS:
+        add("design_unconfirmed", f"design.md status is '{d_status}', not 已确认 (run spec.py confirm-design)")
+    if d_status == DESIGN_OK_STATUS:
+        recorded = design_fingerprint(design)
+        if not recorded:
+            add("fingerprint_missing", "design.md is confirmed but records no spec fingerprint (run spec.py confirm-design)")
+        elif recorded != spec_fingerprint(spec):
+            add("design_stale", "spec.md changed after design.md was confirmed; review the design, then run spec.py confirm-design")
+    return issues
+
+
+def format_issues(issues: list[dict[str, str]]) -> str:
+    return "; ".join(f"{i['code']}: {i['detail']}" for i in issues)
