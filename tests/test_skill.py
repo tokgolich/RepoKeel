@@ -5408,6 +5408,20 @@ print(json.dumps(payload, ensure_ascii=False))
             self.assertIn("notes.txt", res["mutated_files"])
             self.assertEqual((plain / "notes.txt").read_text(encoding="utf-8"), "hello\n")
 
+            # 5b. Git metadata in the copy is written byte-exact: a "\r" (Windows text mode) breaks alternates.
+            from unittest import mock
+            import dispatch as disp
+            with mock.patch.dict(os.environ, env):
+                info = disp.create_readonly_copy(repo, max_bytes=10 * 1024 * 1024)
+            try:
+                git_dir = Path(info["path"]) / ".git"
+                for meta in (git_dir / "objects" / "info" / "alternates", git_dir / "HEAD"):
+                    self.assertNotIn(b"\r", meta.read_bytes(), meta.name)
+                self.assertEqual(git_out(Path(info["path"]), "rev-parse", "HEAD"), git_out(repo, "rev-parse", "HEAD"))
+            finally:
+                disp.remove_readonly_copy(info)
+            self.assertTrue(info["removed"])
+
             # 6. Called from a linked worktree: the copy reproduces that worktree's branch, index and changes.
             wt = root / "wt"
             subprocess.run(["git", "worktree", "add", "-q", "-b", "agent/x/T001", str(wt)], cwd=str(repo), check=True)

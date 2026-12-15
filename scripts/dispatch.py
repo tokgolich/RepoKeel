@@ -350,7 +350,8 @@ def create_readonly_copy(src: Path, *, max_bytes: int, max_files: int = COPY_MAX
                 raise IsolationError("isolation_failed", "git init failed for the read-only copy.")
             git_dir = copy_dir / ".git"
             (git_dir / "objects" / "info").mkdir(parents=True, exist_ok=True)
-            (git_dir / "objects" / "info" / "alternates").write_text((common / "objects").as_posix() + "\n", encoding="utf-8")
+            # Git reads these files literally: text mode on Windows would add "\r" and break the object path.
+            (git_dir / "objects" / "info" / "alternates").write_bytes(((common / "objects").as_posix() + "\n").encode("utf-8"))
             if (common / "refs").is_dir():
                 shutil.rmtree(git_dir / "refs", ignore_errors=True)
                 shutil.copytree(common / "refs", git_dir / "refs", symlinks=True)
@@ -360,9 +361,9 @@ def create_readonly_copy(src: Path, *, max_bytes: int, max_files: int = COPY_MAX
             head_ref = _git_text(src, "symbolic-ref", "-q", "HEAD")
             head_sha = _git_text(src, "rev-parse", "--verify", "-q", "HEAD")
             if head_ref:  # branches of linked worktrees live in the shared refs copied above
-                (git_dir / "HEAD").write_text(f"ref: {head_ref}\n", encoding="utf-8")
+                (git_dir / "HEAD").write_bytes(f"ref: {head_ref}\n".encode("utf-8"))
             elif head_sha:
-                (git_dir / "HEAD").write_text(f"{head_sha}\n", encoding="utf-8")
+                (git_dir / "HEAD").write_bytes(f"{head_sha}\n".encode("utf-8"))
             if index is not None and index.is_file():
                 shutil.copy2(index, git_dir / "index")
         for rel, path in files:
