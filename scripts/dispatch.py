@@ -483,7 +483,9 @@ def parse_card(card_path: Path) -> dict:
         if in_scope:
             m_it = re.match(r"^\s+-\s+(.+)", line)
             if m_it:
-                scopes.append(re.sub(r"\s+#.*$", "", m_it.group(1)).strip().strip("'\"").rstrip("/"))
+                item = clean_scalar(m_it.group(1)).rstrip("/")
+                if item:  # a comment-only item must never become an empty (match-everything) scope
+                    scopes.append(item)
                 continue
             elif line.strip() and not line.startswith(" "):
                 in_scope = False

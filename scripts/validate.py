@@ -90,7 +90,7 @@ def parse_write_scopes(task_file: Path) -> tuple[str, str, list[str]]:
         if in_scope:
             m_item = re.match(r"^\s+-\s+(.+)", line)
             if m_item:
-                s = re.sub(r"\s+#.*$", "", m_item.group(1)).strip().strip("'\"").rstrip("/")
+                s = clean_scalar(m_item.group(1)).rstrip("/")
                 if s:
                     scopes.append(s)
             elif line.strip() and not line.startswith(" "):

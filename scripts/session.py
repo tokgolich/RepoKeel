@@ -24,7 +24,7 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 import agent  # noqa: E402
-from _common import assert_safe_write_path, ensure_utf8_stdio, validate_agent_name  # noqa: E402
+from _common import assert_safe_write_path, clean_scalar, ensure_utf8_stdio, validate_agent_name  # noqa: E402
 
 
 def run_git(cwd: Path, *args: str, strip_output: bool = True) -> tuple[int, str]:
@@ -89,7 +89,7 @@ def parse_tasks(root: Path, agent: str = "") -> list[dict]:
         for line in fm.splitlines():
             if ":" in line and not line.startswith(" ") and not line.startswith("-"):
                 k, v = line.split(":", 1)
-                meta[k.strip()] = re.sub(r"\s+#.*$", "", v).strip().strip("'\"")
+                meta[k.strip()] = clean_scalar(v)
         item = {
             "file": tf.relative_to(root).as_posix(),
             "id": meta.get("id", tf.stem),

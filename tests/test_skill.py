@@ -5589,5 +5589,59 @@ print(json.dumps(payload, ensure_ascii=False))
             rc, st2 = run_script("agent.py", "status", str(repo), env_extra=env)
             self.assertIsNone(next(a for a in st2["agents"] if a["id"] == "clean")["readonly_tainted"])
 
+    def test_90_card_title_with_hash_survives_reading(self) -> None:
+        """A '#' inside a quoted front-matter value is text, not a comment; unquoted ' #' still starts one."""
+        from _common import clean_scalar
+
+        cases = [
+            ('"修复 #42 登录超时"', "修复 #42 登录超时"),
+            ('"修复 #42 登录超时"  # 备注', "修复 #42 登录超时"),
+            ("'C# 迁移 #3'", "C# 迁移 #3"),
+            ("'it''s #1'", "it's #1"),
+            ('"say \\"hi\\" #2"', 'say "hi" #2'),
+            ('"back\\\\slash"', "back\\slash"),
+            ('""  # optional', ""),
+            ("修复 #42", "修复"),
+            ("value # comment", "value"),
+            ("C#", "C#"),
+            ("# only a comment", ""),
+            ("tasks/T001-x.md", "tasks/T001-x.md"),
+            ('"unterminated #1', "unterminated"),  # malformed: falls back to the unquoted rule
+            ('"a" b', 'a" b'),  # text after the closing quote: malformed, nothing is silently dropped
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(clean_scalar(raw), expected)
+
+        # End to end: a card created by task.py keeps its full title in resume and in the work brief.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            repo = root / "repo"
+            repo.mkdir()
+            init_git(repo)
+            rc, _ = run_script("bootstrap.py", str(repo), "--summary", "demo", "--tier", "standard")
+            self.assertEqual(rc, 0)
+            title = 'Fix #42: "login" timeout'
+            rc, made = run_script("task.py", "new", str(repo), title, "--scope", "src/a.py")
+            self.assertEqual(rc, 0, made)
+            rc, res = run_script("session.py", "resume", str(repo), "--agent", "claude")
+            self.assertEqual(rc, 0, res)
+            self.assertIn(title, [task["title"] for task in res["active_tasks"]])
+            rc, brief = run_script("dispatch.py", "work", str(repo), made["card"], "--to", "codex", "--dry-run")
+            self.assertEqual(rc, 0, brief)
+            self.assertIn(f"任务标题：{title}\n", brief["prompt"])
+            rc, val = run_script("validate.py", str(repo))
+            self.assertEqual(rc, 0, val)
+
+            # write_scope items follow the same rule, and a comment-only item never becomes an empty scope.
+            import dispatch as disp
+            import validate as val_mod
+            card_path = repo / made["card"]
+            text = card_path.read_text(encoding="utf-8")
+            text = text.replace("  - src/a.py\n", '  - src/a.py\n  - "docs/#notes/"  # quoted\n  - # only a comment\n')
+            card_path.write_text(text, encoding="utf-8")
+            self.assertEqual(disp.parse_card(card_path)["scopes"], ["src/a.py", "docs/#notes"])
+            self.assertEqual(val_mod.parse_write_scopes(card_path)[2], ["src/a.py", "docs/#notes"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

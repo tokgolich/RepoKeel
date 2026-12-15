@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -275,9 +276,32 @@ class CardFieldError(ValueError):
     """A task card front-matter field is duplicated, so scripts could disagree on its value."""
 
 
+_DQ_SCALAR_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_SQ_SCALAR_RE = re.compile(r"'((?:[^']|'')*)'")
+_TRAILING_COMMENT_RE = re.compile(r"\s*(?:#.*)?")
+
+
 def clean_scalar(value: str) -> str:
-    """Normalise a front-matter scalar: drop a trailing '# comment' (also when the value is only a comment,
-    e.g. `spec:  # optional`), surrounding whitespace and quotes."""
+    """Normalise a front-matter scalar like YAML does.
+
+    A quoted value ends at its closing quote, so a '#' inside it is text (`title: "Fix #42"`); after the
+    closing quote only spaces and a '# comment' may follow. Double-quoted escapes (as written by
+    json.dumps) are decoded and '' in single quotes is one quote. Unquoted values drop a ' #' comment
+    (also when the value is only a comment, e.g. `spec:  # optional`), surrounding whitespace and quotes.
+    Malformed quoting falls back to the unquoted rule.
+    """
+    text = value.strip()
+    if text[:1] in {'"', "'"}:
+        quoted = (_DQ_SCALAR_RE if text[0] == '"' else _SQ_SCALAR_RE).match(text)
+        if quoted and _TRAILING_COMMENT_RE.fullmatch(text[quoted.end():]):
+            inner = quoted.group(1)
+            if text[0] == "'":
+                return inner.replace("''", "'")
+            try:
+                decoded = json.loads(f'"{inner}"')
+            except json.JSONDecodeError:
+                return inner
+            return decoded if isinstance(decoded, str) else inner
     return re.sub(r"(?:^|\s+)#.*$", "", value).strip().strip("'\"")
 
 

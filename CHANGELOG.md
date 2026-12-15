@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed: a `#` in a quoted task-card value no longer cuts it off.** `title: "Fix #42 login timeout"` was read as `Fix`, so `session.py resume` and the work brief showed a truncated title. Front-matter values are now read the YAML way:
+  - a quoted value ends at its closing quote, so a `#` inside it is text; only spaces and a `# comment` may follow the closing quote;
+  - double-quoted escapes (as `task.py` writes them) are decoded, and `''` inside single quotes is one quote;
+  - unquoted values still drop a ` # comment`.
+- `session.py` and the `write_scope` readers in `dispatch.py` and `validate.py` had their own copies of the old rule; they now share `clean_scalar`. A comment-only `write_scope` item (`- # note`) is now ignored in `dispatch.py`; before, it was read as a scope named `# note`.
+- Added regression scenario 90.
+
 ## v2.8.0 (2026-12-15)
 
 - **Read-only agents run in a disposable copy**:
