@@ -6303,5 +6303,84 @@ print(json.dumps(payload, ensure_ascii=False))
         design_tpl = (SKILL_DIR / "templates" / "DESIGN.md").read_text(encoding="utf-8")
         self.assertIn("`dispatch.py work` 拒绝派活", design_tpl)
 
+    def test_100_ops_practices_rules_and_templates(self) -> None:
+        """ops-practices AC-1..AC-4, AC-6, AC-8, AC-9: Profile A section 13, three templates, core.md links, docs."""
+        prof = (SKILL_DIR / "references" / "profiles" / "A-engineering.md").read_text(encoding="utf-8")
+        m = re.search(r"(?ms)^13\. \*\*运维与持续改进（按需启用）\*\*\n(.*?)(?=^\d+\. \*\*|\Z)", prof)
+        self.assertIsNotNone(m, "Profile A has no section 13")
+        sec = m.group(0)
+        self.assertLessEqual(len(sec.strip().splitlines()), 15)
+        self.assertIn("不满足", sec)
+        for item in ("可观测性", "复盘", "Runbook", "技术债", "性能"):
+            line = next((l for l in sec.splitlines() if l.lstrip().startswith(f"- **{item}")), None)
+            self.assertIsNotNone(line, item)
+            self.assertIn("启用条件", line, item)
+        for tpl in ("POSTMORTEM.md", "RUNBOOK.md", "TECH-DEBT.md"):
+            self.assertIn(f"templates/{tpl}", sec)
+
+        def tpl(name: str) -> str:
+            return (SKILL_DIR / "templates" / name).read_text(encoding="utf-8")
+
+        pm = tpl("POSTMORTEM.md")
+        for part in ("无责", "## 概要", "## 时间线", "## 根因", "## 处置过程", "做得好", "做得不好",
+                     "## 改进项", "负责人", "截止日期", "状态"):
+            self.assertIn(part, pm)
+        rb = tpl("RUNBOOK.md")
+        for part in ("## 适用场景与触发信号", "## 前置条件与所需权限", "## 诊断步骤", "## 处置步骤",
+                     "预期结果", "## 回滚", "## 升级路径", "最后验证日期"):
+            self.assertIn(part, rb)
+        td = tpl("TECH-DEBT.md")
+        for part in ("TD-", "描述", "影响", "成因", "偿还方案", "优先级", "状态", "登记日期", "A 档"):
+            self.assertIn(part, td)
+        # AC-6: contacts are roles, never personal details
+        for name, text in (("POSTMORTEM.md", pm), ("RUNBOOK.md", rb), ("TECH-DEBT.md", td)):
+            self.assertNotRegex(text, r"[\w.+-]+@[\w-]+\.[\w.]+", name)
+            self.assertNotRegex(text, r"\+?\d[\d -]{7,}\d", name)
+            self.assertNotIn("{{", text, name)
+        self.assertIn("角色", pm)
+        self.assertIn("角色", rb)
+
+        core = (SKILL_DIR / "references" / "core.md").read_text(encoding="utf-8")
+        cat = next(l for l in core.splitlines() if "9 大类" in l)
+        self.assertIn("templates/POSTMORTEM.md", cat)
+        self.assertIn("templates/RUNBOOK.md", cat)
+        gate_b = next(l for l in core.splitlines() if "挡位 B" in l)
+        self.assertIn("templates/POSTMORTEM.md", gate_b)
+
+        for doc in ("SKILL.md", "README.md", "README.en.md", "CHANGELOG.md", "MIGRATIONS.md"):
+            text = (SKILL_DIR / doc).read_text(encoding="utf-8")
+            for name in ("POSTMORTEM.md", "RUNBOOK.md", "TECH-DEBT.md"):
+                self.assertIn(name, text, f"{doc} misses {name}")
+
+    def test_101_ops_templates_add_no_gate_or_bootstrap_files(self) -> None:
+        """ops-practices AC-5 & AC-7: templates dropped into docs/ change nothing in validate; bootstrap creates none."""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "Ops"
+            p.mkdir()
+            init_git(p)
+            rc_b, rb = run_script("bootstrap.py", str(p), "--summary", "svc", "--profiles", "A",
+                                  "--tier", "standard")
+            self.assertEqual(rc_b, 0, rb)
+            names = {f.name.lower() for f in p.rglob("*") if ".git" not in f.parts}
+            for bad in ("postmortem.md", "runbook.md", "tech-debt.md"):
+                self.assertNotIn(bad, names)
+            agents = (p / "AGENTS.md").read_text(encoding="utf-8")
+            for word in ("POSTMORTEM", "RUNBOOK", "TECH-DEBT", "tech-debt"):
+                self.assertNotIn(word, agents)
+
+            def outcome() -> tuple:
+                rc, res = run_script("validate.py", str(p), "--strict")
+                return rc, sorted(map(str, res.get("warnings", []))), sorted(map(str, res.get("errors", [])))
+
+            before = outcome()
+            for sub in ("docs", "docs/internal"):
+                d = p / sub
+                d.mkdir(parents=True, exist_ok=True)
+                for name, dest in (("POSTMORTEM.md", "20261215-postmortem.md"),
+                                   ("RUNBOOK.md", "20261215-runbook.md"), ("TECH-DEBT.md", "tech-debt.md")):
+                    (d / dest).write_text((SKILL_DIR / "templates" / name).read_text(encoding="utf-8"),
+                                          encoding="utf-8")
+            self.assertEqual(outcome(), before)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

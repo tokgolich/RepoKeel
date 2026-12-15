@@ -51,7 +51,7 @@
 - `HANDOFF.md`：状态看板（当前阶段、已敲定决策、目录状态、任务总览、最近 10 条日志索引）。
 - `handoff/`（含 `archive/`）：分 Agent 只追加会话日志 `handoff/YYYY-MM-DD-<agent>.md`；超 14 天归档至 `archive/`。
 - `tasks/`（Standard 按需 / Parallel 必选）：一任务一卡 `tasks/T<三位序号>-<简称>.md`。
-- `docs/`：项目文档库（9 大类：调研、设计 RFC、方案、复盘分析、评测实验、排错 Runbook、合规风控、路线图需求池、ADR 决策记录）；前期保持扁平，超 15~20 篇再拆子目录；优先 `YYYYMMDD-主题简称.md`。开源仓（`exclude` / `gitignore` 模式）的过程文档放本地专用的 `docs/internal/`，见第 2 节。
+- `docs/`：项目文档库（9 大类：调研、设计 RFC、方案、复盘分析（模板 `templates/POSTMORTEM.md`）、评测实验、排错 Runbook（模板 `templates/RUNBOOK.md`）、合规风控、路线图需求池、ADR 决策记录）；前期保持扁平，超 15~20 篇再拆子目录；优先 `YYYYMMDD-主题简称.md`。开源仓（`exclude` / `gitignore` 模式）的过程文档放本地专用的 `docs/internal/`，见第 2 节。
 - `outputs/`（按需）：需交付/复查/合并的正式产物（不得只放在 `tmp/`）。
 - `samples/`、`shared/`（按需）：参考样本/回归用例与跨模块共享资产。
 - `tmp/`、`.worktrees/`：临时产物与并行 worktree（被忽略，用完即清）。
@@ -62,7 +62,7 @@
 ## 4. 文档先行门禁（A/B/C 三挡）与防膨胀 4 条
 
 1. **挡位 A（先出方案、获用户确认再动手）**：新项目/新模块/重大架构改版、核心链路重构、ADR/路线图/风控方案、任何不可逆变更/外部扣费/生产或实盘影响。软件研发项目（Profile A）的「方案」即需求规格 + 技术设计，按 `profiles/A-engineering.md` 第 8 节用 `spec.py` 建档。
-2. **挡位 B（可直接执行，但必须落盘 `docs/` 才算完成）**：正式调研、基准评测/对照实验、复盘 Post-mortem、耗时解决的通用排错。开源仓（`exclude` / `gitignore` 模式）的过程稿按第 2 节分流落 `docs/internal/`，定稿可公开的才放 `docs/`。
+2. **挡位 B（可直接执行，但必须落盘 `docs/` 才算完成）**：正式调研、基准评测/对照实验、复盘 Post-mortem（按 `templates/POSTMORTEM.md`）、耗时解决的通用排错。开源仓（`exclude` / `gitignore` 模式）的过程稿按第 2 节分流落 `docs/internal/`，定稿可公开的才放 `docs/`。
 3. **挡位 C（豁免，直接干活）**：只读问答、小修补、用户明确口头豁免。
 4. **判档与覆盖权**：AI 自动判档并一句话亮明；灰色地带先问一句；用户一句话随时升降档。
 5. **防膨胀 4 条**：先讨论后落盘；一主题一活文档（原地更新，禁 `v2`/`讨论2` 碎片）；先查重再更新最后新建；够份量才入库。

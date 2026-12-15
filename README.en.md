@@ -15,6 +15,7 @@ Open any project in Claude Code, Codex, Antigravity, or Gemini CLI and speak nat
 - **"Pick up where Claude left off yesterday."** — Read-only briefing of current stage, locked decisions, dirty files, and active tasks in seconds.
 - **"Hand T001 to Codex."** — Atomically claims the card, spins up an isolated `.worktrees/T001`, and dispatches Codex with explicit `write_scope` boundaries.
 - **"Write this requirement up as a spec and a design first."** — Generates a requirement spec (numbered acceptance criteria) and a technical design from templates; once confirmed, task cards reference the spec, dispatch embeds it, and review checks each criterion.
+- **"We had an outage, write the postmortem."** — Profile A carries opt-in operations rules and templates: a blameless postmortem (`templates/POSTMORTEM.md`), a runbook (`templates/RUNBOOK.md`) and a tech-debt register (`templates/TECH-DEBT.md`); projects that need none of them get no extra files.
 - **"Have Claude review my current diff."** — Passes your `git diff` and structured severity rubric (`templates/REVIEW.md`) to Claude in read-only mode.
 - **"Wrap up for today and write a handoff."** — Appends a structured session log without overwriting prior history or breaking Lead boundaries.
 - **"Check this repository's governance health."** — Programmatically verifies line limits, symlinks, append-only logs, leftover worktrees, and OSS cleanliness.
@@ -74,7 +75,7 @@ python3 scripts/dispatch.py review /path/to/repo --to claude
 
 ### Regression Tests
 
-Run all **99 scenarios** (tested on Ubuntu, macOS, and Windows via GitHub Actions, including docs-to-CLI consistency lint):
+Run all **101 scenarios** (tested on Ubuntu, macOS, and Windows via GitHub Actions, including docs-to-CLI consistency lint):
 
 ```bash
 python3 tests/test_skill.py

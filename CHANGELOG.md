@@ -1,5 +1,17 @@
 # Changelog
 
+## v2.10.0 (2026-12-15)
+
+- **Added: opt-in operations practices for Profile A** (the P2 items of the 2026-12-14 coverage review). Profile A gains section 13, five items that each state when they apply, and projects that meet none of the conditions skip them:
+  - **Observability** for services and long-running processes: structured logs without secrets or personal data, key metrics, a health check, no internal details in external errors.
+  - **Postmortems** after incidents, data loss, security events or user-facing rollbacks, written blameless with `templates/POSTMORTEM.md`; action items carry an owner (a role) and a due date.
+  - **Runbooks** once a failure has been handled twice or a manual operation exists, with `templates/RUNBOOK.md`; a runbook not exercised for six months is treated as possibly stale.
+  - **Tech debt** kept in one living document, `<docs>/tech-debt.md`, from `templates/TECH-DEBT.md` (`TD-NNN` entries); A-tier changes check related entries.
+  - **Performance**: measure before optimising, and set budgets for critical paths in the design.
+- `references/core.md` points its postmortem and runbook document categories to the new templates.
+- Templates name roles, never people or contact details. No script changes: `validate.py` does not check these documents, and `bootstrap.py` creates none of them.
+- Added regression scenarios 100 and 101.
+
 ## v2.9.0 (2026-12-15)
 
 - **Added: design/spec consistency checks**, so a design that drifts from its spec is caught before work is dispatched (found in the v2.4.1 trial, where the conflict only surfaced after the worker started).

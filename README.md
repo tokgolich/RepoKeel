@@ -15,6 +15,7 @@
 - **“接手昨天 Claude 没做完的活”** — 只读汇总当前阶段、已敲定的决策、未提交改动和活跃任务，3 秒无缝接着干。
 - **“把 T001 交给 Codex 去写”** — 自动原子认领、自动开独立 `.worktrees/T001` 物理隔离工作区、带上写入边界把 Codex 叫过来干活，不碰你的主目录。
 - **“先把这个需求写成规格和设计”** — 按模板生成需求规格（验收标准逐条编号）和技术设计，确认后拆任务卡；派给 Codex 时自动带上规格，审查时逐条核对验收标准。
+- **“出了线上事故，写个复盘”** — Profile A 带按需启用的运维规范和模板：无责复盘 `templates/POSTMORTEM.md`、故障操作手册 `templates/RUNBOOK.md`、技术债清单 `templates/TECH-DEBT.md`；不需要的项目不多一个文件。
 - **“让 Claude 审一下刚才的改动”** — 自动带上 `git diff` 和分级审查清单拉起 Claude 做只读复查，标明实查还是推测，不改你任何代码。
 - **“今天先到这里，帮我写好交接”** — 自动按 Agent 追加结构化交接日志，明天换谁来都不失忆。
 - **“检查一下这个仓库的规范有没有问题”** — 程序化核验行数、软链、日志只追加、未清理 worktree 和开源仓零污染状态。
@@ -94,7 +95,7 @@ python3 scripts/dispatch.py review /path/to/repo --to claude
 
 ### 运行回归测试
 
-内置 **99 场景** 回归测试（含三平台 GitHub Actions CI 与文档-参数一致性 lint）：
+内置 **101 场景** 回归测试（含三平台 GitHub Actions CI 与文档-参数一致性 lint）：
 
 ```bash
 python3 tests/test_skill.py
