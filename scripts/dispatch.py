@@ -54,6 +54,10 @@ SKIP_HASH_DIRS = {".git", "node_modules", "target", "__pycache__", ".venv", "ven
 DIFF_INLINE_TRUNCATE_CHARS = 24_000
 ARG_LIMIT_WINDOWS_CHARS = 30_000
 ARG_LIMIT_POSIX_BYTES = 100_000
+COPY_MAX_FILES = 20_000
+COPY_DEFAULT_MAX_MB = 512
+COPY_INDEX_MARK = "<index>"
+COPY_HEAD_MARK = "HEAD"
 
 
 def _consent_bypass_enabled() -> bool:
@@ -219,22 +223,212 @@ def _failure_result(
     return res
 
 
-def snapshot_tree_hashes(repo: Path, max_files: int = 2000) -> dict[str, str]:
+class IsolationError(RuntimeError):
+    """The read-only copy could not be built; the agent must not run anywhere else instead."""
+
+    def __init__(self, reason: str, detail: str, info: dict[str, Any] | None = None) -> None:
+        super().__init__(detail)
+        self.reason = reason
+        self.detail = detail
+        self.info = info or {}
+
+
+def _git_text(cwd: Path, *args: str) -> str | None:
+    proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _git_bytes(cwd: Path, *args: str) -> bytes | None:
+    proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True)
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _abs_git_path(cwd: Path, raw: str | None) -> Path | None:
+    if not raw:
+        return None
+    path = Path(raw)
+    return path if path.is_absolute() else (cwd / path).resolve()
+
+
+def _copy_listing(src: Path) -> tuple[bool, list[str], list[str]]:
+    """Return (is_git, paths_to_copy, skipped_submodules). Ignored files are never listed."""
+    if _git_text(src, "rev-parse", "--is-inside-work-tree") != "true":
+        paths: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(src):
+            dirnames[:] = sorted(d for d in dirnames if d != ".git")
+            for fn in sorted(filenames):
+                paths.append((Path(dirpath) / fn).relative_to(src).as_posix())
+            if len(paths) > COPY_MAX_FILES:
+                break
+        return False, paths, []
+    staged = _git_bytes(src, "ls-files", "-z", "--stage")
+    others = _git_bytes(src, "ls-files", "-z", "--others", "--exclude-standard")
+    if staged is None or others is None:
+        raise IsolationError("isolation_failed", f"Could not list files in '{src}' with git ls-files.")
+    seen: set[str] = set()
+    paths = []
+    submodules: list[str] = []
+    for entry in staged.split(b"\0"):
+        if not entry:
+            continue
+        meta, _, raw_path = entry.partition(b"\t")
+        rel = raw_path.decode("utf-8", errors="surrogateescape")
+        if rel in seen:
+            continue  # conflicted paths appear once per stage
+        seen.add(rel)
+        if meta.startswith(b"160000"):
+            submodules.append(rel)
+        else:
+            paths.append(rel)
+    for raw_path in others.split(b"\0"):
+        rel = raw_path.decode("utf-8", errors="surrogateescape")
+        if rel and rel not in seen:
+            seen.add(rel)
+            paths.append(rel)
+    return True, paths, submodules
+
+
+def create_readonly_copy(src: Path, *, max_bytes: int, max_files: int = COPY_MAX_FILES) -> dict[str, Any]:
+    """Copy the working tree at `src` into a disposable repository outside every repo (design section 1.1).
+
+    The copy has its own refs, index and HEAD; only the object store is shared, through `alternates`, so
+    writes the agent makes (files, index, commits, branches) stay in the copy. Files are copied, never
+    hard-linked: an in-place write to a hard link would change the user's file.
+    """
+    src = src.resolve()
+    is_git, paths, submodules = _copy_listing(src)
+    files: list[tuple[str, Path]] = []
+    total = 0
+    for rel in paths:
+        path = src / rel
+        if path.is_symlink() or path.is_file():
+            files.append((rel, path))
+            if not path.is_symlink():
+                try:
+                    total += path.stat().st_size
+                except OSError:
+                    pass
+    if len(files) > max_files or total > max_bytes:
+        raise IsolationError(
+            "isolation_too_large",
+            (
+                f"Working tree too large to copy for a read-only call: {len(files)} files, {total} bytes "
+                f"(limits: {max_files} files, {max_bytes} bytes). The agent was not run; raise the limit "
+                "with --max-copy-mb after the user agrees."
+            ),
+            {"files": len(files), "bytes": total},
+        )
+
+    repo_res = src
+    main_res = (main_worktree_root(src) or src).resolve()
+    tmp_root = Path(tempfile.gettempdir()).resolve()
+    if tmp_root.is_relative_to(repo_res) or tmp_root.is_relative_to(main_res):
+        raise IsolationError("isolation_failed", f"Temporary directory '{tmp_root}' lies inside the repository.")
+
+    holder = Path(tempfile.mkdtemp(prefix="repokeel-ro-"))
+    copy_dir = holder / "repo"
+    info: dict[str, Any] = {
+        "copy": True,
+        "path": str(copy_dir),
+        "holder": str(holder),
+        "git": is_git,
+        "files": len(files),
+        "bytes": total,
+        "skipped_submodules": submodules,
+        "skipped_links": [],
+    }
+    try:
+        copy_dir.mkdir()
+        if is_git:
+            common = _abs_git_path(src, _git_text(src, "rev-parse", "--git-common-dir"))
+            index = _abs_git_path(src, _git_text(src, "rev-parse", "--git-path", "index"))
+            if common is None:
+                raise IsolationError("isolation_failed", f"Could not locate the Git directory of '{src}'.")
+            if subprocess.run(["git", "init", "-q", str(copy_dir)], capture_output=True).returncode != 0:
+                raise IsolationError("isolation_failed", "git init failed for the read-only copy.")
+            git_dir = copy_dir / ".git"
+            (git_dir / "objects" / "info").mkdir(parents=True, exist_ok=True)
+            (git_dir / "objects" / "info" / "alternates").write_text((common / "objects").as_posix() + "\n", encoding="utf-8")
+            if (common / "refs").is_dir():
+                shutil.rmtree(git_dir / "refs", ignore_errors=True)
+                shutil.copytree(common / "refs", git_dir / "refs", symlinks=True)
+            for name in ("packed-refs", "shallow"):
+                if (common / name).is_file():
+                    shutil.copy2(common / name, git_dir / name)
+            head_ref = _git_text(src, "symbolic-ref", "-q", "HEAD")
+            head_sha = _git_text(src, "rev-parse", "--verify", "-q", "HEAD")
+            if head_ref:  # branches of linked worktrees live in the shared refs copied above
+                (git_dir / "HEAD").write_text(f"ref: {head_ref}\n", encoding="utf-8")
+            elif head_sha:
+                (git_dir / "HEAD").write_text(f"{head_sha}\n", encoding="utf-8")
+            if index is not None and index.is_file():
+                shutil.copy2(index, git_dir / "index")
+        for rel, path in files:
+            dest = copy_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if path.is_symlink():
+                try:
+                    os.symlink(os.readlink(path), dest)
+                except OSError:
+                    info["skipped_links"].append(rel)
+                continue
+            shutil.copy2(path, dest)
+    except IsolationError:
+        remove_readonly_copy(info)
+        raise
+    except (OSError, shutil.Error) as exc:
+        remove_readonly_copy(info)
+        raise IsolationError("isolation_failed", f"Could not build the read-only copy: {exc}") from exc
+    return info
+
+
+def remove_readonly_copy(info: dict[str, Any]) -> None:
+    holder = Path(str(info.get("holder") or ""))
+    if not info.get("holder"):
+        return
+    agent._rmtree_force(holder)
+    info["removed"] = not holder.exists()
+    if not info["removed"]:
+        info["leftover"] = str(holder)
+
+
+def public_isolation(info: dict[str, Any]) -> dict[str, Any]:
+    out = {k: v for k, v in info.items() if k != "holder"}
+    out.setdefault("removed", False)
+    out["user_repo_untouched"] = True
+    return out
+
+
+def _copy_state(copy_dir: Path, is_git: bool) -> dict[str, str]:
+    """Hash every file in the copy (no file cap: the copy holds only what was copied) plus index and HEAD."""
+    state = snapshot_tree_hashes(copy_dir, max_files=10**9, skip_dirs={".git"})
+    if is_git:
+        # Compare staged entries, not index bytes: `git status` legitimately rewrites cached stat data.
+        entries = _git_bytes(copy_dir, "ls-files", "-z", "--stage")
+        state[COPY_INDEX_MARK] = hashlib.sha256(entries).hexdigest() if entries is not None else "unreadable"
+        head_file = copy_dir / ".git" / "HEAD"
+        head_txt = head_file.read_text(encoding="utf-8", errors="replace") if head_file.is_file() else ""
+        state[COPY_HEAD_MARK] = head_txt + "|" + (_git_text(copy_dir, "rev-parse", "--verify", "-q", "HEAD") or "")
+    return state
+
+
+def snapshot_tree_hashes(repo: Path, max_files: int = 2000, skip_dirs: set[str] | None = None) -> dict[str, str]:
     """Hash working-tree files so read-only checks catch re-edits of already-modified or ignored files."""
     hashes: dict[str, str] = {}
     count = 0
+    skipped = SKIP_HASH_DIRS if skip_dirs is None else skip_dirs
     for dirpath, dirnames, filenames in os.walk(repo):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_HASH_DIRS)
+        dirnames[:] = sorted(d for d in dirnames if d not in skipped)
         for fn in sorted(filenames):
             fp = Path(dirpath) / fn
             if fp.is_symlink():
-                hashes[str(fp.relative_to(repo))] = f"symlink:{os.readlink(fp)}"
+                hashes[fp.relative_to(repo).as_posix()] = f"symlink:{os.readlink(fp)}"
                 continue
             try:
                 h = hashlib.sha256(fp.read_bytes()).hexdigest()
             except OSError:
                 h = "unreadable"
-            hashes[str(fp.relative_to(repo))] = h
+            hashes[fp.relative_to(repo).as_posix()] = h
             count += 1
             if count >= max_files:
                 return hashes
@@ -600,8 +794,16 @@ def _execute_prepared(
     exclude_alternatives: set[str] | None = None,
     project_repo: Path | None = None,
     diff_delivery: str | None = None,
+    isolation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Expand template and execute an already-prepared agent with hash checks, timeout and stderr clipping."""
+    """Expand template and execute an already-prepared agent with hash checks, timeout and stderr clipping.
+
+    Read-only calls run in the disposable copy described by `isolation` (never in `cwd`), and the copy is
+    compared before and after; `cwd` is only reported.
+    """
+    if readonly and not isolation:
+        raise RuntimeError("Read-only calls must run in a disposable copy (create_readonly_copy).")
+    run_dir = Path(isolation["path"]) if readonly and isolation else cwd
     agent_id = str(prepared["agent_id"])
     repo_for_project = project_repo if project_repo is not None else cwd
     excl = set(exclude_alternatives or ()) | {agent_id}
@@ -634,9 +836,9 @@ def _execute_prepared(
                 diff_delivery=diff_delivery,
             )
 
-    before_hashes = snapshot_tree_hashes(cwd) if readonly else {}
+    before_hashes = _copy_state(run_dir, bool(isolation and isolation.get("git"))) if readonly else {}
     run_kwargs: dict[str, Any] = {
-        "cwd": str(cwd),
+        "cwd": str(run_dir),
         "capture_output": True,
         "text": True,
         "encoding": "utf-8",
@@ -682,7 +884,7 @@ def _execute_prepared(
 
     mutated_files: list[str] = []
     if readonly:
-        after_hashes = snapshot_tree_hashes(cwd)
+        after_hashes = _copy_state(run_dir, bool(isolation and isolation.get("git")))
         all_keys = set(before_hashes) | set(after_hashes)
         mutated_files = sorted(k for k in all_keys if before_hashes.get(k) != after_hashes.get(k))
 
@@ -698,7 +900,10 @@ def _execute_prepared(
             agent_id,
             cwd,
             "readonly_violation",
-            f"Read-only agent '{agent_id}' mutated working-tree files: {mutated_files[:5]}",
+            (
+                f"Read-only agent '{agent_id}' changed files in its disposable copy: {mutated_files[:5]}. "
+                "The user's repository was not touched."
+            ),
             alternatives=alts,
             returncode=proc.returncode,
             stdout=stdout_text,
@@ -745,39 +950,6 @@ def _execute_prepared(
     return res
 
 
-def invoke_agent(
-    agent_id: str,
-    cwd: Path,
-    prompt: str,
-    readonly: bool,
-    timeout: int,
-    model: str = "",
-    *,
-    implementer: str = "",
-    project_repo: Path | None = None,
-) -> dict[str, Any]:
-    prepared, failure = _prepare_agent(
-        agent_id,
-        cwd,
-        readonly=readonly,
-        implementer=implementer,
-        project_repo=project_repo,
-    )
-    if failure is not None:
-        return failure
-    assert prepared is not None
-    return _execute_prepared(
-        prepared,
-        cwd,
-        prompt,
-        readonly=readonly,
-        timeout=timeout,
-        model=model,
-        implementer=implementer,
-        project_repo=project_repo,
-    )
-
-
 def clip_stderr(text: str, head: int = 200, tail: int = 800) -> str:
     """Agent CLIs print a startup banner first; the actual error is usually at the end."""
     text = text.strip()
@@ -805,17 +977,52 @@ def cmd_scan() -> dict[str, Any]:
     return {"ok": True, "action": "scan", "agents": found}
 
 
+def _ask_prompt(workdir: Path, question: str) -> str:
+    return (
+        "【只读咨询模式】严禁修改任何文件、严禁执行 git commit、严禁转派给其他 Agent。\n\n"
+        f"工作目录：{workdir}\n\n"
+        f"问题：\n{question}\n"
+    )
+
+
+def _max_copy_bytes(args: argparse.Namespace) -> int:
+    mb = getattr(args, "max_copy_mb", None)
+    return int((COPY_DEFAULT_MAX_MB if mb is None else mb) * 1024 * 1024)
+
+
+def _isolation_failure(agent_id: str, repo: Path, exc: IsolationError, prepared: dict[str, Any],
+                       *, implementer: str = "", exclude: set[str] | None = None) -> dict[str, Any]:
+    alts = build_alternatives(repo, prepared["agents"], prepared["state"],
+                              exclude=set(exclude or ()) | {agent_id}, implementer=implementer, readonly=True)
+    res = _failure_result(agent_id, repo, exc.reason, exc.detail, alternatives=alts, probe=prepared.get("probe_summary"))
+    res["isolation"] = {"copy": False, **exc.info}
+    return res
+
+
 def cmd_ask(args: argparse.Namespace) -> dict[str, Any]:
     repo = Path(args.repo).resolve()
-    prompt = (
-        "【只读咨询模式】严禁修改任何文件、严禁执行 git commit、严禁转派给其他 Agent。\n\n"
-        f"工作目录：{repo}\n\n"
-        f"问题：\n{args.prompt}\n"
-    )
     if args.dry_run:
-        return {"ok": True, "action": "ask", "dry_run": True, "to": args.to, "prompt": prompt}
-    # ask never auto-switches agents; invoke_agent returns failure + alternatives on rejection/error.
-    res = invoke_agent(args.to, repo, prompt, readonly=True, timeout=args.timeout, model=args.model)
+        return {"ok": True, "action": "ask", "dry_run": True, "to": args.to, "prompt": _ask_prompt(repo, args.prompt)}
+    # ask never auto-switches agents; gates return failure + alternatives on rejection.
+    prepared, failure = _prepare_agent(args.to, repo, readonly=True)
+    if failure is not None:
+        failure["action"] = "ask"
+        return failure
+    assert prepared is not None
+    try:
+        iso = create_readonly_copy(repo, max_bytes=_max_copy_bytes(args))
+    except IsolationError as exc:
+        res = _isolation_failure(args.to, repo, exc, prepared)
+        res["action"] = "ask"
+        return res
+    try:
+        res = _execute_prepared(
+            prepared, repo, _ask_prompt(Path(iso["path"]), args.prompt),
+            readonly=True, timeout=args.timeout, model=args.model, isolation=iso,
+        )
+    finally:
+        remove_readonly_copy(iso)
+    res["isolation"] = public_isolation(iso)
     res["action"] = "ask"
     return res
 
@@ -1320,211 +1527,236 @@ def cmd_review(args: argparse.Namespace) -> dict[str, Any]:
         if fid not in candidates:
             candidates.append(fid)
 
-    attempts: list[dict[str, Any]] = []
-    tried: set[str] = set()
-    last_res: dict[str, Any] | None = None
-    last_truncated = False
+    iso_box: dict[str, Any] = {"info": None}
 
-    for cand_id in candidates:
-        tried.add(cand_id)
-        # Re-check consent and probe on every attempt (design section 5).
-        prepared, failure = _prepare_agent(
-            cand_id,
-            repo,
-            readonly=True,
-            implementer=implementer,
-            exclude_alternatives=tried,
-            project_repo=repo,
-        )
-        if failure is not None:
-            attempts.append({
-                "agent": cand_id,
-                "ok": False,
-                "returncode": failure.get("returncode"),
-                "failure": failure.get("failure"),
-                "diff_delivery": None,
-            })
-            last_res = failure
-            last_truncated = False
-            # If the explicitly requested / primary reviewer lacks consent, stop and ask the user (AC-7).
-            if cand_id == primary_id and (failure.get("failure") or {}).get("reason") == "needs_consent":
-                break
-            continue
-        assert prepared is not None
+    def _attempt_reviewers() -> dict[str, Any]:
+        attempts: list[dict[str, Any]] = []
+        tried: set[str] = set()
+        last_res: dict[str, Any] | None = None
+        last_truncated = False
 
-        # Choose diff delivery according to this reviewer's probed capabilities (design section 1.5).
-        temp_file: Path | None = None
-        cleanup_error = ""
-        truncated = False
-        diff_delivery = "inline_full"
-        prompt_to_send = ""
-
-        if prepared["test_override"]:
-            diff_txt, truncated, diff_delivery = _truncate_diff_for_cmd_agent(raw_diff, diff_cmd)
-            prompt_to_send = _format_review_prompt(repo, base_line, card_note, untracked_block, rubric, diff_txt)
-        else:
-            probe_rec = prepared["probe_record"] or {}
-            can_run_commands = bool(probe_rec.get("can_run_commands"))
-            can_read_external = bool(probe_rec.get("can_read_external"))
-            review_diff = raw_diff
-            if not can_run_commands and not probe_rec.get("can_read_files") and untracked_files:
-                # The reviewer cannot open the listed new files itself: inline their full content.
-                extra = untracked_as_diff(repo, untracked_files)
-                review_diff = f"{raw_diff}\n{extra}" if raw_diff else extra
-            uses_stdin = agent.template_uses_stdin(prepared["agent_cfg"], readonly=True)
-
-            if can_run_commands:
-                diff_txt, truncated, diff_delivery = _truncate_diff_for_cmd_agent(raw_diff, diff_cmd)
-                prompt_to_send = _format_review_prompt(repo, base_line, card_note, untracked_block, rubric, diff_txt)
-            elif uses_stdin:
-                truncated = False
-                diff_delivery = "inline_full"
-                prompt_to_send = _format_review_prompt(repo, base_line, card_note, untracked_block, rubric, review_diff)
-            else:
-                full_prompt = _format_review_prompt(repo, base_line, card_note, untracked_block, rubric, review_diff)
-                try:
-                    test_argv, _ = agent.expand_template(
-                        prepared["agent_cfg"],
-                        prepared["binary"],
-                        full_prompt,
-                        readonly=True,
-                        model=args.model,
-                    )
-                except ValueError as exc:
-                    alts = build_alternatives(
-                        repo, prepared["agents"], prepared["state"],
-                        exclude=tried, implementer=implementer, readonly=True,
-                    )
-                    fail = _failure_result(
-                        cand_id, repo, "template_error", str(exc),
-                        alternatives=alts, probe=prepared.get("probe_summary"),
-                    )
-                    attempts.append({
-                        "agent": cand_id,
-                        "ok": False,
-                        "returncode": None,
-                        "failure": fail.get("failure"),
-                        "diff_delivery": None,
-                    })
-                    last_res = fail
-                    continue
-
-                if not _exceeds_arg_limit(test_argv):
-                    truncated = False
-                    diff_delivery = "inline_full"
-                    prompt_to_send = full_prompt
-                elif can_read_external:
-                    temp_file = _write_external_review_file(full_prompt, repo)
-                    truncated = False
-                    diff_delivery = "file"
-                    prompt_to_send = _format_external_file_prompt(repo, temp_file)
-                else:
-                    alts = build_alternatives(
-                        repo, prepared["agents"], prepared["state"],
-                        exclude=tried, implementer=implementer, readonly=True,
-                    )
-                    fail = _failure_result(
-                        cand_id,
-                        repo,
-                        "diff_undeliverable",
-                        (
-                            f"Review diff exceeds CLI argument limit for '{cand_id}', which cannot run commands "
-                            "and cannot read external files."
-                        ),
-                        alternatives=alts,
-                        probe=prepared.get("probe_summary"),
-                    )
-                    attempts.append({
-                        "agent": cand_id,
-                        "ok": False,
-                        "returncode": None,
-                        "failure": fail.get("failure"),
-                        "diff_delivery": None,
-                    })
-                    last_res = fail
-                    continue
-
-        try:
-            res = _execute_prepared(
-                prepared,
+        for cand_id in candidates:
+            tried.add(cand_id)
+            # Re-check consent and probe on every attempt (design section 5).
+            prepared, failure = _prepare_agent(
+                cand_id,
                 repo,
-                prompt_to_send,
                 readonly=True,
-                timeout=args.timeout,
-                model=args.model,
                 implementer=implementer,
                 exclude_alternatives=tried,
                 project_repo=repo,
-                diff_delivery=diff_delivery,
             )
-        finally:
-            if temp_file is not None:
-                cleanup_error = _cleanup_temp_file(temp_file)
+            if failure is not None:
+                attempts.append({
+                    "agent": cand_id,
+                    "ok": False,
+                    "returncode": failure.get("returncode"),
+                    "failure": failure.get("failure"),
+                    "diff_delivery": None,
+                })
+                last_res = failure
+                last_truncated = False
+                # If the explicitly requested / primary reviewer lacks consent, stop and ask the user (AC-7).
+                if cand_id == primary_id and (failure.get("failure") or {}).get("reason") == "needs_consent":
+                    break
+                continue
+            assert prepared is not None
+            if iso_box.get("info") is None:
+                try:
+                    iso_box["info"] = create_readonly_copy(repo, max_bytes=_max_copy_bytes(args))
+                except IsolationError as exc:
+                    fail = _isolation_failure(cand_id, repo, exc, prepared, implementer=implementer, exclude=tried)
+                    attempts.append({
+                        "agent": cand_id, "ok": False, "returncode": None,
+                        "failure": fail.get("failure"), "diff_delivery": None,
+                    })
+                    last_res = fail
+                    break  # the copy does not depend on the reviewer: trying another one cannot help
+            workdir = Path(iso_box["info"]["path"])
 
-        if cleanup_error:
-            res["temp_file_cleanup_error"] = cleanup_error
+            # Choose diff delivery according to this reviewer's probed capabilities (design section 1.5).
+            temp_file: Path | None = None
+            cleanup_error = ""
+            truncated = False
+            diff_delivery = "inline_full"
+            prompt_to_send = ""
 
-        attempts.append({
-            "agent": cand_id,
-            "ok": bool(res.get("ok")),
-            "returncode": res.get("returncode"),
-            "failure": res.get("failure"),
-            "diff_delivery": diff_delivery,
-        })
+            if prepared["test_override"]:
+                diff_txt, truncated, diff_delivery = _truncate_diff_for_cmd_agent(raw_diff, diff_cmd)
+                prompt_to_send = _format_review_prompt(workdir, base_line, card_note, untracked_block, rubric, diff_txt)
+            else:
+                probe_rec = prepared["probe_record"] or {}
+                can_run_commands = bool(probe_rec.get("can_run_commands"))
+                can_read_external = bool(probe_rec.get("can_read_external"))
+                review_diff = raw_diff
+                if not can_run_commands and not probe_rec.get("can_read_files") and untracked_files:
+                    # The reviewer cannot open the listed new files itself: inline their full content.
+                    extra = untracked_as_diff(repo, untracked_files)
+                    review_diff = f"{raw_diff}\n{extra}" if raw_diff else extra
+                uses_stdin = agent.template_uses_stdin(prepared["agent_cfg"], readonly=True)
 
-        if res.get("ok"):
-            res["action"] = "review"
-            res["truncated"] = truncated
-            res["untracked_files"] = untracked_files
-            res["diff_delivery"] = diff_delivery
-            if cand_id != primary_id:
-                res["attempts"] = attempts
-                first_failure = attempts[0].get("failure") or {}
-                res["reviewer_switched"] = {
-                    "from": primary_id,
-                    "to": cand_id,
-                    "reason": str(first_failure.get("reason") or "failed"),
-                }
-            return res
+                if can_run_commands:
+                    diff_txt, truncated, diff_delivery = _truncate_diff_for_cmd_agent(raw_diff, diff_cmd)
+                    prompt_to_send = _format_review_prompt(workdir, base_line, card_note, untracked_block, rubric, diff_txt)
+                elif uses_stdin:
+                    truncated = False
+                    diff_delivery = "inline_full"
+                    prompt_to_send = _format_review_prompt(workdir, base_line, card_note, untracked_block, rubric, review_diff)
+                else:
+                    full_prompt = _format_review_prompt(workdir, base_line, card_note, untracked_block, rubric, review_diff)
+                    try:
+                        test_argv, _ = agent.expand_template(
+                            prepared["agent_cfg"],
+                            prepared["binary"],
+                            full_prompt,
+                            readonly=True,
+                            model=args.model,
+                        )
+                    except ValueError as exc:
+                        alts = build_alternatives(
+                            repo, prepared["agents"], prepared["state"],
+                            exclude=tried, implementer=implementer, readonly=True,
+                        )
+                        fail = _failure_result(
+                            cand_id, repo, "template_error", str(exc),
+                            alternatives=alts, probe=prepared.get("probe_summary"),
+                        )
+                        attempts.append({
+                            "agent": cand_id,
+                            "ok": False,
+                            "returncode": None,
+                            "failure": fail.get("failure"),
+                            "diff_delivery": None,
+                        })
+                        last_res = fail
+                        continue
 
-        last_res = res
-        last_truncated = truncated
-        # Never mask a read-only violation by switching to another reviewer.
-        if res.get("readonly_violation"):
-            break
+                    if not _exceeds_arg_limit(test_argv):
+                        truncated = False
+                        diff_delivery = "inline_full"
+                        prompt_to_send = full_prompt
+                    elif can_read_external:
+                        temp_file = _write_external_review_file(full_prompt, repo)
+                        truncated = False
+                        diff_delivery = "file"
+                        prompt_to_send = _format_external_file_prompt(workdir, temp_file)
+                    else:
+                        alts = build_alternatives(
+                            repo, prepared["agents"], prepared["state"],
+                            exclude=tried, implementer=implementer, readonly=True,
+                        )
+                        fail = _failure_result(
+                            cand_id,
+                            repo,
+                            "diff_undeliverable",
+                            (
+                                f"Review diff exceeds CLI argument limit for '{cand_id}', which cannot run commands "
+                                "and cannot read external files."
+                            ),
+                            alternatives=alts,
+                            probe=prepared.get("probe_summary"),
+                        )
+                        attempts.append({
+                            "agent": cand_id,
+                            "ok": False,
+                            "returncode": None,
+                            "failure": fail.get("failure"),
+                            "diff_delivery": None,
+                        })
+                        last_res = fail
+                        continue
 
-    # All candidate reviewers failed
-    if len(attempts) == 1 and last_res is not None:
-        last_res["action"] = "review"
-        last_res["truncated"] = last_truncated
-        last_res["untracked_files"] = untracked_files
-        return last_res
+            try:
+                res = _execute_prepared(
+                    prepared,
+                    repo,
+                    prompt_to_send,
+                    readonly=True,
+                    timeout=args.timeout,
+                    model=args.model,
+                    implementer=implementer,
+                    exclude_alternatives=tried,
+                    project_repo=repo,
+                    diff_delivery=diff_delivery,
+                    isolation=iso_box["info"],
+                )
+            finally:
+                if temp_file is not None:
+                    cleanup_error = _cleanup_temp_file(temp_file)
 
-    agents = agent.load_agents()
-    latest_state = agent.load_state()
-    alts = build_alternatives(repo, agents, latest_state, exclude=tried, implementer=implementer, readonly=True)
-    summary_parts = []
-    for att in attempts:
-        fobj = att.get("failure") or {}
-        summary_parts.append(f"{att['agent']}: {fobj.get('reason', 'failed')} ({fobj.get('detail', '')})")
-    res_fail = _failure_result(
-        primary_id,
-        repo,
-        "all_reviewers_failed",
-        "; ".join(summary_parts) or "All configured reviewers failed.",
-        alternatives=alts,
-        returncode=(last_res.get("returncode") if last_res else None),
-        stdout=(last_res.get("stdout", "") if last_res else ""),
-        stderr=(last_res.get("stderr", "") if last_res else ""),
-        readonly_violation=bool(last_res and last_res.get("readonly_violation")),
-        mutated_files=(last_res.get("mutated_files") if last_res else None),
-    )
-    res_fail["action"] = "review"
-    res_fail["attempts"] = attempts
-    res_fail["truncated"] = False
-    res_fail["untracked_files"] = untracked_files
-    return res_fail
+            if cleanup_error:
+                res["temp_file_cleanup_error"] = cleanup_error
 
+            attempts.append({
+                "agent": cand_id,
+                "ok": bool(res.get("ok")),
+                "returncode": res.get("returncode"),
+                "failure": res.get("failure"),
+                "diff_delivery": diff_delivery,
+            })
+
+            if res.get("ok"):
+                res["action"] = "review"
+                res["truncated"] = truncated
+                res["untracked_files"] = untracked_files
+                res["diff_delivery"] = diff_delivery
+                if cand_id != primary_id:
+                    res["attempts"] = attempts
+                    first_failure = attempts[0].get("failure") or {}
+                    res["reviewer_switched"] = {
+                        "from": primary_id,
+                        "to": cand_id,
+                        "reason": str(first_failure.get("reason") or "failed"),
+                    }
+                return res
+
+            last_res = res
+            last_truncated = truncated
+            # Never mask a read-only violation by switching to another reviewer.
+            if res.get("readonly_violation"):
+                break
+
+        # All candidate reviewers failed
+        if len(attempts) == 1 and last_res is not None:
+            last_res["action"] = "review"
+            last_res["truncated"] = last_truncated
+            last_res["untracked_files"] = untracked_files
+            return last_res
+
+        agents = agent.load_agents()
+        latest_state = agent.load_state()
+        alts = build_alternatives(repo, agents, latest_state, exclude=tried, implementer=implementer, readonly=True)
+        summary_parts = []
+        for att in attempts:
+            fobj = att.get("failure") or {}
+            summary_parts.append(f"{att['agent']}: {fobj.get('reason', 'failed')} ({fobj.get('detail', '')})")
+        res_fail = _failure_result(
+            primary_id,
+            repo,
+            "all_reviewers_failed",
+            "; ".join(summary_parts) or "All configured reviewers failed.",
+            alternatives=alts,
+            returncode=(last_res.get("returncode") if last_res else None),
+            stdout=(last_res.get("stdout", "") if last_res else ""),
+            stderr=(last_res.get("stderr", "") if last_res else ""),
+            readonly_violation=bool(last_res and last_res.get("readonly_violation")),
+            mutated_files=(last_res.get("mutated_files") if last_res else None),
+        )
+        res_fail["action"] = "review"
+        res_fail["attempts"] = attempts
+        res_fail["truncated"] = False
+        res_fail["untracked_files"] = untracked_files
+        return res_fail
+
+
+    try:
+        result = _attempt_reviewers()
+    finally:
+        if iso_box["info"] is not None:
+            remove_readonly_copy(iso_box["info"])
+    if iso_box["info"] is not None:
+        result["isolation"] = public_isolation(iso_box["info"])
+    return result
 
 def main() -> int:
     ensure_utf8_stdio()
@@ -1540,6 +1772,8 @@ def main() -> int:
     p_ask.add_argument("--model", default="", help="Optional model override")
     p_ask.add_argument("--timeout", type=int, default=180, help="Timeout in seconds")
     p_ask.add_argument("--dry-run", action="store_true", help="Render prompt without executing")
+    p_ask.add_argument("--max-copy-mb", type=float, default=None,
+                       help=f"Size limit for the read-only working-tree copy (default {COPY_DEFAULT_MAX_MB} MB)")
 
     p_work = sub.add_parser("work", help="Dispatch a task card to another agent (with optional worktree isolation)")
     p_work.add_argument("repo", help="Repository directory")
@@ -1559,6 +1793,8 @@ def main() -> int:
     p_rev.add_argument("--model", default="", help="Optional model override")
     p_rev.add_argument("--timeout", type=int, default=180, help="Timeout in seconds")
     p_rev.add_argument("--dry-run", action="store_true", help="Render review brief without executing")
+    p_rev.add_argument("--max-copy-mb", type=float, default=None,
+                       help=f"Size limit for the read-only working-tree copy (default {COPY_DEFAULT_MAX_MB} MB)")
 
     args = parser.parse_args()
     try:

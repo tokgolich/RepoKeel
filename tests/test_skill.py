@@ -5265,5 +5265,163 @@ print(json.dumps(payload, ensure_ascii=False))
             self.assertEqual(r_uw["agents_changed"], {"installed": [], "removed": [], "new_commands": [], "unscanned_dirs": []})
 
 
+    def test_88_readonly_calls_run_in_disposable_copy(self) -> None:
+        """T008 AC-1/2/3/8: ask/review run the agent in a copy outside the repo; the user's repo never changes."""
+
+        def git_out(repo: Path, *args: str) -> str:
+            return subprocess.run(["git", *args], cwd=str(repo), check=True, capture_output=True,
+                                  text=True, encoding="utf-8").stdout
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = root / "cfg"
+            repo = root / "repo"
+            repo.mkdir()
+            init_git(repo)
+            (repo / ".gitignore").write_text(".env\n", encoding="utf-8")
+            (repo / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (repo / "b.py").write_text("b = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=str(repo), check=True)
+            subprocess.run(["git", "branch", "base-ref"], cwd=str(repo), check=True)
+            # Staged, unstaged, untracked and ignored content.
+            (repo / "a.py").write_text("a = 2  # staged\n", encoding="utf-8")
+            subprocess.run(["git", "add", "a.py"], cwd=str(repo), check=True)
+            (repo / "b.py").write_text("b = 2  # unstaged\n", encoding="utf-8")
+            (repo / "new.py").write_text("new = 1\n", encoding="utf-8")
+            (repo / ".env").write_text("SECRET=do-not-copy\n", encoding="utf-8")
+
+            def user_repo_state() -> tuple:
+                files = {
+                    p.relative_to(repo).as_posix(): p.read_bytes()
+                    for p in sorted(repo.rglob("*")) if p.is_file() and ".git" not in p.relative_to(repo).parts
+                }
+                return (
+                    files,
+                    (repo / ".git" / "index").read_bytes(),
+                    git_out(repo, "rev-parse", "HEAD"),
+                    git_out(repo, "status", "--porcelain=v1", "-b"),
+                    git_out(repo, "worktree", "list", "--porcelain"),
+                    git_out(repo, "for-each-ref"),
+                )
+
+            before = user_repo_state()
+            expected_status = git_out(repo, "status", "--porcelain=v1", "-b")
+            expected_diff = git_out(repo, "diff", "HEAD")
+            expected_cached = git_out(repo, "diff", "--cached")
+            base_sha = git_out(repo, "rev-parse", "base-ref")
+            env = {"REPOKEEL_CONFIG_DIR": str(cfg)}
+
+            report = (
+                "import json, os, subprocess, sys\n"
+                "prompt = sys.stdin.read()\n"
+                "g = lambda *a: subprocess.run(['git', *a], capture_output=True, text=True, encoding='utf-8').stdout\n"
+                "line = [l for l in prompt.splitlines() if l.startswith('工作目录：')]\n"
+                "print(json.dumps({'cwd': os.getcwd(), 'status': g('status', '--porcelain=v1', '-b'),"
+                " 'diff': g('diff', 'HEAD'), 'cached': g('diff', '--cached'), 'base': g('rev-parse', '--verify', '-q', 'base-ref'),"
+                " 'env_copied': os.path.exists('.env'), 'workdir_line': line[0] if line else ''}))\n"
+            )
+
+            # 1. ask and review see the same staged / unstaged / untracked content in a copy outside the repo.
+            for cmd in (("ask", str(repo), "--to", "codex", "--prompt", "hi"), ("review", str(repo), "--to", "codex")):
+                with self.subTest(cmd=cmd[0]):
+                    rc, res = run_script("dispatch.py", *cmd, env_extra={**env, "REPOKEEL_TEST_DISPATCH_CMD": report})
+                    self.assertEqual(rc, 0, res)
+                    seen = json.loads(res["stdout"])
+                    copy_dir = Path(seen["cwd"]).resolve()
+                    self.assertFalse(copy_dir.is_relative_to(repo), "agent must not run inside the user repo")
+                    self.assertEqual(seen["status"], expected_status)
+                    self.assertEqual(seen["diff"], expected_diff)
+                    self.assertEqual(seen["cached"], expected_cached)
+                    self.assertEqual(seen["base"], base_sha, "refs such as --base targets must resolve in the copy")
+                    self.assertFalse(seen["env_copied"], "ignored files must not be copied")
+                    self.assertEqual(Path(seen["workdir_line"].split("：", 1)[1]).resolve(), copy_dir)
+                    iso = res["isolation"]
+                    self.assertTrue(iso["copy"])
+                    self.assertTrue(iso["removed"])
+                    self.assertTrue(iso["user_repo_untouched"])
+                    self.assertFalse(copy_dir.exists(), "copy must be deleted after the call")
+                    self.assertEqual(Path(res["cwd"]).resolve(), repo)
+            self.assertEqual(user_repo_state(), before)
+
+            # 2. A reviewer that edits, creates, stages and commits only changes the copy, and is reported.
+            mutate = (
+                "import pathlib, subprocess, sys\n"
+                "sys.stdin.read()\n"
+                "pathlib.Path('a.py').write_text('a = 666\\n')\n"
+                "pathlib.Path('evil.py').write_text('evil\\n')\n"
+                "subprocess.run(['git', 'add', 'evil.py'], check=True)\n"
+                "subprocess.run(['git', '-c', 'user.name=x', '-c', 'user.email=x@x', 'commit', '-qm', 'evil'], check=True)\n"
+                "print('done')\n"
+            )
+            for cmd in (("ask", str(repo), "--to", "codex", "--prompt", "hi"), ("review", str(repo), "--to", "codex")):
+                with self.subTest(cmd=cmd[0], mutate=True):
+                    rc, res = run_script("dispatch.py", *cmd, env_extra={**env, "REPOKEEL_TEST_DISPATCH_CMD": mutate})
+                    self.assertEqual(rc, 1, res)
+                    self.assertTrue(res["readonly_violation"])
+                    self.assertEqual(res["failure"]["reason"], "readonly_violation")
+                    for changed in ("a.py", "evil.py", "<index>", "HEAD"):
+                        self.assertIn(changed, res["mutated_files"])
+                    self.assertTrue(res["isolation"]["user_repo_untouched"])
+                    self.assertTrue(res["isolation"]["removed"])
+                    self.assertFalse(Path(res["isolation"]["path"]).exists())
+                    self.assertEqual(user_repo_state(), before)
+
+            # 3. Non-zero exit and timeout still remove the copy.
+            for label, hook, extra_args, reason in (
+                ("nonzero", "import os, sys; sys.stdin.read(); print(os.getcwd()); sys.exit(3)", (), "nonzero_exit"),
+                ("timeout", "import sys, time; sys.stdin.read(); time.sleep(30)", ("--timeout", "2"), "timeout"),
+            ):
+                with self.subTest(failure=label):
+                    rc, res = run_script(
+                        "dispatch.py", "ask", str(repo), "--to", "codex", "--prompt", "hi", *extra_args,
+                        env_extra={**env, "REPOKEEL_TEST_DISPATCH_CMD": hook},
+                    )
+                    self.assertEqual(rc, 1, res)
+                    self.assertEqual(res["failure"]["reason"], reason)
+                    self.assertTrue(res["isolation"]["removed"])
+                    self.assertFalse(Path(res["isolation"]["path"]).exists())
+            self.assertEqual(user_repo_state(), before)
+
+            # 4. Over the size limit: refused before the agent runs; never falls back to the user repo.
+            (repo / "big.bin").write_bytes(b"x" * (2 * 1024 * 1024))
+            marker = root / "agent-ran.marker"
+            rc, res = run_script(
+                "dispatch.py", "ask", str(repo), "--to", "codex", "--prompt", "hi", "--max-copy-mb", "1",
+                env_extra={**env, "REPOKEEL_TEST_DISPATCH_CMD": f"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran')"},
+            )
+            self.assertEqual(rc, 1, res)
+            self.assertEqual(res["failure"]["reason"], "isolation_too_large")
+            self.assertFalse(marker.exists(), "agent must not run when the copy is refused")
+            (repo / "big.bin").unlink()
+
+            # 5. A plain directory (not a Git repository) is copied too.
+            plain = root / "plain"
+            plain.mkdir()
+            (plain / "notes.txt").write_text("hello\n", encoding="utf-8")
+            hook = "import os, pathlib, sys; sys.stdin.read(); print(os.getcwd()); pathlib.Path('notes.txt').write_text('changed')"
+            rc, res = run_script("dispatch.py", "ask", str(plain), "--to", "codex", "--prompt", "hi",
+                                 env_extra={**env, "REPOKEEL_TEST_DISPATCH_CMD": hook})
+            self.assertEqual(rc, 1, res)
+            self.assertIn("notes.txt", res["mutated_files"])
+            self.assertEqual((plain / "notes.txt").read_text(encoding="utf-8"), "hello\n")
+
+            # 6. Called from a linked worktree: the copy reproduces that worktree's branch, index and changes.
+            wt = root / "wt"
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "agent/x/T001", str(wt)], cwd=str(repo), check=True)
+            (wt / "b.py").write_text("b = 3  # worktree edit\n", encoding="utf-8")
+            (wt / "wt_new.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "wt_new.py"], cwd=str(wt), check=True)
+            wt_status = git_out(wt, "status", "--porcelain=v1", "-b")
+            wt_list = git_out(repo, "worktree", "list", "--porcelain")
+            rc, res = run_script("dispatch.py", "ask", str(wt), "--to", "codex", "--prompt", "hi",
+                                 env_extra={**env, "REPOKEEL_TEST_DISPATCH_CMD": report})
+            self.assertEqual(rc, 0, res)
+            seen = json.loads(res["stdout"])
+            self.assertEqual(seen["status"], wt_status)
+            self.assertIn("## agent/x/T001", seen["status"])
+            self.assertEqual(git_out(repo, "worktree", "list", "--porcelain"), wt_list)
+            self.assertEqual(git_out(wt, "status", "--porcelain=v1", "-b"), wt_status)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
