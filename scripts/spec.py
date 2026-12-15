@@ -10,7 +10,8 @@ deterministic, tool-neutral location:
 - `confirm-design`: after the user confirms design.md, mark it confirmed and record the spec fingerprint
 
 <docs> is docs/internal/ in OSS exclude/gitignore mode (process docs stay local), docs/ otherwise.
-Existing files are never overwritten; all writes stay inside the repository.
+`new` and `adr` never overwrite existing files; `confirm-design` rewrites only the header lines of the one
+design.md it was pointed at (never through a symlink). All writes stay inside the repository.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import uuid
 from pathlib import Path
@@ -40,6 +42,7 @@ from _common import (  # noqa: E402
     check_spec_consistency,
     ensure_utf8_stdio,
     has_unfilled,
+    header_end,
     load_spec_bundle,
     process_docs_root,
     spec_fingerprint,
@@ -184,14 +187,15 @@ FP_NOTE = "（由 spec.py confirm-design 写入，勿手改）"
 
 
 def confirm_design_text(design: str, fingerprint: str, by: str, date: str) -> str:
-    """Rewrite only the status, confirmer and fingerprint lines of design.md; every other byte (including
-    the line endings) is kept. A missing confirmer / fingerprint line is inserted after the status line."""
+    """Rewrite only the header status, confirmer and fingerprint lines of design.md (above the first `## `
+    heading); every other byte, including the line endings, is kept. A missing confirmer / fingerprint line
+    is inserted after the status line."""
     parts = _EOL_SPLIT_RE.split(design)
     lines, eols = parts[0::2], parts[1::2] + [""]
     eol = next((e for e in eols if e), "\n")
     fp_line = f"sha256:{fingerprint}{FP_NOTE}"
     i_status = i_conf = i_fp = None
-    for i, line in enumerate(lines):
+    for i, line in enumerate(lines[:header_end(lines)]):
         if i_status is None and (m := STATUS_LINE_RE.match(line)):
             lines[i] = line[:m.start(1)] + "已确认" + line[m.end(1):]
             i_status = i
@@ -224,45 +228,54 @@ def cmd_confirm_design(args: argparse.Namespace) -> dict:
     if not by or any(c in by for c in "\r\n") or UNFILLED_MARK in by:
         raise ValueError("--by must be a single non-empty line")
     b = _load_pair(root, args.spec_ref)
-    spec, design = b["files"]["spec.md"], b["files"]["design.md"]
-    issues = [i for i in check_spec_consistency(b["files"]) if i["code"] not in CONFIRM_RESOLVES]
-    if has_unfilled(spec):
-        issues.append({"code": "spec_unfilled", "detail": "spec.md still contains fill-in markers"})
-    if has_unfilled(design, skip_confirmer=True):
-        issues.append({"code": "design_unfilled", "detail": "design.md still contains fill-in markers"})
-    if b["too_long"]:
-        issues.append({"code": "too_long", "detail": f"{b['too_long']} exceed the embed limit; split the requirement"})
+    ref = args.spec_ref.strip().rstrip("/")
+    rel = f"{ref}/design.md"
     design_path = b["dir"] / "design.md"
-    rel = f"{args.spec_ref.strip().rstrip('/')}/design.md"
+    issues: list[dict] = []
+    # Write only the design.md that was named: no symlinked spec folder or design file (they could make
+    # one confirmation rewrite another requirement's design or any other file in the repository)
+    if Path(os.path.normpath(root / ref)) != b["dir"] or design_path.is_symlink():
+        issues.append({"code": "design_symlink", "detail": f"{rel} is reached through a symlink; confirm the real file"})
+    # One read of design.md feeds every check and the rewrite; the file must be unchanged when it is replaced
     raw = design_path.read_bytes()
     try:
         original = raw.decode("utf-8")
     except UnicodeDecodeError:
         issues.append({"code": "design_encoding", "detail": "design.md is not valid UTF-8"})
         original = ""
+    spec = b["files"]["spec.md"]
+    pair = {"spec.md": spec, "design.md": original}
+    issues += [i for i in check_spec_consistency(pair) if i["code"] not in CONFIRM_RESOLVES]
+    if has_unfilled(spec):
+        issues.append({"code": "spec_unfilled", "detail": "spec.md still contains fill-in markers"})
+    if has_unfilled(original, skip_confirmer=True):
+        issues.append({"code": "design_unfilled", "detail": "design.md still contains fill-in markers"})
+    if b["too_long"]:
+        issues.append({"code": "too_long", "detail": f"{b['too_long']} exceed the embed limit; split the requirement"})
     fp = spec_fingerprint(spec)
     if not issues:
         updated = confirm_design_text(original, fp, by, datetime.date.today().isoformat())
         # Never write a design the check would still reject
-        left = check_spec_consistency({"spec.md": spec, "design.md": updated})
-        issues.extend(left)
-    if issues:
-        return {"ok": False, "action": "confirm-design", "spec_ref": args.spec_ref, "issues": issues,
-                "fingerprint": fp, "changed": []}
-    if not args.dry_run:
-        target = design_path.resolve()
-        assert_safe_write_path(root, target)
-        tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+        issues += check_spec_consistency({"spec.md": spec, "design.md": updated})
+    if not issues and not args.dry_run:
+        assert_safe_write_path(root, design_path)
+        tmp = design_path.with_name(f".{design_path.name}.{uuid.uuid4().hex}.tmp")
         try:
             with tmp.open("xb") as f:
                 f.write(updated.encode("utf-8"))
-            os.replace(tmp, target)
+            os.chmod(tmp, stat.S_IMODE(design_path.stat().st_mode))  # keep e.g. 0600 on private designs
+            if design_path.is_symlink() or design_path.read_bytes() != raw:
+                issues.append({"code": "design_changed", "detail": f"{rel} changed while confirming; run it again"})
+            else:
+                os.replace(tmp, design_path)
         finally:
             if tmp.exists():
                 tmp.unlink()
+    if issues:
+        return {"ok": False, "action": "confirm-design", "spec_ref": args.spec_ref, "issues": issues,
+                "fingerprint": fp, "changed": []}
     return {"ok": True, "action": "confirm-design", "dry_run": args.dry_run, "spec_ref": args.spec_ref,
             "fingerprint": fp, "changed": [rel]}
-
 
 def main() -> int:
     ensure_utf8_stdio()

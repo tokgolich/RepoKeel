@@ -5925,7 +5925,8 @@ print(json.dumps(payload, ensure_ascii=False))
                 self.assertFalse((p / ".worktrees").exists())
 
             # AC-7: warning while todo, error once started, not checked when done
-            for status, where in (("todo", "warnings"), ("in-progress", "errors"), ("review", "errors"), ("done", None)):
+            for status, where in (("todo", "warnings"), ("claimed", "errors"), ("in-progress", "errors"), ("review", "errors"),
+                                  ("done", None)):
                 self._write_card(p, "T001", status, ref, scope="app.py")
                 rc, res = run_script("validate.py", str(p))
                 hits = {k: [m for m in res[k] if "inconsistent" in m] for k in ("warnings", "errors")}
@@ -6043,6 +6044,142 @@ print(json.dumps(payload, ensure_ascii=False))
         top = mig[mig.index("\n## "):mig.index("\n## v2.8.1")]
         for needle in ("在途任务（非 `done`）补确认", "spec.py confirm-design", "`done` 的任务无需处理"):
             self.assertIn(needle, top, needle)
+
+
+    def test_97_design_spec_review_round1_fixes(self) -> None:
+        """Codex review round 1 of T009: H1 header-only metadata, H2 section end / wide ranges, H3 symlinks,
+        H4 empty --spec, M1 all problems at once, M2 file-delivery wording, M3 concurrent edit, M4 file mode."""
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        import _common as c
+        import spec as spec_mod
+        import dispatch as dispatch_mod
+
+        def codes(spec: str, design: str) -> list[str]:
+            return [i["code"] for i in c.check_spec_consistency({"spec.md": spec, "design.md": design})]
+
+        # H1: a body line shaped like the status / confirmer field is content, not metadata
+        body_rule = "\n## 9. 业务规则\n- **状态**：允许退款\n- **确认人 / 日期**：财务 / 2026-01-01\n"
+        spec_a = self._mk_spec() + body_rule
+        spec_b = self._mk_spec() + body_rule.replace("允许退款", "禁止退款")
+        self.assertNotEqual(c.spec_fingerprint(spec_a), c.spec_fingerprint(spec_b))
+        self.assertEqual(c.spec_fingerprint(self._mk_spec()), c.spec_fingerprint(self._mk_spec(status="已实现")))
+        confirmed = spec_mod.confirm_design_text(self._mk_design(), c.spec_fingerprint(spec_a), "用户", "2026-12-15")
+        self.assertEqual(codes(spec_a, confirmed), [])
+        self.assertEqual(codes(spec_b, confirmed), ["design_stale"])
+        body_design = self._mk_design(body="- **状态**：待定\n- **确认人 / 日期**：[待填写：财务]")
+        self.assertTrue(c.has_unfilled(body_design, skip_confirmer=True))
+        self.assertEqual(c.parse_doc_status("# T\n\n## 1. 方案\n- **状态**：已确认\n"), "")
+        rewritten = spec_mod.confirm_design_text(body_design, "0" * 16, "用户", "2026-12-15")
+        self.assertIn("- **状态**：待定", rewritten)
+        self.assertIn("- **确认人 / 日期**：[待填写：财务]", rewritten)
+        self.assertEqual(rewritten.count("基于规格指纹"), 1)
+        # Header without confirmer / fingerprint: they are inserted in the header, body look-alikes stay as they are
+        bare = self._mk_design(body="- **确认人 / 日期**：财务 / 2026-01-01\n- **基于规格指纹**：见附录").replace(
+            "- **确认人 / 日期**：用户 / 2026-12-15\n", "")
+        out = spec_mod.confirm_design_text(bare, "1" * 16, "用户", "2026-12-15")
+        head, body = out.split("\n## 1.", 1)
+        self.assertIn("- **确认人 / 日期**：用户 / 2026-12-15", head)
+        self.assertIn("- **基于规格指纹**：sha256:" + "1" * 16, head)
+        self.assertIn("- **确认人 / 日期**：财务 / 2026-01-01\n- **基于规格指纹**：见附录", body)
+
+        # H2: any level-1/2 heading ends the test section (tab after ##), and wide / reversed ranges are reported
+        tabbed = self._mk_design(rows="| AC-1 | 单元 | t |\n| AC-2 | 单元 | t |\n").replace(
+            "## 7. 风险与回滚\n无。", "##\t7. 风险与回滚\nAC-3 的回滚")
+        self.assertIn("ac_not_covered", codes(self._mk_spec(), tabbed))
+        sub = self._mk_design(rows="| AC-1 | 单元 | t |\n").replace("## 7. 风险", "### 6.1 补充\n| AC-2 | t | t |\n| AC-3 | t | t |\n\n## 7. 风险")
+        self.assertNotIn("ac_not_covered", codes(self._mk_spec(), sub), "a ### subsection stays in the section")
+        wide = codes(self._mk_spec(acs=(1, 202)), self._mk_design(rows="| AC-1～AC-202 | 单元 | t |\n"))
+        self.assertIn("ac_range_invalid", wide)
+        self.assertIn("ac_range_invalid", codes(self._mk_spec(), self._mk_design(rows="| AC-3～AC-1 | 单元 | t |\n")))
+
+        # M2: the file-delivery stub names what the file holds for each mode
+        stub = dispatch_mod._format_external_file_prompt(Path("/w"), Path("/t/f.md"), "design")
+        self.assertIn("【RepoKeel 设计审查｜只读】", stub)
+        self.assertIn("spec.md、design.md", stub)
+        self.assertNotIn("Diff", stub)
+        self.assertIn("Diff 基线", dispatch_mod._format_external_file_prompt(Path("/w"), Path("/t/f.md")))
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "Round1"
+            p.mkdir()
+            init_git(p)
+            (p / "app.py").write_text("print(1)\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+            run_script("bootstrap.py", str(p), "--summary", "r", "--tier", "standard")
+            rc_n, rn = run_script("spec.py", "new", str(p), "Login", "--slug", "login")
+            ref = rn["spec_ref"]
+            folder = p / ref
+            (p / "app.py").write_text("print('DIFF-MARK')\n", encoding="utf-8")
+
+            # H4: an explicit empty --spec never falls back to a code review (with or without --base)
+            for value in ("", "  "):
+                for extra in ((), ("--base", "HEAD")):
+                    rc, res = run_script("dispatch.py", "review", str(p), "--to", "claude", "--spec", value, *extra, "--dry-run")
+                    self.assertNotEqual(rc, 0, res)
+                    self.assertIn("--spec needs a spec folder", res["error"])
+                    self.assertNotIn("prompt", res)
+
+            # M1: work names the markers and every consistency issue in one refusal
+            card = self._write_card(p, "T001", "todo", ref, scope="app.py")
+            rc, res = run_script("dispatch.py", "work", str(p), card.relative_to(p).as_posix(), "--to", "codex", "--dry-run")
+            self.assertNotEqual(rc, 0, res)
+            for needle in ("Spec not ready", "spec_unconfirmed", "design_unconfirmed"):
+                self.assertIn(needle, res["error"])
+
+            spec, design = folder / "spec.md", folder / "design.md"
+            spec.write_text(self._mk_spec(), encoding="utf-8")
+            design.write_text(self._mk_design(), encoding="utf-8")
+
+            # M4: the file mode of design.md survives the rewrite
+            if os.name != "nt":
+                os.chmod(design, 0o600)
+                rc, res = run_script("spec.py", "confirm-design", str(p), ref)
+                self.assertEqual(rc, 0, res)
+                self.assertEqual(stat.S_IMODE(design.stat().st_mode), 0o600)
+                design.write_text(self._mk_design(), encoding="utf-8")
+
+            # M3: a design edited between the read and the replace is not overwritten
+            from unittest import mock
+            real = spec_mod.confirm_design_text
+
+            def edit_meanwhile(*a, **k):
+                design.write_text(self._mk_design(body="并发编辑"), encoding="utf-8")
+                return real(*a, **k)
+
+            ns = argparse.Namespace(repo=str(p), spec_ref=ref, by="用户", dry_run=False)
+            with mock.patch.object(spec_mod, "confirm_design_text", edit_meanwhile):
+                res = spec_mod.cmd_confirm_design(ns)
+            self.assertFalse(res["ok"], res)
+            self.assertEqual([i["code"] for i in res["issues"]], ["design_changed"])
+            self.assertIn("并发编辑", design.read_text(encoding="utf-8"))
+            self.assertFalse([x for x in folder.iterdir() if x.name.endswith(".tmp")])
+
+            # H3: never write through a symlinked design.md or spec folder (other.md must stay untouched)
+            other = p / "other.md"
+            other.write_text(self._mk_design(), encoding="utf-8")
+            design.unlink()
+            try:
+                os.symlink(os.path.relpath(other, folder), design)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+            before = other.read_bytes()
+            rc, res = run_script("spec.py", "confirm-design", str(p), ref)
+            self.assertEqual(rc, 1, res)
+            self.assertIn("design_symlink", [i["code"] for i in res["issues"]])
+            self.assertEqual(other.read_bytes(), before)
+            design.unlink()
+            design.write_text(self._mk_design(), encoding="utf-8")
+            alias = folder.parent / "alias"
+            os.symlink(folder.name, alias)
+            alias_ref = (alias.relative_to(p)).as_posix()
+            before = design.read_bytes()
+            rc, res = run_script("spec.py", "confirm-design", str(p), alias_ref)
+            self.assertEqual(rc, 1, res)
+            self.assertIn("design_symlink", [i["code"] for i in res["issues"]])
+            self.assertEqual(design.read_bytes(), before)
+            rc, res = run_script("spec.py", "confirm-design", str(p), ref)
+            self.assertEqual(rc, 0, res)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -437,25 +437,39 @@ _AC_RANGE_RE = re.compile(r"AC-(\d+)\s*[～~–—]\s*(?:AC-)?(\d+)(?!\d)")
 _AC_REF_RE = re.compile(r"AC-(\d+)(?!\d)")
 _AC_RANGE_MAX = 200
 _TEST_SECTION_RE = re.compile(r"^##\s.*测试(?:策略|计划|方案)")
+# A level-1 or level-2 heading: ends a `## ` section and ends the document header
+SECTION_HEAD_RE = re.compile(r"^#{1,2}\s")
+_SUBSECTION_HEAD_RE = re.compile(r"^##\s")
 
 
 def _doc_lines(text: str) -> list[str]:
     return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
 
+def header_end(lines: list[str]) -> int:
+    """Index of the first `## ` heading: status, confirmer and fingerprint lines count only above it,
+    so a body line such as `- **状态**：允许退款` is ordinary content (part of the fingerprint)."""
+    return next((i for i, l in enumerate(lines) if _SUBSECTION_HEAD_RE.match(l)), len(lines))
+
+
+def header_meta_index(lines: list[str], pattern: re.Pattern) -> int | None:
+    """Index of the first header line matching pattern (None when the header has none)."""
+    return next((i for i in range(header_end(lines)) if pattern.match(lines[i])), None)
+
+
 def parse_doc_status(text: str) -> str:
-    """First word after `- **状态**：` in spec.md / design.md ('' when there is no status line)."""
-    for line in _doc_lines(text):
-        m = STATUS_LINE_RE.match(line)
-        if m:
-            return m.group(1)
-    return ""
+    """First word after `- **状态**：` in the header of spec.md / design.md ('' when there is none)."""
+    lines = _doc_lines(text)
+    i = header_meta_index(lines, STATUS_LINE_RE)
+    return STATUS_LINE_RE.match(lines[i]).group(1) if i is not None else ""
 
 
 def spec_fingerprint(text: str) -> str:
-    """Fingerprint of spec.md that ignores the status and confirmer lines, line endings and trailing
+    """Fingerprint of spec.md that ignores the header status and confirmer lines, line endings and trailing
     whitespace, so 'confirmed -> implemented' or a CRLF checkout never makes a confirmed design stale."""
-    lines = [l.rstrip() for l in _doc_lines(text) if not (STATUS_LINE_RE.match(l) or CONFIRMER_LINE_RE.match(l))]
+    all_lines = _doc_lines(text)
+    skip = {header_meta_index(all_lines, STATUS_LINE_RE), header_meta_index(all_lines, CONFIRMER_LINE_RE)}
+    lines = [l.rstrip() for i, l in enumerate(all_lines) if i not in skip]
     while lines and not lines[0]:
         lines.pop(0)
     while lines and not lines[-1]:
@@ -464,21 +478,21 @@ def spec_fingerprint(text: str) -> str:
 
 
 def design_fingerprint(text: str) -> str:
-    """Spec fingerprint recorded in design.md by confirm-design ('' when absent or malformed)."""
-    for line in _doc_lines(text):
-        m = FINGERPRINT_LINE_RE.match(line)
-        if m:
-            v = _FINGERPRINT_VALUE_RE.match(m.group(1))
-            return v.group(1) if v else ""
-    return ""
+    """Spec fingerprint recorded in the header of design.md by confirm-design ('' when absent or malformed)."""
+    lines = _doc_lines(text)
+    i = header_meta_index(lines, FINGERPRINT_LINE_RE)
+    if i is None:
+        return ""
+    v = _FINGERPRINT_VALUE_RE.match(FINGERPRINT_LINE_RE.match(lines[i]).group(1))
+    return v.group(1) if v else ""
 
 
 def has_unfilled(text: str, skip_confirmer: bool = False) -> bool:
-    """Whether text still holds a fill-in marker; the confirmer line may be skipped (it is filled on confirm)."""
+    """Whether text still holds a fill-in marker; the header confirmer line may be skipped (it is filled on
+    confirm). A confirmer-like line in the body is never skipped."""
     lines = _doc_lines(text)
-    if skip_confirmer:
-        lines = [l for l in lines if not CONFIRMER_LINE_RE.match(l)]
-    return any(UNFILLED_MARK in l for l in lines)
+    skip = header_meta_index(lines, CONFIRMER_LINE_RE) if skip_confirmer else None
+    return any(UNFILLED_MARK in l for i, l in enumerate(lines) if i != skip)
 
 
 def ac_definitions(text: str) -> list[int]:
@@ -491,10 +505,8 @@ def ac_references(text: str) -> set[int]:
 
     def expand(m: re.Match) -> str:
         lo, hi = int(m.group(1)), int(m.group(2))
-        if lo <= hi and hi - lo <= _AC_RANGE_MAX:
-            refs.update(range(lo, hi + 1))
-        else:
-            refs.update((lo, hi))
+        # An invalid range (see ac_bad_ranges) is reported on its own; only its end points count here
+        refs.update(range(lo, hi + 1) if lo <= hi and hi - lo <= _AC_RANGE_MAX else (lo, hi))
         return " "
 
     rest = _AC_RANGE_RE.sub(expand, text)
@@ -502,12 +514,22 @@ def ac_references(text: str) -> set[int]:
     return refs
 
 
+def ac_bad_ranges(text: str) -> list[str]:
+    """AC ranges that are reversed or span more than _AC_RANGE_MAX numbers (never silently narrowed)."""
+    bad = []
+    for m in _AC_RANGE_RE.finditer(text):
+        lo, hi = int(m.group(1)), int(m.group(2))
+        if lo > hi or hi - lo > _AC_RANGE_MAX:
+            bad.append(m.group(0))
+    return bad
+
+
 def test_section(text: str) -> str | None:
     """The `## …测试策略 / 测试计划 / 测试方案…` section of design.md up to the next `## ` heading (None when absent)."""
     lines = _doc_lines(text)
     for i, line in enumerate(lines):
         if _TEST_SECTION_RE.match(line):
-            end = next((j for j in range(i + 1, len(lines)) if lines[j].startswith("## ")), len(lines))
+            end = next((j for j in range(i + 1, len(lines)) if SECTION_HEAD_RE.match(lines[j])), len(lines))
             return "\n".join(lines[i + 1:end])
     return None
 
@@ -541,6 +563,10 @@ def check_spec_consistency(files: dict[str, str]) -> list[dict[str, str]]:
         missing = defined - ac_references(section)
         if missing:
             add("ac_not_covered", f"design.md test strategy does not cover {_fmt_acs(missing)}")
+    bad_ranges = ac_bad_ranges(design)
+    if bad_ranges:
+        add("ac_range_invalid", f"design.md has reversed or over-wide AC ranges (max {_AC_RANGE_MAX}): "
+            + ", ".join(bad_ranges) + "; list the ACs explicitly")
     if defined:
         unknown = ac_references(design) - defined
         if unknown:

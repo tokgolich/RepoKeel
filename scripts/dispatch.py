@@ -531,16 +531,17 @@ def spec_brief(repo: Path, spec_ref: str, for_review: bool) -> str:
     design that fails the mechanical consistency check, block dispatch; a review still runs and is told
     the check result."""
     b = _load_spec_for_brief(repo, spec_ref)
-    if b["unfilled"] and not for_review:
-        raise RuntimeError(
-            f"Spec not ready: {b['unfilled']} under {spec_ref} still contain '[待填写' markers; "
-            "finish and confirm the spec/design before dispatching work"
-        )
     issues = check_spec_consistency(b["files"])
-    if issues and not for_review:
+    if not for_review and (b["unfilled"] or issues):
+        # Report every problem in one refusal: fill-in markers and all consistency issues
+        problems = []
+        if b["unfilled"]:
+            problems.append(f"Spec not ready: {b['unfilled']} still contain '[待填写' markers")
+        if issues:
+            problems.append(f"Spec/design inconsistent: {format_issues(issues)}")
         raise RuntimeError(
-            f"Spec/design inconsistent under {spec_ref}: {format_issues(issues)}. "
-            f"Fix them and run `spec.py confirm-design <repo> {spec_ref}` after the user confirms the design"
+            f"{'; '.join(problems)} (under {spec_ref}). Finish the spec/design and run "
+            f"`spec.py confirm-design <repo> {spec_ref}` after the user confirms the design"
         )
     head = (
         "【关联规格】请逐条对照 spec.md 的验收标准（AC-1、AC-2…）审查，并为每条 AC 给出「满足 / 不满足 / 无法验证」及依据。\n"
@@ -1475,12 +1476,17 @@ def _format_review_prompt(
     )
 
 
-def _format_external_file_prompt(repo: Path, temp_file: Path) -> str:
+def _format_external_file_prompt(repo: Path, temp_file: Path, mode: str = "diff") -> str:
+    if mode == "design":
+        head = "【RepoKeel 设计审查｜只读】严禁修改任何文件、严禁执行 git commit。\n"
+        what = "完整设计审查单（含机械检查结果、spec.md、design.md 与设计审查规范）"
+    else:
+        head = "【RepoKeel 独立只读审查】严禁修改任何代码文件、严禁执行 git commit。\n"
+        what = "完整审查单（含 Diff 基线、关联任务卡与规格（如有）、审查规范与 Diff）"
     return (
-        "【RepoKeel 独立只读审查】严禁修改任何代码文件、严禁执行 git commit。\n"
-        f"工作目录：{repo}\n"
-        "由于待审查完整 Diff 超过命令行参数长度上限，完整审查单（含 Diff 基线、关联任务卡、规格、审查规范与完整 Diff）"
-        f"已写入仓库外的临时文件：\n`{temp_file}`\n\n"
+        head
+        + f"工作目录：{repo}\n"
+        f"由于审查单超过命令行参数长度上限，{what}已写入仓库外的临时文件：\n`{temp_file}`\n\n"
         "请先完整读取该文件，再严格按其中的审查规范与验收标准输出审查结论。\n"
     )
 
@@ -1521,8 +1527,12 @@ def _truncate_diff_for_cmd_agent(raw_diff: str, diff_cmd: list[str]) -> tuple[st
 
 def cmd_review(args: argparse.Namespace) -> dict[str, Any]:
     repo = Path(args.repo).resolve()
-    spec_ref = (getattr(args, "spec", "") or "").strip()
-    mode = "design" if spec_ref else "diff"
+    raw_spec = getattr(args, "spec", None)
+    if raw_spec is not None and not raw_spec.strip():
+        # An empty --spec (e.g. an unset variable) must never fall back to sending a code diff
+        raise ValueError("--spec needs a spec folder; it is empty")
+    spec_ref = (raw_spec or "").strip()
+    mode = "design" if raw_spec is not None else "diff"
     card_note = ""
     card_owner = ""
     if mode == "design":
@@ -1702,14 +1712,17 @@ def cmd_review(args: argparse.Namespace) -> dict[str, Any]:
                 uses_stdin = agent.template_uses_stdin(prepared["agent_cfg"], readonly=True)
 
                 if can_run_commands:
+                    # The reviewer can run `git diff` itself: a long diff is cut, never the rest of the brief
                     diff_txt, truncated, diff_delivery = _truncate_diff_for_cmd_agent(raw_diff, diff_cmd)
-                    prompt_to_send = build_prompt(workdir, diff_txt)
-                elif uses_stdin:
+                    full_prompt = build_prompt(workdir, diff_txt)
+                else:
                     truncated = False
                     diff_delivery = "inline_full"
-                    prompt_to_send = build_prompt(workdir, review_diff)
-                else:
                     full_prompt = build_prompt(workdir, review_diff)
+                if uses_stdin:
+                    prompt_to_send = full_prompt
+                else:
+                    # Embedded spec / design alone can exceed the argv limit, whatever the diff delivery
                     try:
                         test_argv, _ = agent.expand_template(
                             prepared["agent_cfg"],
@@ -1738,14 +1751,11 @@ def cmd_review(args: argparse.Namespace) -> dict[str, Any]:
                         continue
 
                     if not _exceeds_arg_limit(test_argv):
-                        truncated = False
-                        diff_delivery = "inline_full"
                         prompt_to_send = full_prompt
                     elif can_read_external:
                         temp_file = _write_external_review_file(full_prompt, repo)
-                        truncated = False
                         diff_delivery = "file"
-                        prompt_to_send = _format_external_file_prompt(workdir, temp_file)
+                        prompt_to_send = _format_external_file_prompt(workdir, temp_file, mode)
                     else:
                         alts = build_alternatives(
                             repo, prepared["agents"], prepared["state"],
@@ -1756,8 +1766,8 @@ def cmd_review(args: argparse.Namespace) -> dict[str, Any]:
                             repo,
                             "diff_undeliverable",
                             (
-                                f"Review diff exceeds CLI argument limit for '{cand_id}', which cannot run commands "
-                                "and cannot read external files."
+                                f"Review brief exceeds the CLI argument limit for '{cand_id}', which cannot "
+                                "read external files."
                             ),
                             alternatives=alts,
                             probe=prepared.get("probe_summary"),
@@ -1899,7 +1909,7 @@ def main() -> int:
     p_rev.add_argument("--card", default="", help="Optional task card path")
     p_rev.add_argument("--implementer", default="", help="Optional implementer agent id (used when --card has no owner)")
     p_rev.add_argument("--base", default="", help="Optional git base ref for diff (e.g. main)")
-    p_rev.add_argument("--spec", default="",
+    p_rev.add_argument("--spec", default=None,
                        help="Review design.md against spec.md in this spec folder (no diff; not with --card/--base)")
     p_rev.add_argument("--model", default="", help="Optional model override")
     p_rev.add_argument("--timeout", type=int, default=180, help="Timeout in seconds")
