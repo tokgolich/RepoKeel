@@ -6181,5 +6181,101 @@ print(json.dumps(payload, ensure_ascii=False))
             rc, res = run_script("spec.py", "confirm-design", str(p), ref)
             self.assertEqual(rc, 0, res)
 
+
+    def test_98_design_spec_review_round2_fixes(self) -> None:
+        """Codex review round 2 of T009: H1 indented headings end the test section, H2 the temporary design
+        file is owner-only from creation, M1 an over-long design brief really goes through the external file."""
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        import _common as c
+        import spec as spec_mod
+        import dispatch as dispatch_mod
+        from unittest import mock
+
+        # H1: `## ` indented by 1-3 spaces ends the section; 4 spaces (code) and ### do not
+        rows = "| AC-1 / AC-2 | 单元 | t |\n"
+        for indent, covered in (("", False), (" ", False), ("   ", False), ("    ", True)):
+            design = self._mk_design(rows=rows).replace("## 7. 风险与回滚\n无。", f"{indent}## 7. 风险与回滚\nAC-3 回滚")
+            got = [i["code"] for i in c.check_spec_consistency({"spec.md": self._mk_spec(), "design.md": design})]
+            self.assertEqual("ac_not_covered" not in got, covered, repr(indent))
+        sub = self._mk_design(rows=rows).replace("## 7. 风险", "  ### 6.1 补充\n| AC-3 | t | t |\n\n## 7. 风险")
+        self.assertNotIn("ac_not_covered", [i["code"] for i in c.check_spec_consistency({"spec.md": self._mk_spec(), "design.md": sub})])
+        indented_test = self._mk_design().replace("## 6. 测试策略", "  ## 6. 测试策略")
+        self.assertIsNotNone(c.test_section(indented_test))
+        # An indented `##` also ends the header: a status-like line below it is body content
+        self.assertEqual(c.parse_doc_status("# T\n  ## 1. 方案\n- **状态**：已确认\n"), "")
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "Round2"
+            p.mkdir()
+            init_git(p)
+            (p / "app.py").write_text("print(1)\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+            run_script("bootstrap.py", str(p), "--summary", "r", "--tier", "standard")
+            rc_n, rn = run_script("spec.py", "new", str(p), "Login", "--slug", "login")
+            ref = rn["spec_ref"]
+            folder = p / ref
+            (folder / "spec.md").write_text(self._mk_spec(), encoding="utf-8")
+            design = folder / "design.md"
+            design.write_text(self._mk_design(), encoding="utf-8")
+
+            # H2: the temporary file is owner-only before any other mode is applied (umask 022)
+            if os.name != "nt":
+                os.chmod(design, 0o600)
+                seen: list[int] = []
+                real_chmod = os.chmod
+
+                def spy_chmod(path, mode, *a, **k):
+                    seen.append(stat.S_IMODE(os.stat(path).st_mode))
+                    return real_chmod(path, mode, *a, **k)
+
+                old_umask = os.umask(0o022)
+                try:
+                    with mock.patch.object(spec_mod.os, "chmod", spy_chmod):
+                        res = spec_mod.cmd_confirm_design(argparse.Namespace(repo=str(p), spec_ref=ref, by="用户", dry_run=False))
+                finally:
+                    os.umask(old_umask)
+                self.assertTrue(res["ok"], res)
+                self.assertTrue(seen, "the temporary file mode is set explicitly")
+                self.assertEqual(seen[0] & 0o077, 0, oct(seen[0]))
+                self.assertEqual(stat.S_IMODE(design.stat().st_mode), 0o600)
+                # A wider original mode is taken over as well, not narrowed to 0600
+                design.write_text(self._mk_design(), encoding="utf-8")
+                os.chmod(design, 0o640)
+                rc, res = run_script("spec.py", "confirm-design", str(p), ref)
+                self.assertEqual(rc, 0, res)
+                self.assertEqual(stat.S_IMODE(design.stat().st_mode), 0o640)
+
+            # M1: a design brief longer than the argv limit is sent through the external file, also to a
+            # reviewer that can run commands, and the file is removed afterwards
+            design.write_text(self._mk_design(body="设计正文。" * 9000), encoding="utf-8")
+            prepared = {"test_override": "", "agent_id": "fake", "agent_cfg": {}, "binary": "fake", "agents": {},
+                        "state": {}, "probe_record": {"can_run_commands": True, "can_read_files": True,
+                                                      "can_read_external": True}, "probe_summary": None}
+            sent: dict = {}
+
+            def fake_execute(prep, repo, prompt, **kw):
+                sent["prompt"] = prompt
+                path = re.search(r"`([^`]+repokeel-review-[^`]+)`", prompt)
+                sent["file"] = Path(path.group(1)) if path else None
+                sent["file_text"] = sent["file"].read_text(encoding="utf-8") if path else ""
+                sent["delivery"] = kw.get("diff_delivery")
+                return {"ok": True, "returncode": 0, "stdout": "", "stderr": ""}
+
+            args = argparse.Namespace(repo=str(p), to="fake", card="", implementer="", base="", spec=ref, model="",
+                                      timeout=60, dry_run=False, max_copy_mb=None)
+            with mock.patch.object(dispatch_mod, "_prepare_agent", return_value=(prepared, None)), \
+                    mock.patch.object(dispatch_mod.agent, "template_uses_stdin", return_value=False), \
+                    mock.patch.object(dispatch_mod.agent, "expand_template", side_effect=lambda cfg, b, prompt, **k: ([b, prompt], None)), \
+                    mock.patch.object(dispatch_mod, "_execute_prepared", side_effect=fake_execute):
+                res = dispatch_mod.cmd_review(args)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual((res["mode"], res["diff_delivery"], sent["delivery"]), ("design", "file", "file"))
+            self.assertIn("【RepoKeel 设计审查｜只读】", sent["prompt"])
+            self.assertLess(len(sent["prompt"]), 2000)
+            self.assertIn("设计正文。" * 100, sent["file_text"])
+            self.assertIn("请严格按以下设计审查规范输出结论", sent["file_text"])
+            self.assertFalse(sent["file"].exists(), "the external review file is removed after the call")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

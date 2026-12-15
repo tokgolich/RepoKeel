@@ -261,9 +261,12 @@ def cmd_confirm_design(args: argparse.Namespace) -> dict:
         assert_safe_write_path(root, design_path)
         tmp = design_path.with_name(f".{design_path.name}.{uuid.uuid4().hex}.tmp")
         try:
-            with tmp.open("xb") as f:
+            # Owner-only from creation, so private content is never readable by others while it is written;
+            # then take over the original mode (e.g. keep 0600, or 0644 for a shared design)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+            with os.fdopen(fd, "wb") as f:
                 f.write(updated.encode("utf-8"))
-            os.chmod(tmp, stat.S_IMODE(design_path.stat().st_mode))  # keep e.g. 0600 on private designs
+            os.chmod(tmp, stat.S_IMODE(design_path.stat().st_mode))
             if design_path.is_symlink() or design_path.read_bytes() != raw:
                 issues.append({"code": "design_changed", "detail": f"{rel} changed while confirming; run it again"})
             else:

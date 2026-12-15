@@ -436,10 +436,12 @@ _AC_DEF_RE = re.compile(r"^\s*-\s*\*\*AC-(\d+)(?!\d)")
 _AC_RANGE_RE = re.compile(r"AC-(\d+)\s*[～~–—]\s*(?:AC-)?(\d+)(?!\d)")
 _AC_REF_RE = re.compile(r"AC-(\d+)(?!\d)")
 _AC_RANGE_MAX = 200
-_TEST_SECTION_RE = re.compile(r"^##\s.*测试(?:策略|计划|方案)")
-# A level-1 or level-2 heading: ends a `## ` section and ends the document header
-SECTION_HEAD_RE = re.compile(r"^#{1,2}\s")
-_SUBSECTION_HEAD_RE = re.compile(r"^##\s")
+# Markdown ATX headings may be indented by up to three spaces and may be empty (`##`)
+_TEST_SECTION_RE = re.compile(r"^ {0,3}##(?:[ \t].*)?测试(?:策略|计划|方案)")
+# A level-1 or level-2 heading: ends a `## ` section
+SECTION_HEAD_RE = re.compile(r"^ {0,3}#{1,2}(?:[ \t]|$)")
+# A level-2 heading: ends the document header
+_SUBSECTION_HEAD_RE = re.compile(r"^ {0,3}##(?:[ \t]|$)")
 
 
 def _doc_lines(text: str) -> list[str]:
