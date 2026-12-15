@@ -4488,7 +4488,7 @@ print(json.dumps(payload, ensure_ascii=False))
             self.assertEqual(by_id["gemini"]["vendor"], "google")
             self.assertIn("fake-agy", by_id)
             self.assertTrue(by_id["fake-agy"]["installed"])
-            self.assertTrue(by_id["fake-agy"]["binary"].endswith("fake-agy"))
+            self.assertTrue(by_id["fake-agy"]["binary"].endswith("fake-agy" + EXE))
             self.assertEqual(by_id["fake-agy"]["vendor"], "google")
             self.assertTrue(by_id["fake-agy"]["probed"])
             self.assertIn("fake-stdin", by_id)
@@ -4695,12 +4695,18 @@ print(json.dumps(payload, ensure_ascii=False))
             self.assertNotIn("[diff truncated", p_in)
 
             # 3. Regression (fails on v2.6.0): can_run_commands=False + argv under limit -> full inline diff.
+            # The ~30KB brief fits the POSIX limit (100,000 bytes) but not the Windows one (30,000 characters),
+            # so on Windows the complete diff goes through the external file instead; either way nothing is cut.
             rc, r_arg = run_script("dispatch.py", "review", str(repo), "--to", "rev-argv-ext", env_extra=env)
             self.assertEqual(rc, 0, r_arg)
-            self.assertEqual(r_arg["diff_delivery"], "inline_full")
             self.assertFalse(r_arg["truncated"])
-            p_arg = json.loads(r_arg["stdout"])["prompt"]
-            self.assertIn("DIFF_TAIL_MARKER_30K", p_arg)
+            echo_arg = json.loads(r_arg["stdout"])
+            if os.name == "nt":
+                self.assertEqual(r_arg["diff_delivery"], "file")
+                self.assertIn("DIFF_TAIL_MARKER_30K", echo_arg["external_content"])
+            else:
+                self.assertEqual(r_arg["diff_delivery"], "inline_full")
+                self.assertIn("DIFF_TAIL_MARKER_30K", echo_arg["prompt"])
 
             # Stage B: >100KB diff (~115KB), exceeds POSIX CLI arg limit (100,000 bytes).
             body_115k = "".join(f"big-{i:05d}: " + ("b" * 50) + "\n" for i in range(1900)) + "DIFF_TAIL_MARKER_115K\n"
