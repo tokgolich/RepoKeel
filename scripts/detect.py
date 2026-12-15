@@ -22,6 +22,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
+import agent  # noqa: E402
 from _common import ensure_utf8_stdio, parse_agents_header  # noqa: E402
 
 CURRENT_VERSION = "2026-12-13"
@@ -262,6 +263,66 @@ def detect_tech_stack(root: Path, manifests: set[str] | None = None) -> tuple[li
     return stack, list(dict.fromkeys(cmds)), deps
 
 
+def _configured_search_dirs() -> list[Path] | None:
+    """Test-only hook: override common_bin_dirs via REPOKEEL_AGENT_DIRS (os.pathsep-separated)."""
+    raw = os.environ.get("REPOKEEL_AGENT_DIRS")
+    if raw is None:
+        return None
+    return [Path(os.path.expanduser(p)) for p in raw.split(os.pathsep) if p]
+
+
+def _agent_vendor(aid: str, cfg: dict) -> str:
+    try:
+        resolved = agent.resolve_template(cfg)
+        vendor = resolved.get("vendor")
+        if isinstance(vendor, str) and vendor:
+            return vendor
+    except ValueError:
+        vendor = cfg.get("vendor")
+        if isinstance(vendor, str) and vendor:
+            return vendor
+    known = agent.KNOWN_KIND_TEMPLATES.get(aid)
+    if known and isinstance(known.get("vendor"), str):
+        return known["vendor"]
+    return ""
+
+
+def detect_local_agents(search_dirs: list[Path] | None = None) -> tuple[list[dict], str | None]:
+    """Stat-only discovery of locally installed configured agents; never runs CLIs or writes files."""
+    effective_dirs = _configured_search_dirs() if search_dirs is None else search_dirs
+    try:
+        agents_map = agent.load_agents()
+    except Exception as exc:
+        return [], str(exc)
+
+    error: str | None = None
+    try:
+        state = agent.load_state()
+    except Exception as exc:
+        error = str(exc)
+        state = None
+
+    local_agents: list[dict] = []
+    for aid, cfg in agents_map.items():
+        binary = agent.find_binary(cfg, search_dirs=effective_dirs)
+        if not binary:
+            continue
+        probed = False
+        if state is not None:
+            try:
+                probed = agent.get_valid_probe(state, aid, cfg, binary) is not None
+            except ValueError as exc:
+                if error is None:
+                    error = str(exc)
+        local_agents.append({
+            "id": aid,
+            "binary": binary,
+            "vendor": _agent_vendor(aid, cfg),
+            "probed": probed,
+        })
+    return local_agents, error
+
+
 def build_guide(info: dict) -> dict:
     steps: list[str] = []
     if info["is_multi_repo_parent"]:
@@ -465,6 +526,10 @@ def detect_workspace(target: Path, summary: str = "", include_guide: bool = Fals
     }
     if include_guide:
         info["guide"] = build_guide(info)
+        local_agents, local_agents_error = detect_local_agents()
+        info["local_agents"] = local_agents
+        if local_agents_error:
+            info["local_agents_error"] = local_agents_error
     return info
 
 

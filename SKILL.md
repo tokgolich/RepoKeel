@@ -1,7 +1,7 @@
 ---
 name: repokeel
 description: >-
-  让多个 AI 编程助手（Claude Code / Codex / Gemini / Antigravity / Cursor）在同一个仓库里接得上彼此的活、并行不撞车、开源仓不弄脏：一键初始化或升级协作骨架（AGENTS.md 单源软链/降级、三档治理、开源仓零污染 OSS 模式），一键接手/交接（resume/handoff），以及一句话派活/独立审查（原生调用本机 Codex / Claude / Gemini 并在隔离 worktree 里协作）。Use when 用户说「初始化项目规范」「升级协作规范」「接手昨天没干完的活」「帮我写交接」「把这块交给 Codex 做」「让 Claude 审一下改动」「检查仓库规范」或显式调用 /repokeel。仅讨论或评审时严格只读零写入。
+  让多个 AI 编程助手在同一个仓库里接得上彼此的活、并行不撞车、开源仓不弄脏：一键初始化或升级协作骨架（AGENTS.md 单源软链/降级、三档治理、开源仓零污染 OSS 模式），一键接手/交接（resume/handoff），以及一句话派活/独立审查（支持本机任意可非交互运行的 AI CLI，内置 codex / claude / gemini 模板，并可在隔离 worktree 里协作）。Use when 用户说「初始化项目规范」「升级协作规范」「接手昨天没干完的活」「帮我写交接」「把这块交给 Codex 做」「让 Claude 审一下改动」「看看本机有哪些 Agent」「接入新 Agent」「检查仓库规范」或显式调用 /repokeel。仅讨论或评审时严格只读零写入。
 ---
 
 # RepoKeel（v2.6.0）
@@ -18,7 +18,8 @@ description: >-
 | `upgrade` | 升级已有协作规范 | 读 `MIGRATIONS.md` → `bootstrap.py --upgrade` → `validate.py` |
 | `resume` | 接手上次没做完的活（**只读**） | `python3 <skill>/scripts/session.py resume "<dir>" --agent <me>` |
 | `handoff` | 今天先到这，写交接日志 | `python3 <skill>/scripts/session.py handoff "<dir>" --agent <me> --done "..." --next "..."` |
-| `dispatch` | 让 Codex/Claude/Gemini 写/审/看 | `python3 <skill>/scripts/dispatch.py <scan\|ask\|work\|review> ...` |
+| `agent` | 查看、发现、接入或配置本机 Agent | 读 [references/agents.md](./references/agents.md)，按流程调用 `python3 <skill>/scripts/agent.py <find\|save\|probe\|consent\|prefer\|fallback\|status> ...` |
+| `dispatch` | 让本机任意 AI CLI（如 Codex / Claude / Gemini 等）写、审、看（**首次使用须先问用户**） | `python3 <skill>/scripts/dispatch.py <scan\|ask\|work\|review> ...`（流程见 [references/agents.md](./references/agents.md)） |
 | `spec` | 写需求规格/技术设计、记录架构决策（A 档需求先走这步） | `python3 <skill>/scripts/spec.py new "<dir>" "<需求标题>"`；决策用 `spec.py adr "<dir>" "<决策标题>"`（流程见 Profile A 第 8 节） |
 | `release` | 发版、发 vX.Y.Z、打标签发布（合并 / 打标签 / 推送前须用户确认） | 读 [references/release.md](./references/release.md) 按清单执行；提交后先跑 `python3 <skill>/scripts/release.py check "<dir>" <X.Y.Z>`（只读） |
 | `task` | 按技术设计建任务卡（自动编号、查写入边界重叠） | `python3 <skill>/scripts/task.py new "<dir>" "<任务标题>" --scope <路径> --spec <规格目录>` |
@@ -27,6 +28,7 @@ description: >-
 - **反过度询问**：进入 `init` 后直接侦察并落地，禁止反问填表；仅当目录完全为空且用户未说明项目定位时，只问一句 *“这个项目准备做什么？”*。
 - **开源仓（OSS）门禁**：检测到含 `LICENSE` 或公开托管 remote 时，默认走 `--oss-mode exclude`（协作文件与过程文档目录 `docs/internal/` 写 `.git/info/exclude`，**绝不改公开 `README.md`**；调研/方案/设计/原型等过程文档一律落 `docs/internal/`，定稿可公开的才放 `docs/`）；可选 `--oss-mode tracked`（公开协作规范但不改 README）。
 - **只读边界**：`inspect` / `resume` / `ask` / `review` 严禁改写目标仓库文件。
+- **本机 Agent 发现与确认**：`init` / `upgrade` 结束时结合 `detect.py --guide` 的 `local_agents` 与 `agent.py find`，由主 Agent 自行判断候选并用 `--help`/`--version` 核实后一句话告知用户（零写入、不调模型）；任意 Agent 在本项目首次使用前必须先问用户并获同意后再写确认，详细流程见 [references/agents.md](./references/agents.md)。
 
 ## 1. 常用脚本调用速查
 
@@ -47,10 +49,19 @@ python3 <skill>/scripts/release.py check "<dir>" <X.Y.Z>
 # 验收（可选 --strict 供 CI 使用）
 python3 <skill>/scripts/validate.py "<dir>" [--strict]
 
-# 一句话派活 / 独立只读审查 / 咨询其他模型（原生支持 codex / claude / gemini，可在 ~/.config/repokeel/agents.json 扩展）
+# 本机 Agent 发现、模板保存、试跑与按项目确认 / 审查方记忆 / 切换授权（详细流程见 references/agents.md）
+python3 <skill>/scripts/agent.py find --name codex --name claude --name gemini --list-dirs
+python3 <skill>/scripts/agent.py save <id> --readonly-args "<只读参数>" --write-args "<可写参数>" --model-args "<模型参数>" --vendor <厂商> --find <命令名> [--replace]
+python3 <skill>/scripts/agent.py probe <id> [--write] [--force]
+python3 <skill>/scripts/agent.py consent "<dir>" <id> [--revoke]
+python3 <skill>/scripts/agent.py prefer "<dir>" --reviewer <id>
+python3 <skill>/scripts/agent.py fallback "<dir>" --order <a,b> [--revoke]
+python3 <skill>/scripts/agent.py status "<dir>"
+
+# 一句话派活 / 独立只读审查 / 咨询其他模型（支持本机任意可非交互运行的 AI CLI，内置 codex / claude / gemini 模板；首次使用须先问用户确认）
 python3 <skill>/scripts/dispatch.py scan
 python3 <skill>/scripts/dispatch.py work "<dir>" tasks/T001-xxx.md --to codex --worktree
-python3 <skill>/scripts/dispatch.py review "<dir>" --to claude [--card tasks/T001-xxx.md]
+python3 <skill>/scripts/dispatch.py review "<dir>" [--to claude] [--card tasks/T001-xxx.md] [--implementer <id>]
 python3 <skill>/scripts/dispatch.py ask "<dir>" --to gemini --prompt "<问题>"
 ```
 
@@ -58,5 +69,6 @@ python3 <skill>/scripts/dispatch.py ask "<dir>" --to gemini --prompt "<问题>"
 
 - 通用底座 / 三档治理 / OSS 防丢红线：[references/core.md](./references/core.md)
 - 多 Agent 协作与审查协议：[references/collaboration.md](./references/collaboration.md)
+- 本机 Agent 发现、接入与切换流程：[references/agents.md](./references/agents.md)
 - 跨工具软链降级与 Monorepo 判定：[references/compatibility.md](./references/compatibility.md)
 - 行业 Profile（仅按 `detect.py` 命中读取）：[A-engineering](./references/profiles/A-engineering.md) · [B-finance](./references/profiles/B-finance.md) · [C-content](./references/profiles/C-content.md) · [D-ai-automation](./references/profiles/D-ai-automation.md)

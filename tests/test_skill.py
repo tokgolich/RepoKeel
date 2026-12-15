@@ -527,7 +527,11 @@ class TestRepoKeel(unittest.TestCase):
             help_txt = subprocess.check_output([PYTHON, str(py), "--help"], text=True, encoding="utf-8", errors="replace")
             flags = set(re.findall(r"--[a-z][a-z0-9-]+", help_txt))
             # Also collect subcommand --help flags
-            for sub in ("claim", "renew", "status", "release", "resume", "handoff", "scan", "ask", "work", "review", "new", "adr"):
+            for sub in (
+                "claim", "renew", "status", "release", "resume", "handoff",
+                "scan", "ask", "work", "review", "new", "adr",
+                "find", "save", "probe", "consent", "prefer", "fallback",
+            ):
                 r = subprocess.run([PYTHON, str(py), sub, "--help"], capture_output=True, text=True)
                 if r.returncode == 0:
                     flags |= set(re.findall(r"--[a-z][a-z0-9-]+", r.stdout))
@@ -4926,6 +4930,251 @@ print(json.dumps(payload, ensure_ascii=False))
             payload = json.loads(r_new["stdout"])
             self.assertIn("+UNTRACKED_TOKEN_42 = 1", payload["prompt"])
             self.assertIn("+++ b/new_mod.py", payload["prompt"])
+
+    def test_86_detect_guide_local_agents(self) -> None:
+        """AC-2: detect.py --guide reports local_agents via stat-only discovery without creating config dir."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = root / "cfg"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            repo = root / "repo"
+            repo.mkdir()
+            init_git(repo)
+            marker = root / "executed.marker"
+
+            # Put a fake executable named `codex` that would leave a marker if executed.
+            fake_codex = bin_dir / "codex"
+            fake_codex.write_text(
+                f"#!{PYTHON}\nfrom pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n",
+                encoding="utf-8",
+            )
+            fake_codex.chmod(0o755)
+
+            env = {
+                "REPOKEEL_CONFIG_DIR": str(cfg),
+                "REPOKEEL_AGENT_DIRS": str(bin_dir),
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }
+
+            # 1. Without --guide: local_agents is omitted and config dir is never created.
+            rc0, info0 = run_script("detect.py", str(repo), env_extra=env)
+            self.assertEqual(rc0, 0, info0)
+            self.assertNotIn("local_agents", info0)
+            self.assertFalse(cfg.exists())
+
+            # 2. With --guide: lists installed configured agents, runs nothing, creates no config dir.
+            rc1, info1 = run_script("detect.py", str(repo), "--guide", env_extra=env)
+            self.assertEqual(rc1, 0, info1)
+            self.assertFalse(cfg.exists(), "detect.py --guide must not create config dir")
+            self.assertFalse(marker.exists(), "detect.py --guide must never execute discovered binaries")
+            self.assertNotIn("local_agents_error", info1)
+            self.assertIn("local_agents", info1)
+            by_id = {item["id"]: item for item in info1["local_agents"]}
+            self.assertIn("codex", by_id)
+            self.assertEqual(
+                by_id["codex"],
+                {"id": "codex", "binary": str(fake_codex), "vendor": "openai", "probed": False},
+            )
+            for item in info1["local_agents"]:
+                self.assertEqual(set(item.keys()), {"id", "binary", "vendor", "probed"})
+
+            # 3. User-saved template appears with probed=False before probe and probed=True after probe.
+            ctrl = root / "ctrl_acme.json"
+            fake_acme = self._make_fake_dispatch_cli(bin_dir, "acme-cli", ctrl)
+            rc_s, saved = run_script(
+                "agent.py", "save", "acme-cli",
+                "--readonly-args", "--ro -p={prompt}",
+                "--vendor", "acme",
+                "--find", "acme-cli",
+                env_extra=env,
+            )
+            self.assertEqual(rc_s, 0, saved)
+
+            rc2, info2 = run_script("detect.py", str(repo), "--guide", env_extra=env)
+            self.assertEqual(rc2, 0, info2)
+            by_id2 = {item["id"]: item for item in info2["local_agents"]}
+            self.assertEqual(
+                by_id2["acme-cli"],
+                {"id": "acme-cli", "binary": str(fake_acme), "vendor": "acme", "probed": False},
+            )
+
+            rc_p, probed = run_script("agent.py", "probe", "acme-cli", env_extra=env)
+            self.assertEqual(rc_p, 0, probed)
+
+            rc3, info3 = run_script("detect.py", str(repo), "--guide", env_extra=env)
+            self.assertEqual(rc3, 0, info3)
+            by_id3 = {item["id"]: item for item in info3["local_agents"]}
+            self.assertTrue(by_id3["acme-cli"]["probed"])
+
+            # 4. Corrupted agents.json does not fail detect.py --guide; records local_agents_error.
+            agents_path = cfg / "agents.json"
+            orig_agents = agents_path.read_text(encoding="utf-8")
+            agents_path.write_text("{corrupted json", encoding="utf-8")
+            rc4, info4 = run_script("detect.py", str(repo), "--guide", env_extra=env)
+            self.assertEqual(rc4, 0, info4)
+            self.assertEqual(info4["local_agents"], [])
+            self.assertTrue(info4.get("local_agents_error"))
+            agents_path.write_text(orig_agents, encoding="utf-8")
+
+            # 5. Corrupted state.json does not fail detect.py --guide; records local_agents_error and keeps listing.
+            state_path = cfg / "state.json"
+            state_path.write_text("{broken state", encoding="utf-8")
+            rc5, info5 = run_script("detect.py", str(repo), "--guide", env_extra=env)
+            self.assertEqual(rc5, 0, info5)
+            self.assertTrue(info5.get("local_agents_error"))
+            by_id5 = {item["id"]: item for item in info5["local_agents"]}
+            self.assertIn("acme-cli", by_id5)
+            self.assertFalse(by_id5["acme-cli"]["probed"])
+
+    def test_87_session_resume_agents_changed(self) -> None:
+        """AC-3: session.py resume tracks agent/command changes once, skips first-run noise, never writes repo."""
+        from unittest import mock
+        import agent
+        import session
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = root / "cfg"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            repo = root / "repo"
+            repo.mkdir()
+            init_git(repo)
+            (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=str(repo), check=True)
+
+            def repo_snapshot() -> tuple[list[str], str]:
+                files = sorted(
+                    p.relative_to(repo).as_posix()
+                    for p in repo.rglob("*")
+                    if ".git" not in p.parts
+                )
+                status = subprocess.check_output(["git", "status", "--porcelain"], cwd=str(repo), text=True)
+                return files, status
+
+            before_repo = repo_snapshot()
+
+            def make_cmd(directory: Path, name: str) -> Path:
+                p = directory / name
+                p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                p.chmod(0o755)
+                return p
+
+            env = {
+                "REPOKEEL_CONFIG_DIR": str(cfg),
+                "REPOKEEL_AGENT_DIRS": str(bin_dir),
+            }
+
+            # Register two test templates (save only writes agents.json, not state.json).
+            for aid in ("rk-agent-a", "rk-agent-b"):
+                rc_s, res_s = run_script(
+                    "agent.py", "save", aid,
+                    "--readonly-args", "--ro",
+                    "--vendor", "test",
+                    "--find", aid,
+                    env_extra=env,
+                )
+                self.assertEqual(rc_s, 0, res_s)
+
+            # Pre-populate bin_dir with one configured agent and one unconfigured command before first resume.
+            cmd_a = make_cmd(bin_dir, "rk-agent-a")
+            make_cmd(bin_dir, "rk-preexisting-cmd")
+            self.assertFalse((cfg / "state.json").exists())
+
+            # 1. First resume builds baseline snapshot without flooding existing commands as new.
+            rc1, r1 = run_script("session.py", "resume", str(repo), env_extra=env)
+            self.assertEqual(rc1, 0, r1)
+            self.assertTrue(r1["ok"])
+            self.assertEqual(r1["agents_changed"], {"installed": [], "removed": [], "new_commands": [], "unscanned_dirs": []})
+            self.assertNotIn("agents_changed_error", r1)
+            self.assertTrue((cfg / "state.json").is_file())
+            st1 = json.loads((cfg / "state.json").read_text(encoding="utf-8"))
+            self.assertIn("rk-agent-a", st1["seen"]["agents"])
+            self.assertIn("rk-preexisting-cmd", st1["seen"]["commands"])
+
+            # 2. Between resume #1 and #2: install rk-agent-b + rk-new-tool, remove rk-agent-a.
+            make_cmd(bin_dir, "rk-agent-b")
+            make_cmd(bin_dir, "rk-new-tool")
+            cmd_a.unlink()
+
+            rc2, r2 = run_script("session.py", "resume", str(repo), env_extra=env)
+            self.assertEqual(rc2, 0, r2)
+            self.assertEqual(r2["agents_changed"]["installed"], ["rk-agent-b"])
+            self.assertEqual(r2["agents_changed"]["removed"], ["rk-agent-a"])
+            self.assertIn("rk-new-tool", r2["agents_changed"]["new_commands"])
+            self.assertNotIn("rk-preexisting-cmd", r2["agents_changed"]["new_commands"])
+
+            # 3. Third resume with no further changes reports each item only once.
+            rc3, r3 = run_script("session.py", "resume", str(repo), env_extra=env)
+            self.assertEqual(rc3, 0, r3)
+            self.assertEqual(r3["agents_changed"], {"installed": [], "removed": [], "new_commands": [], "unscanned_dirs": []})
+
+            # 4. Pre-existing state.json created by `consent` (empty `seen`) still does not flood on first resume.
+            cfg2 = root / "cfg2"
+            env2 = {"REPOKEEL_CONFIG_DIR": str(cfg2), "REPOKEEL_AGENT_DIRS": str(bin_dir)}
+            rc_c, _ = run_script("agent.py", "consent", str(repo), "codex", env_extra=env2)
+            self.assertEqual(rc_c, 0)
+            rc2_1, r2_1 = run_script("session.py", "resume", str(repo), env_extra=env2)
+            self.assertEqual(rc2_1, 0, r2_1)
+            self.assertEqual(r2_1["agents_changed"], {"installed": [], "removed": [], "new_commands": [], "unscanned_dirs": []})
+            make_cmd(bin_dir, "rk-after-consent")
+            rc2_2, r2_2 = run_script("session.py", "resume", str(repo), env_extra=env2)
+            self.assertEqual(rc2_2, 0, r2_2)
+            self.assertEqual(r2_2["agents_changed"]["new_commands"], ["rk-after-consent"])
+
+            # 5. Completely empty baseline snapshot still detects the very first command added afterwards.
+            cfg3 = root / "cfg3"
+            empty_bin = root / "empty_bin"
+            empty_bin.mkdir()
+            with mock.patch.object(agent, "load_agents", return_value={}):
+                ch0, err0 = session.detect_agents_changed(search_dirs=[empty_bin], cfg_dir=cfg3)
+                self.assertIsNone(err0)
+                self.assertEqual(ch0, {"installed": [], "removed": [], "new_commands": [], "unscanned_dirs": []})
+                make_cmd(empty_bin, "rk-first-cmd")
+                ch1, err1 = session.detect_agents_changed(search_dirs=[empty_bin], cfg_dir=cfg3)
+                self.assertIsNone(err1)
+                self.assertEqual(ch1, {"installed": [], "removed": [], "new_commands": ["rk-first-cmd"], "unscanned_dirs": []})
+
+            # 5b. A directory over the listing cap lists an arbitrary subset, so it is left out of the comparison.
+            cfg4 = root / "cfg4"
+            big_bin = root / "big_bin"
+            big_bin.mkdir()
+            for i in range(agent.MAX_ENTRIES_PER_DIR + 5):
+                make_cmd(big_bin, f"rk-big-{i:04d}")
+            with mock.patch.object(agent, "load_agents", return_value={}):
+                b0, err_b0 = session.detect_agents_changed(search_dirs=[big_bin], cfg_dir=cfg4)
+                self.assertIsNone(err_b0)
+                make_cmd(big_bin, "rk-big-new")
+                b1, err_b1 = session.detect_agents_changed(search_dirs=[big_bin], cfg_dir=cfg4)
+                self.assertIsNone(err_b1)
+                self.assertEqual(b1["new_commands"], [])
+                self.assertEqual(b1["unscanned_dirs"], [str(big_bin)])
+
+            # 6. Project repository was never written by resume.
+            self.assertEqual(repo_snapshot(), before_repo)
+
+            # 7. Corrupted state.json or unwritable config dir does not fail resume; sets agents_changed_error.
+            bad_bytes = b"{broken state"
+            (cfg / "state.json").write_bytes(bad_bytes)
+            rc_bad, r_bad = run_script("session.py", "resume", str(repo), env_extra=env)
+            self.assertEqual(rc_bad, 0, r_bad)
+            self.assertTrue(r_bad["ok"])
+            self.assertTrue(r_bad.get("agents_changed_error"))
+            self.assertEqual(r_bad["agents_changed"], {"installed": [], "removed": [], "new_commands": [], "unscanned_dirs": []})
+            self.assertEqual((cfg / "state.json").read_bytes(), bad_bytes)
+
+            blocker_file = root / "not-a-dir"
+            blocker_file.write_text("file\n", encoding="utf-8")
+            rc_uw, r_uw = run_script(
+                "session.py", "resume", str(repo),
+                env_extra={"REPOKEEL_CONFIG_DIR": str(blocker_file), "REPOKEEL_AGENT_DIRS": str(bin_dir)},
+            )
+            self.assertEqual(rc_uw, 0, r_uw)
+            self.assertTrue(r_uw["ok"])
+            self.assertTrue(r_uw.get("agents_changed_error"))
+            self.assertEqual(r_uw["agents_changed"], {"installed": [], "removed": [], "new_commands": [], "unscanned_dirs": []})
 
 
 if __name__ == "__main__":

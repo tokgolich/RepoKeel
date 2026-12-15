@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Session resume (read-only) & append-only handoff helper for RepoKeel (v2.2.1).
+"""Session resume (repo read-only) & append-only handoff helper for RepoKeel (v2.2.1).
 
-- `resume`: Strictly read-only. Summarizes HANDOFF.md, recent logs, claimed tasks,
-  git status, and active worktrees so any AI agent can pick up seamlessly.
+- `resume`: Strictly read-only on the target repository (only updates the agent-discovery
+  snapshot in the user config directory). Summarizes HANDOFF.md, recent logs, claimed tasks,
+  git status, active worktrees, and local agent changes so any AI agent can pick up seamlessly.
 - `handoff`: Appends a structured session entry to handoff/YYYY-MM-DD-<agent>.md
   with symlink-escape and agent-name validation.
   NEVER modifies HANDOFF.md unless `--as-lead` is explicitly passed (the Lead, or in Lite/Standard
@@ -14,6 +15,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
 import re
 import subprocess
 import sys
@@ -21,6 +23,7 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
+import agent  # noqa: E402
 from _common import assert_safe_write_path, ensure_utf8_stdio, validate_agent_name  # noqa: E402
 
 
@@ -120,6 +123,77 @@ def recent_logs(root: Path, limit: int = 3) -> list[dict]:
     return items
 
 
+def _configured_search_dirs() -> list[Path] | None:
+    """Test-only hook: override common_bin_dirs via REPOKEEL_AGENT_DIRS (os.pathsep-separated)."""
+    raw = os.environ.get("REPOKEEL_AGENT_DIRS")
+    if raw is None:
+        return None
+    return [Path(os.path.expanduser(p)) for p in raw.split(os.pathsep) if p]
+
+
+def detect_agents_changed(
+    search_dirs: list[Path] | None = None,
+    cfg_dir: Path | None = None,
+) -> tuple[dict[str, list[str]], str | None]:
+    """Compare current local agents/commands against state.json `seen` snapshot and refresh it.
+
+    First run (no prior snapshot) records the baseline without reporting existing commands as new.
+    Only writes to the user config directory; never touches the target repository.
+    """
+    empty: dict[str, list[str]] = {"installed": [], "removed": [], "new_commands": [], "unscanned_dirs": []}
+    effective_dirs = _configured_search_dirs() if search_dirs is None else search_dirs
+    try:
+        agents_map = agent.load_agents(cfg_dir)
+        current_agents = sorted(
+            aid for aid, cfg in agents_map.items()
+            if agent.find_binary(cfg, search_dirs=effective_dirs)
+        )
+        found = agent.find_commands(list_dirs=True, search_dirs=effective_dirs)
+        # A directory over the listing cap yields an arbitrary subset each run, so comparing it would report
+        # long-installed commands as new. Leave such directories out of the snapshot and say so.
+        partial_dirs = sorted(str(t.get("dir")) for t in found.get("truncated", []) if t.get("dir"))
+        current_commands = sorted({
+            cmd
+            for d, cmds in found.get("dirs", {}).items()
+            if d not in partial_dirs
+            for cmd in cmds
+        })
+        sfile = agent.state_file(cfg_dir)
+
+        def _compare_and_update(state: dict) -> dict[str, list[str]]:
+            seen = state.get("seen") or {}
+            prev_agents = [x for x in seen.get("agents", []) if isinstance(x, str)]
+            prev_commands = [x for x in seen.get("commands", []) if isinstance(x, str)]
+            is_first_snapshot = (
+                not sfile.exists()
+                or (
+                    not prev_agents
+                    and not prev_commands
+                    and (bool(state.get("probes")) or bool(state.get("projects")))
+                )
+            )
+            state["seen"] = {
+                "agents": current_agents,
+                "commands": current_commands,
+            }
+            if is_first_snapshot:
+                return {"installed": [], "removed": [], "new_commands": []}
+            prev_agent_set = set(prev_agents)
+            curr_agent_set = set(current_agents)
+            prev_cmd_set = set(prev_commands)
+            return {
+                "installed": sorted(curr_agent_set - prev_agent_set),
+                "removed": sorted(prev_agent_set - curr_agent_set),
+                "new_commands": sorted(set(current_commands) - prev_cmd_set),
+            }
+
+        changed = agent.update_state(_compare_and_update, cfg_dir=cfg_dir)
+        changed["unscanned_dirs"] = partial_dirs
+        return changed, None
+    except Exception as exc:
+        return empty, str(exc)
+
+
 def cmd_resume(args: argparse.Namespace) -> dict:
     root = Path(args.repo).resolve()
     if not root.exists():
@@ -149,7 +223,9 @@ def cmd_resume(args: argparse.Namespace) -> dict:
     elif dirty_files:
         next_hint = f"工作区有 {len(dirty_files)} 处未提交改动，先核对 diff 再决定继续还是提交。"
 
-    return {
+    agents_changed, agents_changed_error = detect_agents_changed()
+
+    res = {
         "ok": True,
         "action": "resume",
         "repo": str(root),
@@ -162,8 +238,12 @@ def cmd_resume(args: argparse.Namespace) -> dict:
         "active_tasks": active_tasks,
         "my_tasks": my_tasks,
         "recent_logs": recent_logs(root),
+        "agents_changed": agents_changed,
         "suggested_next": next_hint,
     }
+    if agents_changed_error:
+        res["agents_changed_error"] = agents_changed_error
+    return res
 
 
 def update_handoff_index_as_lead(root: Path, handoff_path: Path, index_line: str) -> bool:
