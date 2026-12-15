@@ -3825,6 +3825,11 @@ elif mode == "mutate_existing":
     Path("probe.txt").write_text("tampered\\n", encoding="utf-8")
 elif mode == "mutate_commit":
     subprocess.run(["git", "commit", "--allow-empty", "-q", "-m", "sneaky"], check=True)
+elif mode == "mutate_mixed":
+    Path("probe.txt").unlink()
+    Path("cmd_probe.txt").write_text("tampered\\n", encoding="utf-8")
+    Path("new_dir").mkdir()
+    Path("new_dir/x.txt").write_text("x\\n", encoding="utf-8")
 
 out = []
 m_nonce = re.search(r"PROBE_OK_[0-9a-f]+", prompt)
@@ -3977,6 +3982,48 @@ print("\\n".join(out))
                     self.assertEqual(rc, 0, pm)
                     self.assertTrue(pm["probe"]["ok"])
                     self.assertFalse(pm["probe"]["readonly_ok"])
+                    expected_changes = {
+                        "mutate_written": [{"path": "written.txt", "change": "added"}],
+                        "mutate_existing": [{"path": "probe.txt", "change": "modified"}],
+                        "mutate_commit": [{"path": "HEAD", "change": "moved"}],
+                    }[mutate_mode]
+                    self.assertEqual(pm["probe"]["mutations"], expected_changes)
+                    self.assertFalse(pm["probe"]["mutations_truncated"])
+
+            # 6b. The probe names every kind of change: removed, modified, added files and new directories.
+            rc, pmix = run_script(
+                "agent.py", "probe", "fake-agent", "--force",
+                env_extra={**base_env, "FAKE_CLI_MODE": "mutate_mixed"},
+            )
+            self.assertEqual(rc, 0, pmix)
+            self.assertFalse(pmix["probe"]["readonly_ok"])
+            self.assertEqual(
+                pmix["probe"]["mutations"],
+                [
+                    {"path": "cmd_probe.txt", "change": "modified"},
+                    {"path": "new_dir", "change": "added_dir"},
+                    {"path": "new_dir/x.txt", "change": "added"},
+                    {"path": "probe.txt", "change": "removed"},
+                ],
+            )
+            # The record is cached, so a later cached read still explains the refusal.
+            rc, pmix_cached = run_script("agent.py", "probe", "fake-agent", env_extra=base_env)
+            self.assertEqual(rc, 0, pmix_cached)
+            self.assertTrue(pmix_cached["cached"])
+            self.assertEqual(pmix_cached["probe"]["mutations"], pmix["probe"]["mutations"])
+
+            # 6c. A clean read-only probe records no changes.
+            rc, pclean = run_script("agent.py", "probe", "fake-agent", "--force", env_extra=base_env)
+            self.assertEqual(rc, 0, pclean)
+            self.assertTrue(pclean["probe"]["readonly_ok"])
+            self.assertEqual(pclean["probe"]["mutations"], [])
+
+            # 6d. Long change lists are capped; the flag says so.
+            many_before = {f"f{i:03d}.txt": "h" for i in range(agent.MAX_PROBE_MUTATIONS + 5)}
+            capped, capped_flag = agent._describe_mutations({}, many_before, [], [], head_changed=True)
+            self.assertEqual(len(capped), agent.MAX_PROBE_MUTATIONS)
+            self.assertTrue(capped_flag)
+            self.assertEqual(capped[0], {"path": "HEAD", "change": "moved"})
 
             # 7. save --replace invalidates cached probe.
             rc, _ = run_script(
@@ -4608,6 +4655,9 @@ print(json.dumps(payload, ensure_ascii=False))
             )
             self.assertEqual(rc, 1, r_ro_bad)
             self.assertEqual(r_ro_bad["failure"]["reason"], "readonly_unverified")
+            # The refusal names what the read-only probe changed, so nobody has to reproduce it by hand.
+            self.assertIn("written.txt (added)", r_ro_bad["failure"]["detail"])
+            self.assertEqual(r_ro_bad["probe"]["mutations"], [{"path": "written.txt", "change": "added"}])
             self.assertEqual(json.loads(ctrl_ro_bad.read_text(encoding="utf-8"))["run_calls"], 0)
 
             rc, r_wo_bad = run_script(

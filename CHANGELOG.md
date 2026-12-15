@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `agent.py probe` records what a read-only probe changed in its temporary repository (`mutations`: path and `added` / `modified` / `removed` / `added_dir` / `removed_dir`, or `HEAD` `moved` for a new commit; at most 20, with `mutations_truncated`). The record is cached with the probe, and when `dispatch.py` refuses a reviewer for `readonly_unverified`, `failure.detail` names those changes and the result carries the probe summary.
+
 ## v2.7.0 (2026-12-15)
 
 - **Any local AI CLI can be dispatched, with no adapter code**:

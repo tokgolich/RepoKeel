@@ -67,6 +67,7 @@
    ```
    - 试跑在系统临时目录的一次性 Git 仓库中运行，**不接触用户仓库**，核实连通性、`readonly_ok`（未改写文件）、`can_read_files`、`can_run_commands`、`can_read_external` 以及 `--write` 下的 `write_ok`。
    - 试跑结果按可执行文件的路径、大小、修改时间及模板哈希缓存；CLI 升级、重装或模板变更后自动作废并重测。
+   - 只读试跑的结果里，`mutations` 列出它在临时仓库里改动了什么（`added` / `modified` / `removed` / `added_dir` / `removed_dir`，提交了新记录时为 `HEAD`（`moved`），最多 20 项，超出时 `mutations_truncated` 为 true）；`dispatch.py` 因只读试跑失败而拒绝时，`failure.detail` 也会写出这些改动。用它判断是模板参数不对，还是这个 CLI 本身拦不住写入。
    - 若试跑未通过（如调不通、只读模板误改了文件、或可写未落盘），重新核对 `--help` 调整参数并带 `--replace` 保存后重试；仍无法确认只读或可写能力的，如实告知用户，**不得**将未通过 `readonly_ok` 的模板用于 `ask` / `review`。
 
 ### 实测示例：Antigravity CLI（`agy`，2026-12-15 实测）

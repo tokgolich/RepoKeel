@@ -102,6 +102,9 @@ def _probe_summary(probe_res: dict[str, Any]) -> dict[str, Any]:
         "can_run_commands": rec.get("can_run_commands"),
         "can_read_external": rec.get("can_read_external"),
     }
+    if "mutations" in rec:
+        summary["mutations"] = rec.get("mutations") or []
+        summary["mutations_truncated"] = bool(rec.get("mutations_truncated"))
     if probe_res.get("reason"):
         summary["reason"] = probe_res["reason"]
     if probe_res.get("error"):
@@ -549,11 +552,15 @@ def _prepare_agent(
     # 4. Capability gate
     if readonly and not probe_rec.get("readonly_ok"):
         alts = build_alternatives(repo_for_project, agents, state, exclude=excl, implementer=implementer, readonly=readonly)
+        changed = agent.format_mutations(probe_rec.get("mutations") or [], bool(probe_rec.get("mutations_truncated")))
+        changed_note = f" The read-only probe changed: {changed}." if changed else ""
+        if probe_sum is None:
+            probe_sum = _probe_summary({"ok": probe_rec.get("ok"), "cached": True, "probe": probe_rec})
         return None, _failure_result(
             agent_id,
             cwd,
             "readonly_unverified",
-            f"Agent '{agent_id}' failed read-only verification (probe readonly_ok=False); refusing read-only invocation.",
+            f"Agent '{agent_id}' failed read-only verification (probe readonly_ok=False); refusing read-only invocation.{changed_note}",
             alternatives=alts,
             probe=probe_sum,
         )

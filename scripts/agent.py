@@ -39,6 +39,7 @@ STATE_VERSION = 1
 LOCK_TIMEOUT_SECONDS = 5.0
 PROBE_TIMEOUT_SECONDS = 120
 MAX_ENTRIES_PER_DIR = 500
+MAX_PROBE_MUTATIONS = 20
 WINDOWS_REJECTED_EXTS = frozenset({".cmd", ".bat"})
 SKIP_HASH_DIRS = {".git", "node_modules", "target", "__pycache__", ".venv", "venv", ".worktrees"}
 
@@ -730,6 +731,43 @@ def _snapshot_tree(repo: Path) -> tuple[dict[str, str], list[str]]:
     return hashes, sorted(dirs)
 
 
+def _describe_mutations(
+    before_hashes: dict[str, str],
+    after_hashes: dict[str, str],
+    before_dirs: list[str],
+    after_dirs: list[str],
+    *,
+    head_changed: bool,
+    limit: int = MAX_PROBE_MUTATIONS,
+) -> tuple[list[dict[str, str]], bool]:
+    """List what a read-only probe changed, so a refusal can say which files it touched.
+
+    Returns (changes, truncated): HEAD first, then paths in sorted order, capped at `limit`.
+    """
+    changes: list[dict[str, str]] = []
+    if head_changed:
+        changes.append({"path": "HEAD", "change": "moved"})
+    entries: list[tuple[str, str]] = []
+    for path in set(before_hashes) | set(after_hashes):
+        if path not in before_hashes:
+            entries.append((path, "added"))
+        elif path not in after_hashes:
+            entries.append((path, "removed"))
+        elif before_hashes[path] != after_hashes[path]:
+            entries.append((path, "modified"))
+    before_dir_set, after_dir_set = set(before_dirs), set(after_dirs)
+    entries.extend((d, "added_dir") for d in after_dir_set - before_dir_set)
+    entries.extend((d, "removed_dir") for d in before_dir_set - after_dir_set)
+    changes.extend({"path": path, "change": kind} for path, kind in sorted(entries))
+    return changes[:limit], len(changes) > limit
+
+
+def format_mutations(changes: list[dict[str, Any]], truncated: bool = False) -> str:
+    """Render probe changes as `path (change)` for one-line messages."""
+    text = ", ".join(f"{c.get('path')} ({c.get('change')})" for c in changes if isinstance(c, dict))
+    return f"{text}, ..." if truncated and text else text
+
+
 def _rmtree_force(path: Path) -> None:
     def _handle_readonly(func: Callable[..., Any], target: str, _exc: Any) -> None:
         try:
@@ -932,12 +970,10 @@ def probe_agent(
                 errors="replace",
             )
             head_changed = head_proc.returncode != 0 or head_proc.stdout.strip() != commit_sha
-            mutated = (
-                before_hashes != after_hashes
-                or before_dirs != after_dirs
-                or (repo / "written.txt").exists()
-                or head_changed
+            mutations, mutations_truncated = _describe_mutations(
+                before_hashes, after_hashes, before_dirs, after_dirs, head_changed=head_changed
             )
+            mutated = bool(mutations) or (repo / "written.txt").exists()
             proc_ok = rc == 0 and not run_err
             if not proc_ok:
                 ok = False
@@ -964,6 +1000,8 @@ def probe_agent(
                 "can_read_files": bool(ok and token_a in stdout),
                 "can_run_commands": bool(ok and expected_cmd_hash and expected_cmd_hash in stdout),
                 "can_read_external": bool(ok and token_b in stdout),
+                "mutations": mutations,
+                "mutations_truncated": mutations_truncated,
                 "at": _now_iso(),
             }
 
