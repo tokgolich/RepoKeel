@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v2.9.0 (2026-12-15)
 
 - **Added: design/spec consistency checks**, so a design that drifts from its spec is caught before work is dispatched (found in the v2.4.1 trial, where the conflict only surfaced after the worker started).
   - **`spec.py check <repo> <spec_ref>`** (read-only) reports: an AC of `spec.md` missing from the design's test strategy (`ac_not_covered`), a design reference to an AC the spec does not define (`ac_unknown`), duplicate or missing AC definitions, a reversed or over-wide AC range such as `AC-1～AC-500` (`ac_range_invalid`, never narrowed silently), a design confirmed while the spec is a draft (`status_order`), an unconfirmed spec or design, and a design that is confirmed without a spec fingerprint (`fingerprint_missing`) or whose spec changed afterwards (`design_stale`). Exit code 1 when anything is reported.
