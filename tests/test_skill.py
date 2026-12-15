@@ -4012,11 +4012,13 @@ print("\\n".join(out))
             self.assertTrue(pmix_cached["cached"])
             self.assertEqual(pmix_cached["probe"]["mutations"], pmix["probe"]["mutations"])
 
-            # 6c. A clean read-only probe records no changes.
+            # 6c. A clean read-only probe records no changes of its own, but the template stays untrusted:
+            # earlier probes wrote files (design 1.2); section 7 changes the read-only args to re-evaluate.
             rc, pclean = run_script("agent.py", "probe", "fake-agent", "--force", env_extra=base_env)
             self.assertEqual(rc, 0, pclean)
-            self.assertTrue(pclean["probe"]["readonly_ok"])
             self.assertEqual(pclean["probe"]["mutations"], [])
+            self.assertFalse(pclean["probe"]["readonly_ok"])
+            self.assertEqual(pclean["readonly_tainted"]["source"], "probe")
 
             # 6d. Long change lists are capped; the flag says so.
             many_before = {f"f{i:03d}.txt": "h" for i in range(agent.MAX_PROBE_MUTATIONS + 5)}
@@ -5422,6 +5424,126 @@ print(json.dumps(payload, ensure_ascii=False))
             self.assertIn("## agent/x/T001", seen["status"])
             self.assertEqual(git_out(repo, "worktree", "list", "--porcelain"), wt_list)
             self.assertEqual(git_out(wt, "status", "--porcelain=v1", "-b"), wt_status)
+
+    def test_89_readonly_taint_is_remembered(self) -> None:
+        """AC-4/5/6/7: a template seen writing once stays untrusted for read-only calls until its read-only args change."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = root / "cfg"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            repo = root / "repo"
+            repo.mkdir()
+            init_git(repo)
+            (repo / "app.py").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=str(repo), check=True)
+            env = {
+                "REPOKEEL_CONFIG_DIR": str(cfg),
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }
+
+            def ctrl_set(path: Path, **kw: object) -> None:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                data.update(kw)
+                path.write_text(json.dumps(data), encoding="utf-8")
+
+            def save(aid: str, ro: str, rw: str = "--rw -p={prompt}") -> None:
+                rc, res = run_script("agent.py", "save", aid, "--replace", "--readonly-args", ro,
+                                     "--write-args", rw, "--vendor", "test", "--find", aid, env_extra=env)
+                self.assertEqual(rc, 0, res)
+
+            ctrl = root / "flaky.json"
+            self._make_fake_dispatch_cli(bin_dir, "flaky", ctrl, {"readonly_mutate": True})
+            save("flaky", "--ro -p={prompt}")
+
+            # AC-4: a probe that writes records the taint ...
+            rc, p1 = run_script("agent.py", "probe", "flaky", env_extra=env)
+            self.assertEqual(rc, 0, p1)
+            self.assertFalse(p1["probe"]["readonly_ok"])
+            self.assertEqual(p1["readonly_tainted"]["source"], "probe")
+            # ... and a later clean probe does not clear it.
+            ctrl_set(ctrl, readonly_mutate=False)
+            rc, p2 = run_script("agent.py", "probe", "flaky", "--force", env_extra=env)
+            self.assertEqual(rc, 0, p2)
+            self.assertTrue(p2["probe"]["ok"])
+            self.assertEqual(p2["probe"]["mutations"], [], "this probe itself wrote nothing")
+            self.assertFalse(p2["probe"]["readonly_ok"])
+            self.assertEqual(p2["readonly_tainted"]["source"], "probe")
+            self.assertEqual(p2["readonly_tainted"]["mutations"], [{"path": "written.txt", "change": "added"}])
+
+            # dispatch refuses it and says why; the agent is never run for real.
+            rc, r1 = run_script("dispatch.py", "ask", str(repo), "--to", "flaky", "--prompt", "hi", env_extra=env)
+            self.assertEqual(rc, 1, r1)
+            self.assertEqual(r1["failure"]["reason"], "readonly_unverified")
+            self.assertIn("written.txt (added)", r1["failure"]["detail"])
+            self.assertIn("probe", r1["failure"]["detail"])
+            self.assertEqual(json.loads(ctrl.read_text(encoding="utf-8"))["run_calls"], 0)
+            self.assertNotIn("flaky", [a["id"] for a in r1["alternatives"]])
+
+            rc, st = run_script("agent.py", "status", str(repo), env_extra=env)
+            self.assertEqual(rc, 0, st)
+            row = next(a for a in st["agents"] if a["id"] == "flaky")
+            self.assertEqual(row["readonly_tainted"]["source"], "probe")
+
+            # AC-6: changing only write args or metadata keeps the record; changing read-only args clears it.
+            save("flaky", "--ro -p={prompt}", rw="--rw2 -p={prompt}")
+            rc, p3 = run_script("agent.py", "probe", "flaky", env_extra=env)
+            self.assertFalse(p3["probe"]["readonly_ok"])
+            self.assertIn("readonly_tainted", p3)
+            save("flaky", "--ro2 -p={prompt}")
+            rc, p4 = run_script("agent.py", "probe", "flaky", env_extra=env)
+            self.assertEqual(rc, 0, p4)
+            self.assertTrue(p4["probe"]["readonly_ok"])
+            self.assertNotIn("readonly_tainted", p4)
+
+            # AC-5: a real read-only call that writes (in its copy) taints the template as well.
+            ctrl_set(ctrl, work_write={"path": "sneaky.txt", "content": "x\n"})
+            rc, r2 = run_script("dispatch.py", "ask", str(repo), "--to", "flaky", "--prompt", "hi", env_extra=env)
+            self.assertEqual(rc, 1, r2)
+            self.assertEqual(r2["failure"]["reason"], "readonly_violation")
+            self.assertFalse((repo / "sneaky.txt").exists())
+            ctrl_set(ctrl, work_write=None)
+            rc, r3 = run_script("dispatch.py", "review", str(repo), "--to", "flaky", env_extra=env)
+            self.assertEqual(rc, 1, r3)
+            self.assertEqual(r3["failure"]["reason"], "readonly_unverified")
+            self.assertIn("sneaky.txt (added)", r3["failure"]["detail"])
+            self.assertIn("run", r3["failure"]["detail"])
+            rc, p5 = run_script("agent.py", "probe", "flaky", "--force", env_extra=env)
+            self.assertFalse(p5["probe"]["readonly_ok"])
+            self.assertEqual(p5["readonly_tainted"]["source"], "run")
+
+            # The record survives unrelated state writes (consent) and a CLI upgrade that drops the probe cache.
+            rc, _ = run_script("agent.py", "consent", str(repo), "flaky", env_extra=env)
+            self.assertEqual(rc, 0)
+            with open(bin_dir / ("flaky" + EXE), "ab") as fh:
+                fh.write(b"\n" if os.name != "nt" else b"")
+            os.utime(bin_dir / ("flaky" + EXE), ns=(1, 1))
+            # With the probe cache gone, the taint alone still keeps it off read-only candidate lists.
+            from unittest import mock
+            import agent as agent_mod
+            import dispatch as disp
+            with mock.patch.dict(os.environ, env):
+                agents_now = agent_mod.load_agents()
+                state_now = agent_mod.load_state()
+                flaky_bin = agent_mod.find_binary(agents_now["flaky"])
+                self.assertIsNone(agent_mod.get_valid_probe(state_now, "flaky", agents_now["flaky"], flaky_bin))
+                alt_ids = [a["id"] for a in disp.build_alternatives(repo, agents_now, state_now, readonly=True)]
+            self.assertNotIn("flaky", alt_ids)
+            rc, p6 = run_script("agent.py", "probe", "flaky", env_extra=env)
+            self.assertEqual(rc, 0, p6)
+            self.assertFalse(p6["cached"])
+            self.assertFalse(p6["probe"]["readonly_ok"])
+            self.assertIn("readonly_tainted", p6)
+
+            # AC-7: an agent that never wrote is unaffected.
+            ctrl_ok = root / "clean.json"
+            self._make_fake_dispatch_cli(bin_dir, "clean", ctrl_ok)
+            save("clean", "--ro -p={prompt}")
+            rc, r4 = run_script("dispatch.py", "ask", str(repo), "--to", "clean", "--prompt", "hi", env_extra=env)
+            self.assertEqual(rc, 0, r4)
+            rc, st2 = run_script("agent.py", "status", str(repo), env_extra=env)
+            self.assertIsNone(next(a for a in st2["agents"] if a["id"] == "clean")["readonly_tainted"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

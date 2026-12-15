@@ -152,6 +152,8 @@ def build_alternatives(
         if not readonly and resolved.get("readonly_args") is not None and resolved.get("write_args") is None:
             continue
         probe = agent.get_valid_probe(state, aid, cfg, binary)
+        if readonly and agent.get_readonly_taint(state, aid, cfg):
+            continue
         if probe is not None:
             if readonly and probe.get("readonly_ok") is False:
                 continue
@@ -410,6 +412,26 @@ def _copy_state(copy_dir: Path, is_git: bool) -> dict[str, str]:
         head_txt = head_file.read_text(encoding="utf-8", errors="replace") if head_file.is_file() else ""
         state[COPY_HEAD_MARK] = head_txt + "|" + (_git_text(copy_dir, "rev-parse", "--verify", "-q", "HEAD") or "")
     return state
+
+
+def _describe_copy_changes(before: dict[str, str], after: dict[str, str]) -> list[dict[str, str]]:
+    """Name each change in the copy the way probe mutations are named."""
+    changes: list[dict[str, str]] = []
+    for key in sorted(set(before) | set(after)):
+        if before.get(key) == after.get(key):
+            continue
+        if key == COPY_HEAD_MARK:
+            kind = "moved"
+        elif key == COPY_INDEX_MARK:
+            kind = "modified"
+        elif key not in before:
+            kind = "added"
+        elif key not in after:
+            kind = "removed"
+        else:
+            kind = "modified"
+        changes.append({"path": key, "change": kind})
+    return changes
 
 
 def snapshot_tree_hashes(repo: Path, max_files: int = 2000, skip_dirs: set[str] | None = None) -> dict[str, str]:
@@ -746,8 +768,18 @@ def _prepare_agent(
     # 4. Capability gate
     if readonly and not probe_rec.get("readonly_ok"):
         alts = build_alternatives(repo_for_project, agents, state, exclude=excl, implementer=implementer, readonly=readonly)
-        changed = agent.format_mutations(probe_rec.get("mutations") or [], bool(probe_rec.get("mutations_truncated")))
-        changed_note = f" The read-only probe changed: {changed}." if changed else ""
+        taint = probe_rec.get("readonly_tainted") or {}
+        if taint:
+            changed = agent.format_mutations(taint.get("mutations") or [], bool(taint.get("mutations_truncated")))
+            where = "read-only probe" if taint.get("source") == "probe" else "real read-only call (in its copy)"
+            changed_note = (
+                f" Its read-only template changed files during a {where} ({taint.get('source')}) at {taint.get('at')}"
+                f"{': ' + changed if changed else ''}. Later clean probes do not clear this; change the read-only "
+                "args with `agent.py save --replace` to re-evaluate."
+            )
+        else:
+            changed = agent.format_mutations(probe_rec.get("mutations") or [], bool(probe_rec.get("mutations_truncated")))
+            changed_note = f" The read-only probe changed: {changed}." if changed else ""
         if probe_sum is None:
             probe_sum = _probe_summary({"ok": probe_rec.get("ok"), "cached": True, "probe": probe_rec})
         return None, _failure_result(
@@ -892,6 +924,11 @@ def _execute_prepared(
     stdout_text = proc.stdout.strip()
 
     if mutated_files:
+        if not prepared["test_override"] and prepared.get("agent_cfg"):
+            agent.record_readonly_taint(
+                agent_id, prepared["agent_cfg"], "run", _describe_copy_changes(before_hashes, after_hashes),
+            )
+            prepared["state"] = agent.load_state()
         alts = build_alternatives(
             repo_for_project, prepared["agents"], prepared["state"],
             exclude=excl, implementer=implementer, readonly=readonly,

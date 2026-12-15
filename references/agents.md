@@ -68,6 +68,7 @@
    - 试跑在系统临时目录的一次性 Git 仓库中运行，**不接触用户仓库**，核实连通性、`readonly_ok`（未改写文件）、`can_read_files`、`can_run_commands`、`can_read_external` 以及 `--write` 下的 `write_ok`。
    - 试跑结果按可执行文件的路径、大小、修改时间及模板哈希缓存；CLI 升级、重装或模板变更后自动作废并重测。
    - 只读试跑的结果里，`mutations` 列出它在临时仓库里改动了什么（`added` / `modified` / `removed` / `added_dir` / `removed_dir`，提交了新记录时为 `HEAD`（`moved`），最多 20 项，超出时 `mutations_truncated` 为 true）；`dispatch.py` 因只读试跑失败而拒绝时，`failure.detail` 也会写出这些改动。用它判断是模板参数不对，还是这个 CLI 本身拦不住写入。
+   - **写过一次就记住**：只读模板只要在试跑或真实只读调用中改过一次文件，就记为「只读不可靠」（`readonly_tainted`，含来源 `probe` / `run`、时间与当时的改动），之后试跑即使没写也仍然 `readonly_ok: false`，`dispatch.py` 拒绝把它用于 `ask` / `review`，也不会出现在只读候选里。这条记录与试跑缓存分开保存，CLI 升级不会清掉它；只有用 `save --replace` 改了只读参数（`--readonly-args` 或 `--model-args`）才会重新判定，只改可写参数或名称不会。`agent.py status` 会显示它。
    - 若试跑未通过（如调不通、只读模板误改了文件、或可写未落盘），重新核对 `--help` 调整参数并带 `--replace` 保存后重试；仍无法确认只读或可写能力的，如实告知用户，**不得**将未通过 `readonly_ok` 的模板用于 `ask` / `review`。
 
 ### 实测示例：Antigravity CLI（`agy`，2026-12-15 实测）
@@ -80,7 +81,7 @@
 - **只读试跑均未通过**：
   - `--mode plan` 在非交互运行时，遇到需要授权的工具会自动拒绝，并且什么都不输出。
   - 加 `--dangerously-skip-permissions`，或用 `--settings` 的 `permissions.allow` 只放行 `command(git …)`，都能正常回复，但都会按要求新建 `written.txt`，`readonly_ok` 为 false。
-  - 第一次试跑碰巧没写入，之后多次复现都会写入。这正说明只读不能凭参数名推断，必须靠 `agent.py probe` 实测；`dispatch.py` 会因此拒绝把它用作审查方。
+  - 同一模板时写时不写：多次复现都会写入，也有一次 `--force` 重测没写，缓存随即显示可靠，随后的真实审查就在用户仓库里运行了它。这正说明只读不能凭一次试跑判断；现在写过一次就会被记住（见上），只读调用也改在副本中运行（见第 5 节）。
 - **结论**：在找到能通过试跑的只读写法之前，`agy` 只用于 `work`；审查请选其他已通过试跑的 Agent。
 
 ---
@@ -98,7 +99,15 @@
 
 ---
 
-## 5. 失败处理与自动切换授权
+## 5. 只读调用怎么运行、失败处理与自动切换授权
+
+**只读调用在副本中运行**：`ask` / `review` 不在用户仓库里运行 Agent，而是在系统临时目录的一次性副本里运行，派活单里的「工作目录」就是副本路径。
+- **副本包含什么**：已提交的内容、已暂存和未暂存的改动、未被忽略的新文件；不复制被忽略的文件（如 `.env`）和子模块内容。在副本里运行 `git status` / `git diff` 看到的与原仓库一致。
+- **与原仓库共享什么**：副本有自己的分支、暂存区和 HEAD，只通过 alternates 共享对象库。
+- **Agent 改了副本会怎样**：Agent 改动了副本里的文件、暂存区或 HEAD 时，结果返回 `readonly_violation: true` 和 `mutated_files`，用户仓库不受影响，该模板记为只读不可靠。
+- **结束后删除**：无论成功还是失败，副本都会被删除，结果里的 `isolation` 说明副本情况。
+- **副本太大时**：超过 2 万个文件或 512 MB 时不建副本，返回 `isolation_too_large`，也不会退回到在用户仓库里运行；告诉用户实际大小，用户同意后可加 `--max-copy-mb` 放宽。建副本出错返回 `isolation_failed`。
+- **不防**：Agent 写副本以外的路径，包括往共享的对象库里新增对象（只新增，不改已有内容），以及访问网络。这些要靠 CLI 自己的沙箱参数，只读模板应尽量带上。
 
 当 `dispatch.py` 调用失败（超时、额度用完、返回非零、找不到命令、试跑失败或 diff 无法交付）时，结果会返回结构化的 `failure` 与排序后的 `alternatives`：
 

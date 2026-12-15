@@ -93,6 +93,7 @@ def _default_state() -> dict[str, Any]:
         "probes": {},
         "seen": {"agents": [], "commands": []},
         "projects": {},
+        "readonly_tainted": {},
     }
 
 
@@ -219,11 +220,17 @@ def _validate_state_schema(raw: Any, path: Path) -> dict[str, Any]:
             raise StateFileError(f"State file has corrupted 'fallback' for {pkey} in {path}; fix or delete it manually")
         if "reviewer" in pval and pval["reviewer"] is not None and not isinstance(pval["reviewer"], str):
             raise StateFileError(f"State file has corrupted 'reviewer' for {pkey} in {path}; fix or delete it manually")
+    tainted = raw.get("readonly_tainted", {})
+    if not isinstance(tainted, dict) or any(
+        not isinstance(k, str) or not isinstance(v, dict) for k, v in tainted.items()
+    ):
+        raise StateFileError(f"State file has corrupted 'readonly_tainted' section in {path}; fix or delete it manually")
     return {
         "version": version,
         "probes": probes,
         "seen": {"agents": list(seen_agents), "commands": list(seen_cmds)},
         "projects": projects,
+        "readonly_tainted": tainted,
     }
 
 
@@ -390,6 +397,17 @@ def template_hash(agent_cfg: dict[str, Any]) -> str:
     else:
         payload["kind"] = resolved.get("kind", "generic")
         payload["args"] = resolved.get("args", [])
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def readonly_template_hash(agent_cfg: dict[str, Any]) -> str:
+    """Hash only what decides read-only behavior: read-only and model args (legacy entries: kind + args)."""
+    resolved = resolve_template(agent_cfg)
+    if resolved.get("readonly_args") is not None:
+        payload: dict[str, Any] = {"readonly_args": resolved["readonly_args"], "model_args": resolved.get("model_args")}
+    else:
+        payload = {"kind": resolved.get("kind", "generic"), "args": resolved.get("args", [])}
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -855,17 +873,71 @@ def is_probe_valid(record: dict[str, Any] | None, agent_cfg: dict[str, Any], bin
     )
 
 
+def get_readonly_taint(state: dict[str, Any], agent_id: str, agent_cfg: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the read-only taint record if it applies to the agent's current read-only args (design 1.2)."""
+    rec = (state.get("readonly_tainted") or {}).get(agent_id)
+    if not isinstance(rec, dict):
+        return None
+    try:
+        current = readonly_template_hash(agent_cfg)
+    except ValueError:
+        return None
+    return dict(rec) if rec.get("readonly_hash") == current else None
+
+
+def record_readonly_taint(
+    agent_id: str,
+    agent_cfg: dict[str, Any],
+    source: str,
+    mutations: list[dict[str, Any]],
+    truncated: bool = False,
+    *,
+    cfg_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Remember that this read-only template wrote files once (source: probe | run). Keeps the first time seen."""
+    rhash = readonly_template_hash(agent_cfg)
+    now = _now_iso()
+
+    def _store(st: dict[str, Any]) -> dict[str, Any]:
+        bucket = st.setdefault("readonly_tainted", {})
+        old = bucket.get(agent_id)
+        first_at = old.get("first_at") if isinstance(old, dict) and old.get("readonly_hash") == rhash else None
+        rec = {
+            "readonly_hash": rhash,
+            "first_at": first_at or now,
+            "at": now,
+            "source": source,
+            "mutations": list(mutations)[:MAX_PROBE_MUTATIONS],
+            "mutations_truncated": bool(truncated or len(mutations) > MAX_PROBE_MUTATIONS),
+        }
+        bucket[agent_id] = rec
+        return rec
+
+    return update_state(_store, cfg_dir=cfg_dir)
+
+
+def apply_readonly_taint(record: dict[str, Any], taint: dict[str, Any] | None) -> dict[str, Any]:
+    """A tainted template is never read-only trusted, whatever the latest probe said."""
+    out = dict(record)
+    if taint:
+        out["readonly_ok"] = False
+        out["readonly_tainted"] = taint
+    return out
+
+
 def get_valid_probe(
     state: dict[str, Any],
     agent_id: str,
     agent_cfg: dict[str, Any],
     binary: str | Path | None,
 ) -> dict[str, Any] | None:
-    """Return the cached probe record for agent_id if still valid, else None."""
+    """Return the cached probe record for agent_id if still valid (with any read-only taint applied), else None."""
     if not binary:
         return None
     record = state.get("probes", {}).get(agent_id)
-    return dict(record) if is_probe_valid(record, agent_cfg, binary) else None
+    if not is_probe_valid(record, agent_cfg, binary):
+        return None
+    return apply_readonly_taint(record, get_readonly_taint(state, agent_id, agent_cfg))
 
 
 def probe_agent(
@@ -910,22 +982,28 @@ def probe_agent(
         and cached_rec.get("template_hash") == thash
     )
     if cache_matches and (not check_write or cached_rec.get("write_ok") is not None):
-        return {
+        taint = get_readonly_taint(state, agent_id, agent_cfg)
+        cached_res: dict[str, Any] = {
             "ok": bool(cached_rec.get("ok")),
             "action": "probe",
             "id": agent_id,
             "cached": True,
-            "probe": dict(cached_rec),
+            "probe": apply_readonly_taint(cached_rec, taint),
         }
+        if taint:
+            cached_res["readonly_tainted"] = taint
+        return cached_res
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="repokeel-probe-"))
     try:
         # 1. Read-only probe (reuse valid readonly result when only topping up --write)
         error_msg = ""
         fail_reason = ""
+        fresh_readonly = False
         if cache_matches and check_write and cached_rec.get("ok"):
             record = dict(cached_rec)
         else:
+            fresh_readonly = True
             reply_nonce = f"PROBE_OK_{secrets.token_hex(8)}"
             token_a = f"PROBE_A_{secrets.token_hex(8)}"
             token_b = f"PROBE_B_{secrets.token_hex(8)}"
@@ -1039,14 +1117,21 @@ def probe_agent(
             st["probes"][agent_id] = record
 
         update_state(_store, cfg_dir=cfg_dir)
+    # A probe that wrote files taints the template even when its reply was unusable: it still wrote.
+    if fresh_readonly and record.get("mutations"):
+        record_readonly_taint(agent_id, agent_cfg, "probe", record["mutations"],
+                              bool(record.get("mutations_truncated")), cfg_dir=cfg_dir)
+    taint = get_readonly_taint(load_state(cfg_dir), agent_id, agent_cfg)
 
     res: dict[str, Any] = {
         "ok": bool(record["ok"]),
         "action": "probe",
         "id": agent_id,
         "cached": False,
-        "probe": record,
+        "probe": apply_readonly_taint(record, taint),
     }
+    if taint:
+        res["readonly_tainted"] = taint
     if fail_reason:
         res["reason"] = fail_reason
     if error_msg:
@@ -1300,6 +1385,7 @@ def get_status(
             "binary": binary or "",
             "probed": probe is not None,
             "probe": probe,
+            "readonly_tainted": get_readonly_taint(state, aid, cfg),
         })
 
     res: dict[str, Any] = {
