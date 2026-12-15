@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v2.8.0 (2026-12-15)
 
 - **Read-only agents run in a disposable copy**:
   - **The copy**: `dispatch.py ask` and `review` no longer run the agent in the user's repository. They copy the working tree into a separate temporary repository outside it and run the agent there. The copy includes staged, unstaged and untracked changes, but no ignored files and no submodule contents. It shares only the object store, through alternates, and the brief's working directory points at it.
@@ -8,6 +8,8 @@
   - **Size limit**: working trees above 20,000 files or 512 MB are refused with `isolation_too_large` (raise the limit with `--max-copy-mb`), and a copy that cannot be built returns `isolation_failed`. Neither falls back to running in the repository.
 - **A read-only template that wrote once stays untrusted**: a write seen in a probe or in a real read-only call is recorded as `readonly_tainted` in `state.json`, separately from the probe cache. Later clean probes, and CLI upgrades, do not clear it; only changing the read-only args (`save --replace` with new `--readonly-args` or `--model-args`) does. Tainted templates are refused for `ask` / `review` with the source, time and changes in `failure.detail`, are left out of read-only alternatives, and are shown by `agent.py status`.
 - Removed the unused internal helper `invoke_agent` from `dispatch.py`.
+- Upgrading: read-only briefs now name the temporary copy as the working directory. A v2.7.0 installation that writes the same `state.json` drops the `readonly_tainted` records, because it does not know the field.
+- Added regression scenarios 88 and 89 (89 total). Implemented by Claude and accepted by the user.
 - `agent.py probe` records what a read-only probe changed in its temporary repository (`mutations`: path and `added` / `modified` / `removed` / `added_dir` / `removed_dir`, or `HEAD` `moved` for a new commit; at most 20, with `mutations_truncated`). The record is cached with the probe, and when `dispatch.py` refuses a reviewer for `readonly_unverified`, `failure.detail` names those changes and the result carries the probe summary.
 
 ## v2.7.0 (2026-12-15)
