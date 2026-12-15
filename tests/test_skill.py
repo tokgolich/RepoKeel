@@ -6277,5 +6277,31 @@ print(json.dumps(payload, ensure_ascii=False))
             self.assertIn("请严格按以下设计审查规范输出结论", sent["file_text"])
             self.assertFalse(sent["file"].exists(), "the external review file is removed after the call")
 
+
+    def test_99_design_spec_review_round3_fixes(self) -> None:
+        """Codex review round 3 of T009: H1 `##` without a space is text, not the test-strategy heading;
+        M1 SKILL.md and the DESIGN template state that a failed check refuses work."""
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        import _common as c
+
+        def codes(design: str) -> list[str]:
+            return [i["code"] for i in c.check_spec_consistency({"spec.md": self._mk_spec(), "design.md": design})]
+
+        pseudo = "##测试策略标签\n方案关联 AC-1 / AC-2 / AC-3"
+        # A pseudo heading before the real (incomplete) test strategy does not hide the missing AC-3
+        before_real = self._mk_design(body=pseudo, rows="| AC-1 | 单元 | t |\n| AC-2 | 集成 | t |\n")
+        self.assertIn("ac_not_covered", codes(before_real))
+        self.assertIn("| AC-1 | 单元 | t |", c.test_section(before_real))
+        # Only a pseudo heading: there is no test strategy section at all
+        only_pseudo = "# 技术设计\n\n- **状态**：草稿\n\n## 1. 方案\n" + pseudo + "\n"
+        self.assertIn("test_section_missing", codes(only_pseudo))
+        self.assertIsNone(c.test_section(only_pseudo))
+
+        skill = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("`dispatch.py work` 拒绝派活", skill)
+        self.assertIn("在途任务须补跑一次 `spec.py confirm-design`", skill)
+        design_tpl = (SKILL_DIR / "templates" / "DESIGN.md").read_text(encoding="utf-8")
+        self.assertIn("`dispatch.py work` 拒绝派活", design_tpl)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

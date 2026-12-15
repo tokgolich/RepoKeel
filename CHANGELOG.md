@@ -9,7 +9,7 @@
   - **`dispatch.py review --spec <spec_ref>`** sends `spec.md` and `design.md` (no diff) to a read-only reviewer with the new `templates/DESIGN-REVIEW.md` rubric: per-AC consistent / conflicting / not covered, non-goals overstepped, guard rails broken, and a pass / return verdict. It uses the same reviewer choice, read-only copy and delivery as code reviews; results carry `mode: "design"` and `diff_delivery: "none"`. It cannot be combined with `--card` or `--base`, and an empty `--spec` is refused instead of falling back to a code review.
 - `dispatch.py work` names fill-in markers and every consistency issue in one refusal. A review brief too long for the command line now goes through the external file whenever the reviewer can read one, also for reviewers that run commands (an embedded spec alone can exceed the limit).
 - `templates/DESIGN.md` gains the fingerprint line and an AC-2 row, so the two templates agree.
-- Added the `samples/design-review-v241/` Golden Case and regression scenarios 92–98.
+- Added the `samples/design-review-v241/` Golden Case and regression scenarios 92–99.
 
 ## v2.8.1 (2026-12-15)
 

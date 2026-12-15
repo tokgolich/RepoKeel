@@ -27,6 +27,7 @@ description: >-
 
 - **反过度询问**：进入 `init` 后直接侦察并落地，禁止反问填表；仅当目录完全为空且用户未说明项目定位时，只问一句 *“这个项目准备做什么？”*。
 - **开源仓（OSS）门禁**：检测到含 `LICENSE` 或公开托管 remote 时，默认走 `--oss-mode exclude`（协作文件与过程文档目录 `docs/internal/` 写 `.git/info/exclude`，**绝不改公开 `README.md`**；调研/方案/设计/原型等过程文档一律落 `docs/internal/`，定稿可公开的才放 `docs/`）；可选 `--oss-mode tracked`（公开协作规范但不改 README）。
+- **设计与规格一致性门禁**：任务卡带 `spec:` 时，规格或设计未确认、设计的测试策略未逐条覆盖规格的 AC、或设计确认后规格又被改过，`dispatch.py work` 拒绝派活，`validate.py` 对进行中的任务报错（`todo` 告警、`done` 不查）；升级后在途任务须补跑一次 `spec.py confirm-design`（见 `MIGRATIONS.md`）。
 - **只读边界**：`inspect` / `resume` / `ask` / `review` 严禁改写目标仓库文件；`ask` / `review` 调用的 Agent 在仓库外的一次性副本中运行，写过一次文件的只读模板不再被信任（见 [references/agents.md](./references/agents.md) 第 3、5 节）。
 - **本机 Agent 发现与确认**：`init` / `upgrade` 结束时结合 `detect.py --guide` 的 `local_agents` 与 `agent.py find`，由主 Agent 自行判断候选并用 `--help`/`--version` 核实后一句话告知用户（零写入、不调模型）；任意 Agent 在本项目首次使用前必须先问用户并获同意后再写确认，详细流程见 [references/agents.md](./references/agents.md)。
 

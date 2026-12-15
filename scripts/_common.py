@@ -437,7 +437,7 @@ _AC_RANGE_RE = re.compile(r"AC-(\d+)\s*[～~–—]\s*(?:AC-)?(\d+)(?!\d)")
 _AC_REF_RE = re.compile(r"AC-(\d+)(?!\d)")
 _AC_RANGE_MAX = 200
 # Markdown ATX headings may be indented by up to three spaces and may be empty (`##`)
-_TEST_SECTION_RE = re.compile(r"^ {0,3}##(?:[ \t].*)?测试(?:策略|计划|方案)")
+_TEST_SECTION_RE = re.compile(r"^ {0,3}##[ \t]+.*测试(?:策略|计划|方案)")
 # A level-1 or level-2 heading: ends a `## ` section
 SECTION_HEAD_RE = re.compile(r"^ {0,3}#{1,2}(?:[ \t]|$)")
 # A level-2 heading: ends the document header
