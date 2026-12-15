@@ -40,6 +40,7 @@ LOCK_TIMEOUT_SECONDS = 5.0
 PROBE_TIMEOUT_SECONDS = 120
 MAX_ENTRIES_PER_DIR = 500
 MAX_PROBE_MUTATIONS = 20
+_IS_WINDOWS = os.name == "nt"
 WINDOWS_REJECTED_EXTS = frozenset({".cmd", ".bat"})
 SKIP_HASH_DIRS = {".git", "node_modules", "target", "__pycache__", ".venv", "venv", ".worktrees"}
 
@@ -122,18 +123,26 @@ def _exclusive_file_lock(lock_path: Path, timeout: float = LOCK_TIMEOUT_SECONDS,
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout
     fd: int | None = None
+    last_denied: OSError | None = None
     while True:
         try:
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             break
         except FileExistsError:
-            if time.monotonic() >= deadline:
-                holder = _read_lock_holder(lock_path)
-                raise TimeoutError(
-                    f"Timed out waiting for {label} lock: {lock_path} (owner: {holder}). "
-                    "确认没有其他 RepoKeel 进程在运行后手动删除该锁文件"
-                ) from None
-            time.sleep(0.02)
+            last_denied = None
+        except PermissionError as exc:
+            # Windows reports a lock file another process is still deleting as access denied: busy, retry.
+            if not _IS_WINDOWS:
+                raise
+            last_denied = exc
+        if time.monotonic() >= deadline:
+            holder = _read_lock_holder(lock_path)
+            denied = f" Last error: {last_denied}." if last_denied is not None else ""
+            raise TimeoutError(
+                f"Timed out waiting for {label} lock: {lock_path} (owner: {holder}).{denied} "
+                "确认没有其他 RepoKeel 进程在运行后手动删除该锁文件"
+            ) from None
+        time.sleep(0.02)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
             fd = None

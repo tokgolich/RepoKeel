@@ -4246,6 +4246,36 @@ print("\\n".join(out))
                 self.assertEqual(lock_path.read_text(encoding="utf-8").strip(), holder)
             self.assertFalse(lock_path.exists())
 
+            # 4b. Windows reports a lock file that is still being deleted as PermissionError, not
+            # FileExistsError: that means "busy, retry", not a crash. Elsewhere PermissionError is real.
+            real_open = os.open
+            calls = {"n": 0}
+
+            def flaky_open(path, flags, mode=0o777):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real_open(path, flags, mode)
+
+            with mock.patch.object(agent, "_IS_WINDOWS", True), mock.patch.object(agent.os, "open", side_effect=flaky_open):
+                with agent.state_lock(cfg):
+                    pass
+            self.assertEqual(calls["n"], 2)
+            calls["n"] = 0
+            with mock.patch.object(agent, "_IS_WINDOWS", False), mock.patch.object(agent.os, "open", side_effect=flaky_open):
+                with self.assertRaises(PermissionError):
+                    with agent.state_lock(cfg):
+                        pass
+            # A Windows directory that is really unwritable still ends in a clear timeout, not a hang.
+            with mock.patch.object(agent, "_IS_WINDOWS", True), \
+                    mock.patch.object(agent.os, "open", side_effect=PermissionError(13, "Permission denied")), \
+                    mock.patch.object(agent.time, "monotonic", side_effect=[0.0, 6.0]):
+                with self.assertRaises(TimeoutError) as denied:
+                    with agent.state_lock(cfg):
+                        pass
+            self.assertIn("Permission denied", str(denied.exception))
+            self.assertFalse(lock_path.exists())
+
             # 5. Concurrent writes serialized cleanly without lost updates.
             agent_ids = [f"agent{i}" for i in range(8)]
             with ThreadPoolExecutor(max_workers=8) as pool:
