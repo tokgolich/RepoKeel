@@ -4,6 +4,20 @@
 
 ---
 
+## v2.7.0（Skill 增量，不改框架版本号 `2026-12-13`：Agent 模板、按项目确认与审查方切换）
+
+### 新增机制
+- `scripts/agent.py`：本机 Agent 查找、命令模板保存、临时仓库试跑、按项目确认、默认审查方与审查自动切换授权。
+- `dispatch.py` 调用任何 Agent 前要求本项目有用户确认记录和通过的试跑结果；审查按审查方能力交付 diff；失败时返回替换候选，只有用户授权过的审查才会自动切换。
+- `detect.py --guide` 报告 `local_agents`，`session.py resume` 报告 `agents_changed`；主 Agent 流程见 `references/agents.md`。
+
+### 增量升级检查项
+- [ ] 升级后，已有项目第一次派活或审查会返回 `needs_consent`：由主 Agent 问用户一次「是否允许把本项目代码发给该 Agent」，用户同意后运行 `agent.py consent "<dir>" <id>`。这是有意为之。
+- [ ] 第一次使用某个 Agent 时会自动试跑一次（一条极短提示），之后按缓存复用。
+- [ ] `~/.config/repokeel/agents.json` 中原有的自定义配置继续可用，无需迁移。
+
+---
+
 ## v2.6.0（Skill 增量，不改框架版本号 `2026-12-13`：建卡命令、worktree 校验与进度代记）
 
 ### 新增机制
