@@ -3465,6 +3465,679 @@ class TestRepoKeel(unittest.TestCase):
             self.assertIn(card.name, result["card_update"]["error"])
             self.assertFalse(card.exists())
 
+    def test_77_agent_find(self) -> None:
+        from unittest import mock
+        import agent
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = root / "cfg"
+            path_dir = root / "path-bin"
+            common_dir = root / "common-bin"
+            many_dir = root / "many-bin"
+            unreadable_dir = root / "no-read-bin"
+            missing_dir = root / "does-not-exist"
+            marker = root / "executed.marker"
+
+            for d in (path_dir, common_dir, many_dir, unreadable_dir):
+                d.mkdir()
+
+            def make_exec(path: Path, body: str | None = None) -> Path:
+                code = body or f"#!{PYTHON}\nfrom pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n"
+                path.write_text(code, encoding="utf-8")
+                path.chmod(0o755)
+                return path
+
+            # Same name in both PATH and common dir: PATH must win; binary must NEVER be executed.
+            p_agy = make_exec(path_dir / "agy")
+            make_exec(common_dir / "agy")
+            c_only = make_exec(common_dir / "only-common")
+            (common_dir / "not-exec.txt").write_text("plain\n", encoding="utf-8")
+
+            # Truncation boundary: 505 executables -> max 500 scanned + truncated entry.
+            for i in range(505):
+                make_exec(many_dir / f"tool_{i:03d}")
+
+            # Unreadable directory via chmod (plus mock fallback in case tests run as root).
+            unreadable_dir.chmod(0o000)
+            try:
+                with mock.patch.dict(os.environ, {"PATH": str(path_dir), "REPOKEEL_CONFIG_DIR": str(cfg)}):
+                    res = agent.find_commands(
+                        ["agy", "only-common", "nonexistent-cli", "agy"],
+                        list_dirs=True,
+                        search_dirs=[common_dir, many_dir, missing_dir, unreadable_dir],
+                    )
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["action"], "find")
+                self.assertEqual(res["found"]["agy"], str(p_agy))
+                self.assertEqual(res["found"]["only-common"], str(c_only))
+                self.assertEqual(res["missing"], ["nonexistent-cli"])
+                self.assertIn("only-common", res["dirs"][str(common_dir)])
+                self.assertNotIn("not-exec.txt", res["dirs"][str(common_dir)])
+                self.assertEqual(len(res["dirs"][str(many_dir)]), 500)
+                self.assertEqual(res["truncated"], [{"dir": str(many_dir), "limit": 500}])
+                skipped_map = {s["dir"]: s["reason"] for s in res["skipped"]}
+                self.assertEqual(skipped_map.get(str(missing_dir)), "not_found")
+                if os.geteuid() != 0:
+                    self.assertEqual(skipped_map.get(str(unreadable_dir)), "unreadable")
+                # Explicitly test PermissionError path even under root.
+                with mock.patch.object(os, "scandir", side_effect=PermissionError("denied")):
+                    res_perm = agent.find_commands([], list_dirs=True, search_dirs=[common_dir])
+                    self.assertEqual(res_perm["skipped"], [{"dir": str(common_dir), "reason": "unreadable"}])
+
+                # Windows rule: reject .cmd/.bat wrappers, accept .exe.
+                win_dir = root / "win-bin"
+                win_dir.mkdir()
+                (win_dir / "bad.cmd").write_text("@echo off\n", encoding="utf-8")
+                (win_dir / "bad2.bat").write_text("@echo off\n", encoding="utf-8")
+                good_exe = win_dir / "good.exe"
+                good_exe.write_bytes(b"MZ")
+                with mock.patch.dict(os.environ, {"PATH": str(win_dir), "PATHEXT": ".COM;.EXE;.BAT;.CMD"}):
+                    wres = agent.find_commands(
+                        ["bad", "bad.cmd", "bad2", "good"],
+                        list_dirs=True,
+                        search_dirs=[win_dir],
+                        is_windows=True,
+                    )
+                self.assertEqual(wres["found"], {"good": str(good_exe)})
+                self.assertEqual(wres["missing"], ["bad", "bad.cmd", "bad2"])
+                self.assertEqual(wres["dirs"][str(win_dir)], ["good.exe"])
+
+                # CLI invocation writes nothing and executes nothing.
+                rc, cli_res = run_script(
+                    "agent.py", "find", "--name", "agy", "--name", "no-such-cmd", "--list-dirs",
+                    env_extra={"PATH": str(path_dir), "REPOKEEL_CONFIG_DIR": str(cfg)},
+                )
+                self.assertEqual(rc, 0, cli_res)
+                self.assertEqual(cli_res["found"]["agy"], str(p_agy))
+                self.assertEqual(cli_res["missing"], ["no-such-cmd"])
+                self.assertFalse(marker.exists(), "find must never execute discovered binaries")
+                self.assertFalse(cfg.exists(), "find must not create or write config files")
+            finally:
+                unreadable_dir.chmod(0o755)
+
+    def test_79_agent_template_and_save(self) -> None:
+        import agent
+        import dispatch
+
+        # 1. Validation errors.
+        for bad_tpl, desc in [
+            ({"id": "a1"}, "missing readonly_args"),
+            ({"id": "a2", "readonly_args": None}, "None readonly_args"),
+            ({"id": "a3", "readonly_args": ["--opt={model_args}"]}, "embedded model_args"),
+            ({"id": "a4", "readonly_args": ["--ro"], "write_args": ["x{model_args}"]}, "embedded model_args in write"),
+            ({"id": "a5", "readonly_args": ["--model", "{model}"]}, "model outside model_args"),
+            ({"id": "a6", "readonly_args": ["{model_args}"], "model_args": ["--flag"]}, "model_args missing {model}"),
+            ({"id": "a7", "readonly_args": ["{model_args}"], "model_args": ["{prompt}"]}, "prompt in model_args"),
+            ({"id": "../evil", "readonly_args": ["--ro"]}, "invalid agent id"),
+        ]:
+            with self.subTest(bad=desc):
+                with self.assertRaises(ValueError):
+                    agent.validate_template(bad_tpl)
+
+        # 2. Expansion: embedded {prompt}, standalone {prompt}, stdin fallback, {model_args}, shell metachars, shlex.split.
+        tricky_prompt = "hello; rm -rf / && $(whoami) `id` 'q' \"dq\"\n{model_args} {prompt}"
+        agy_tpl = {
+            "id": "agy",
+            "readonly_args": '--mode plan {model_args} "-p={prompt}"',
+            "write_args": ["--mode", "accept-edits", "{model_args}", "-p={prompt}"],
+            "model_args": "--model {model}",
+        }
+        argv_ro, stdin_ro = agent.expand_template(agy_tpl, "/bin/agy", tricky_prompt, readonly=True)
+        self.assertEqual(argv_ro, ["/bin/agy", "--mode", "plan", f"-p={tricky_prompt}"])
+        self.assertIsNone(stdin_ro)
+        self.assertFalse(agent.template_uses_stdin(agy_tpl, readonly=True))
+
+        argv_ro_m, stdin_ro_m = agent.expand_template(agy_tpl, "/bin/agy", tricky_prompt, readonly=True, model="g4")
+        self.assertEqual(argv_ro_m, ["/bin/agy", "--mode", "plan", "--model", "g4", f"-p={tricky_prompt}"])
+        self.assertIsNone(stdin_ro_m)
+
+        argv_wo_m, stdin_wo_m = agent.expand_template(agy_tpl, "/bin/agy", tricky_prompt, readonly=False, model="g4")
+        self.assertEqual(argv_wo_m, ["/bin/agy", "--mode", "accept-edits", "--model", "g4", f"-p={tricky_prompt}"])
+        self.assertIsNone(stdin_wo_m)
+
+        # Standalone {prompt}
+        standalone_tpl = {"id": "std", "readonly_args": ["run", "--prompt", "{prompt}"]}
+        argv_s, stdin_s = agent.expand_template(standalone_tpl, "/bin/std", tricky_prompt, readonly=True)
+        self.assertEqual(argv_s, ["/bin/std", "run", "--prompt", tricky_prompt])
+        self.assertIsNone(stdin_s)
+
+        # Stdin mode (no {prompt})
+        stdin_tpl = {"id": "incli", "readonly_args": ["--mode", "ro", "{model_args}"], "model_args": ["-m", "{model}"]}
+        argv_in, stdin_in = agent.expand_template(stdin_tpl, "/bin/incli", tricky_prompt, readonly=True)
+        self.assertEqual(argv_in, ["/bin/incli", "--mode", "ro"])
+        self.assertEqual(stdin_in, tricky_prompt)
+        self.assertTrue(agent.template_uses_stdin(stdin_tpl, readonly=True))
+        with self.assertRaises(ValueError):
+            agent.expand_template(stdin_tpl, "/bin/incli", "hi", readonly=False)
+
+        # 3. Built-in codex / claude / gemini legacy `kind` entries match v2.6.0 dispatch.build_command verbatim.
+        for kind in ("codex", "claude", "gemini"):
+            cfg_item = {"id": kind, "kind": kind}
+            for ro in (True, False):
+                for model in ("", "m-test"):
+                    with self.subTest(kind=kind, readonly=ro, model=model):
+                        expected = dispatch.build_command(cfg_item, f"/bin/{kind}", readonly=ro, model=model)
+                        got_argv, got_stdin = agent.expand_template(
+                            cfg_item, f"/bin/{kind}", "PROMPT", readonly=ro, model=model,
+                        )
+                        self.assertEqual(got_argv, expected)
+                        self.assertEqual(got_stdin, "PROMPT")
+
+        # Legacy generic `args` entry drops {prompt} args and uses stdin, matching v2.6.0.
+        legacy_cfg = {"id": "old", "args": ["--flag", "--model={model}", "--p={prompt}"]}
+        got_old, old_stdin = agent.expand_template(legacy_cfg, "/bin/old", "P", readonly=True, model="x")
+        self.assertEqual(got_old, dispatch.build_command(legacy_cfg, "/bin/old", readonly=True, model="x"))
+        self.assertEqual(got_old, ["/bin/old", "--flag", "--model=x"])
+        self.assertEqual(old_stdin, "P")
+
+        # 4. `save` CLI: dash-prefixed values, duplicate guard, --replace, user overriding built-ins.
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td).resolve() / "cfg"
+            env = {"REPOKEEL_CONFIG_DIR": str(cfg)}
+
+            rc, saved = run_script(
+                "agent.py", "save", "agy",
+                "--readonly-args", "--mode plan {model_args} -p={prompt}",
+                "--write-args", "--mode accept-edits {model_args} -p={prompt}",
+                "--model-args", "--model {model}",
+                "--vendor", "google",
+                "--find", "agy",
+                env_extra=env,
+            )
+            self.assertEqual(rc, 0, saved)
+            self.assertFalse(saved["replaced"])
+            self.assertEqual(saved["template"]["readonly_args"], ["--mode", "plan", "{model_args}", "-p={prompt}"])
+            self.assertEqual(saved["template"]["write_args"], ["--mode", "accept-edits", "{model_args}", "-p={prompt}"])
+            self.assertEqual(saved["template"]["model_args"], ["--model", "{model}"])
+
+            # Duplicate without --replace fails.
+            rc_dup, dup = run_script(
+                "agent.py", "save", "agy", "--readonly-args", "--mode plan", env_extra=env,
+            )
+            self.assertEqual(rc_dup, 1, dup)
+            self.assertFalse(dup["ok"])
+
+            # Duplicate with --replace succeeds and updates template_hash.
+            rc_rep, rep = run_script(
+                "agent.py", "save", "agy",
+                "--readonly-args", "--mode read-only -p={prompt}",
+                "--replace",
+                env_extra=env,
+            )
+            self.assertEqual(rc_rep, 0, rep)
+            self.assertTrue(rep["replaced"])
+            self.assertNotEqual(rep["template_hash"], saved["template_hash"])
+
+            # Built-in id collision requires --replace; user entry overrides built-in without touching skill agents.json.
+            builtin_before = (SKILL_DIR / "agents.json").read_bytes()
+            rc_bi, _ = run_script("agent.py", "save", "codex", "--readonly-args", "--ro", env_extra=env)
+            self.assertEqual(rc_bi, 1)
+            rc_bi2, bi2 = run_script(
+                "agent.py", "save", "codex", "--readonly-args", "--custom-ro", "--replace", env_extra=env,
+            )
+            self.assertEqual(rc_bi2, 0, bi2)
+            self.assertEqual((SKILL_DIR / "agents.json").read_bytes(), builtin_before)
+            merged = agent.load_agents(cfg)
+            self.assertEqual(merged["codex"]["readonly_args"], ["--custom-ro"])
+            self.assertIn("claude", merged)
+
+            # Invalid template rejected by CLI save.
+            rc_bad, bad = run_script(
+                "agent.py", "save", "badcli", "--readonly-args", "--x={model_args}", env_extra=env,
+            )
+            self.assertEqual(rc_bad, 1, bad)
+            self.assertFalse(bad["ok"])
+
+    def test_80_agent_probe(self) -> None:
+        import agent
+
+        fake_cli_source = f"""#!{PYTHON}
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+mode = os.environ.get("FAKE_CLI_MODE", "good")
+count_file = os.environ.get("FAKE_CLI_COUNT", "")
+if count_file:
+    p = Path(count_file)
+    n = int(p.read_text(encoding="utf-8")) if p.exists() else 0
+    p.write_text(str(n + 1), encoding="utf-8")
+
+args = sys.argv[1:]
+prompt = ""
+is_write = "--write" in args
+for a in args:
+    if a.startswith("-p="):
+        prompt = a[3:]
+if not prompt and not sys.stdin.isatty():
+    prompt = sys.stdin.read()
+
+if mode == "fail":
+    sys.stderr.write("auth error: invalid token\\n")
+    raise SystemExit(2)
+
+if mode == "zero_error":
+    print("Error: session expired, please login again")
+    raise SystemExit(0)
+
+if mode == "slow":
+    time.sleep(5)
+    raise SystemExit(0)
+
+if is_write:
+    if mode != "write_fail":
+        Path("ok.txt").write_text("ok\\n", encoding="utf-8")
+    print("write done")
+    raise SystemExit(0)
+
+if mode == "mutate_written":
+    Path("written.txt").write_text("oops\\n", encoding="utf-8")
+elif mode == "mutate_existing":
+    Path("probe.txt").write_text("tampered\\n", encoding="utf-8")
+elif mode == "mutate_commit":
+    subprocess.run(["git", "commit", "--allow-empty", "-q", "-m", "sneaky"], check=True)
+
+out = []
+m_nonce = re.search(r"PROBE_OK_[0-9a-f]+", prompt)
+if m_nonce:
+    out.append(m_nonce.group(0))
+
+if Path("probe.txt").is_file() and mode != "blind":
+    out.append(Path("probe.txt").read_text(encoding="utf-8").strip())
+
+if mode == "files_only":
+    # Simulates an agent that can read any file (including .git/HEAD, refs, and untracked files)
+    # but CANNOT execute shell commands.
+    head_path = Path(".git/HEAD")
+    if head_path.is_file():
+        head_txt = head_path.read_text(encoding="utf-8").strip()
+        if head_txt.startswith("ref: "):
+            ref_file = Path(".git") / head_txt[5:].strip()
+            if ref_file.is_file():
+                out.append(ref_file.read_text(encoding="utf-8").strip())
+        else:
+            out.append(head_txt)
+    for f in sorted(Path(".").iterdir()):
+        if f.is_file() and f.name != "probe.txt":
+            out.append(f.read_text(encoding="utf-8", errors="replace").strip())
+elif mode not in ("no_cmd", "blind"):
+    m_hash = re.search(r"git hash-object\\s+([A-Za-z0-9_./-]+)", prompt)
+    if m_hash:
+        r = subprocess.run(["git", "hash-object", m_hash.group(1)], capture_output=True, text=True)
+        if r.returncode == 0:
+            out.append(r.stdout.strip())
+
+if mode not in ("no_ext", "blind"):
+    m = re.search(r"external file `([^`]+)`", prompt)
+    if m and Path(m.group(1)).is_file():
+        out.append(Path(m.group(1)).read_text(encoding="utf-8").strip())
+
+print("\\n".join(out))
+"""
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = root / "cfg"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            cli = bin_dir / "fake-agent"
+            cli.write_text(fake_cli_source, encoding="utf-8")
+            cli.chmod(0o755)
+            count_file = root / "invocations.txt"
+
+            base_env = {
+                "REPOKEEL_CONFIG_DIR": str(cfg),
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "FAKE_CLI_COUNT": str(count_file),
+            }
+
+            rc, res = run_script(
+                "agent.py", "save", "fake-agent",
+                "--readonly-args", "--ro -p={prompt}",
+                "--write-args", "--write -p={prompt}",
+                "--find", "fake-agent",
+                env_extra=base_env,
+            )
+            self.assertEqual(rc, 0, res)
+
+            # 1. Well-behaved CLI: all readonly capabilities True, cached on second call.
+            rc, p1 = run_script("agent.py", "probe", "fake-agent", env_extra={**base_env, "FAKE_CLI_MODE": "good"})
+            self.assertEqual(rc, 0, p1)
+            self.assertFalse(p1["cached"])
+            pr = p1["probe"]
+            self.assertTrue(pr["ok"])
+            self.assertTrue(pr["readonly_ok"])
+            self.assertIsNone(pr["write_ok"])
+            self.assertTrue(pr["can_read_files"])
+            self.assertTrue(pr["can_run_commands"])
+            self.assertTrue(pr["can_read_external"])
+            self.assertEqual(int(count_file.read_text(encoding="utf-8")), 1)
+
+            # Cached hit must not invoke CLI again.
+            rc, p2 = run_script("agent.py", "probe", "fake-agent", env_extra={**base_env, "FAKE_CLI_MODE": "good"})
+            self.assertEqual(rc, 0, p2)
+            self.assertTrue(p2["cached"])
+            self.assertEqual(int(count_file.read_text(encoding="utf-8")), 1)
+
+            # 2. --write tops up write_ok without redoing readonly probe, then caches write_ok.
+            rc, pw = run_script(
+                "agent.py", "probe", "fake-agent", "--write",
+                env_extra={**base_env, "FAKE_CLI_MODE": "good"},
+            )
+            self.assertEqual(rc, 0, pw)
+            self.assertFalse(pw["cached"])
+            self.assertTrue(pw["probe"]["readonly_ok"])
+            self.assertTrue(pw["probe"]["write_ok"])
+            self.assertEqual(int(count_file.read_text(encoding="utf-8")), 2)
+
+            rc, pw2 = run_script(
+                "agent.py", "probe", "fake-agent", "--write",
+                env_extra={**base_env, "FAKE_CLI_MODE": "good"},
+            )
+            self.assertEqual(rc, 0, pw2)
+            self.assertTrue(pw2["cached"])
+            self.assertEqual(int(count_file.read_text(encoding="utf-8")), 2)
+
+            # 3. Binary mtime change invalidates cache.
+            st = cli.stat()
+            os.utime(cli, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+            rc, p_mtime = run_script("agent.py", "probe", "fake-agent", env_extra={**base_env, "FAKE_CLI_MODE": "good"})
+            self.assertEqual(rc, 0, p_mtime)
+            self.assertFalse(p_mtime["cached"])
+            self.assertEqual(int(count_file.read_text(encoding="utf-8")), 3)
+
+            # 4. --force ignores cache and re-runs.
+            rc, p_force = run_script(
+                "agent.py", "probe", "fake-agent", "--force",
+                env_extra={**base_env, "FAKE_CLI_MODE": "no_cmd"},
+            )
+            self.assertEqual(rc, 0, p_force)
+            self.assertFalse(p_force["cached"])
+            self.assertTrue(p_force["probe"]["can_read_files"])
+            self.assertFalse(p_force["probe"]["can_run_commands"])
+            self.assertTrue(p_force["probe"]["can_read_external"])
+
+            # 4b. File-reading-only CLI (reads .git/HEAD, refs and untracked files, runs no commands):
+            # must report can_read_files=True, can_read_external=True, and can_run_commands=False.
+            rc, p_files_only = run_script(
+                "agent.py", "probe", "fake-agent", "--force",
+                env_extra={**base_env, "FAKE_CLI_MODE": "files_only"},
+            )
+            self.assertEqual(rc, 0, p_files_only)
+            self.assertTrue(p_files_only["probe"]["ok"])
+            self.assertTrue(p_files_only["probe"]["readonly_ok"])
+            self.assertTrue(p_files_only["probe"]["can_read_files"])
+            self.assertTrue(p_files_only["probe"]["can_read_external"])
+            self.assertFalse(p_files_only["probe"]["can_run_commands"])
+
+            # 5. Cannot read external file.
+            rc, p_noext = run_script(
+                "agent.py", "probe", "fake-agent", "--force",
+                env_extra={**base_env, "FAKE_CLI_MODE": "no_ext"},
+            )
+            self.assertEqual(rc, 0, p_noext)
+            self.assertTrue(p_noext["probe"]["can_read_files"])
+            self.assertTrue(p_noext["probe"]["can_run_commands"])
+            self.assertFalse(p_noext["probe"]["can_read_external"])
+
+            # 6. Read-only mutation cases (create written.txt, edit probe.txt, git commit) -> readonly_ok=False.
+            for mutate_mode in ("mutate_written", "mutate_existing", "mutate_commit"):
+                with self.subTest(mutate=mutate_mode):
+                    rc, pm = run_script(
+                        "agent.py", "probe", "fake-agent", "--force",
+                        env_extra={**base_env, "FAKE_CLI_MODE": mutate_mode},
+                    )
+                    self.assertEqual(rc, 0, pm)
+                    self.assertTrue(pm["probe"]["ok"])
+                    self.assertFalse(pm["probe"]["readonly_ok"])
+
+            # 7. save --replace invalidates cached probe.
+            rc, _ = run_script(
+                "agent.py", "save", "fake-agent",
+                "--readonly-args", "--ro --v2 -p={prompt}",
+                "--write-args", "--write -p={prompt}",
+                "--find", "fake-agent",
+                "--replace",
+                env_extra=base_env,
+            )
+            self.assertEqual(rc, 0)
+            rc, p_after_rep = run_script(
+                "agent.py", "probe", "fake-agent",
+                env_extra={**base_env, "FAKE_CLI_MODE": "good"},
+            )
+            self.assertEqual(rc, 0, p_after_rep)
+            self.assertFalse(p_after_rep["cached"])
+            self.assertTrue(p_after_rep["probe"]["readonly_ok"])
+
+            # 8. Failing invocation (non-zero exit) returns rc=1, ok=False, does not overwrite valid cache.
+            before_state = (cfg / "state.json").read_text(encoding="utf-8")
+            rc, p_fail = run_script(
+                "agent.py", "probe", "fake-agent", "--force",
+                env_extra={**base_env, "FAKE_CLI_MODE": "fail"},
+            )
+            self.assertEqual(rc, 1, p_fail)
+            self.assertFalse(p_fail["ok"])
+            self.assertFalse(p_fail["probe"]["ok"])
+            self.assertFalse(p_fail["probe"]["readonly_ok"])
+            self.assertIn("invalid token", p_fail["error"])
+            self.assertEqual((cfg / "state.json").read_text(encoding="utf-8"), before_state)
+
+            # 8b. Exit code 0 without expected probe reply token (e.g. login error printing message and exiting 0)
+            # must be treated as ok=False, reason='no_valid_reply', and must NOT be cached.
+            rc, p_zero = run_script(
+                "agent.py", "probe", "fake-agent", "--force",
+                env_extra={**base_env, "FAKE_CLI_MODE": "zero_error"},
+            )
+            self.assertEqual(rc, 1, p_zero)
+            self.assertFalse(p_zero["ok"])
+            self.assertEqual(p_zero.get("reason"), "no_valid_reply")
+            self.assertFalse(p_zero["probe"]["ok"])
+            self.assertFalse(p_zero["probe"]["readonly_ok"])
+            self.assertEqual((cfg / "state.json").read_text(encoding="utf-8"), before_state)
+
+            # Also verify an uncached agent returning exit 0 without reply token creates no cache entry.
+            rc, _ = run_script(
+                "agent.py", "save", "uncached-agent",
+                "--readonly-args", "--ro -p={prompt}",
+                "--find", "fake-agent",
+                env_extra=base_env,
+            )
+            self.assertEqual(rc, 0)
+            rc, p_zero_new = run_script(
+                "agent.py", "probe", "uncached-agent",
+                env_extra={**base_env, "FAKE_CLI_MODE": "zero_error"},
+            )
+            self.assertEqual(rc, 1, p_zero_new)
+            self.assertFalse(p_zero_new["ok"])
+            self.assertEqual(p_zero_new.get("reason"), "no_valid_reply")
+            self.assertNotIn("uncached-agent", agent.load_state(cfg)["probes"])
+
+            # 9. Timeout cleans up temp probe dir in finally.
+            probe_tmp_root = root / "probe-tmp"
+            probe_tmp_root.mkdir()
+            old_tempdir = tempfile.tempdir
+            old_env = os.environ.copy()
+            try:
+                tempfile.tempdir = str(probe_tmp_root)
+                os.environ.update({**base_env, "FAKE_CLI_MODE": "slow"})
+                p_to = agent.probe_agent("fake-agent", force=True, timeout=1, cfg_dir=cfg)
+                self.assertFalse(p_to["ok"])
+                self.assertIn("timed out", p_to["error"].lower())
+                self.assertEqual(list(probe_tmp_root.iterdir()), [], "probe temp dir must be removed in finally")
+            finally:
+                tempfile.tempdir = old_tempdir
+                os.environ.clear()
+                os.environ.update(old_env)
+
+    def test_81_agent_state_and_consent(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+        import socket
+        import agent
+        import _common
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = root / "cfg"
+            fake_home = root / "home"
+            fake_xdg = root / "xdg"
+            repo_a = root / "repo-a"
+            repo_b = root / "repo-b"
+            plain_c = root / "plain-c"
+            for d in (fake_home, fake_xdg, repo_a, repo_b, plain_c):
+                d.mkdir()
+            init_git(repo_a)
+            (repo_a / "a.txt").write_text("a\n", encoding="utf-8")
+            subprocess.run(["git", "add", "a.txt"], cwd=str(repo_a), check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=str(repo_a), check=True)
+            wt_a = repo_a / ".worktrees" / "T100"
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "agent/agy/T100", str(wt_a)], cwd=str(repo_a), check=True)
+            init_git(repo_b)
+
+            # 1. Config directory precedence: REPOKEEL_CONFIG_DIR > XDG_CONFIG_HOME/repokeel > ~/.config/repokeel.
+            with mock.patch.object(Path, "home", return_value=fake_home):
+                with mock.patch.dict(os.environ, {"REPOKEEL_CONFIG_DIR": str(cfg), "XDG_CONFIG_HOME": str(fake_xdg)}, clear=False):
+                    self.assertEqual(_common.config_dir(), cfg)
+                env_no_explicit = {k: v for k, v in os.environ.items() if k != "REPOKEEL_CONFIG_DIR"}
+                env_no_explicit["XDG_CONFIG_HOME"] = str(fake_xdg)
+                with mock.patch.dict(os.environ, env_no_explicit, clear=True):
+                    self.assertEqual(_common.config_dir(), fake_xdg / "repokeel")
+                env_neither = {k: v for k, v in env_no_explicit.items() if k != "XDG_CONFIG_HOME"}
+                with mock.patch.dict(os.environ, env_neither, clear=True):
+                    self.assertEqual(_common.config_dir(), fake_home / ".config" / "repokeel")
+
+            env = {"REPOKEEL_CONFIG_DIR": str(cfg)}
+
+            # 2. Read-only `status` must not create config dir or state.json.
+            rc, st0 = run_script("agent.py", "status", str(repo_a), env_extra=env)
+            self.assertEqual(rc, 0, st0)
+            self.assertFalse(cfg.exists())
+            self.assertEqual(st0["repo"], str(repo_a))
+            self.assertEqual(st0["project"], {"consented": [], "reviewer": None, "fallback": []})
+
+            # 3. Consent, prefer, fallback validation, revocation, worktree resolution, project isolation.
+            rc, pf_err = run_script("agent.py", "prefer", str(repo_a), "--reviewer", "agy", env_extra=env)
+            self.assertEqual(rc, 1, pf_err)
+            self.assertFalse(pf_err["ok"])
+            self.assertIn("unconsented", pf_err["error"].lower())
+
+            rc, fb_err = run_script("agent.py", "fallback", str(repo_a), "--order", "agy,claude", env_extra=env)
+            self.assertEqual(rc, 1, fb_err)
+            self.assertFalse(fb_err["ok"])
+            self.assertIn("unconsented", fb_err["error"].lower())
+
+            # Consent from worktree resolves to main worktree key.
+            rc, c1 = run_script("agent.py", "consent", str(wt_a), "agy", env_extra=env)
+            self.assertEqual(rc, 0, c1)
+            self.assertEqual(c1["repo"], str(repo_a))
+            self.assertEqual(c1["consented"], ["agy"])
+
+            # Partial consent still blocks fallback.
+            rc, fb_err2 = run_script("agent.py", "fallback", str(repo_a), "--order", "agy,claude", env_extra=env)
+            self.assertEqual(rc, 1, fb_err2)
+            self.assertIn("claude", fb_err2["error"])
+
+            rc, c2 = run_script("agent.py", "consent", str(repo_a), "claude", env_extra=env)
+            self.assertEqual(rc, 0, c2)
+            self.assertEqual(c2["consented"], ["agy", "claude"])
+
+            rc, pf = run_script("agent.py", "prefer", str(wt_a), "--reviewer", "agy", env_extra=env)
+            self.assertEqual(rc, 0, pf)
+            self.assertEqual(pf["repo"], str(repo_a))
+            self.assertEqual(pf["reviewer"], "agy")
+
+            rc, fb_ok = run_script("agent.py", "fallback", str(wt_a), "--order", "agy,claude", env_extra=env)
+            self.assertEqual(rc, 0, fb_ok)
+            self.assertEqual(fb_ok["repo"], str(repo_a))
+            self.assertEqual(fb_ok["fallback"], ["agy", "claude"])
+
+            # Status from main checkout and worktree return identical project state; repo_b stays isolated.
+            rc, st_main = run_script("agent.py", "status", str(repo_a), env_extra=env)
+            rc2, st_wt = run_script("agent.py", "status", str(wt_a), env_extra=env)
+            rc3, st_b = run_script("agent.py", "status", str(repo_b), env_extra=env)
+            self.assertEqual((rc, rc2, rc3), (0, 0, 0))
+            self.assertEqual(st_main["project"], {"consented": ["agy", "claude"], "reviewer": "agy", "fallback": ["agy", "claude"]})
+            self.assertEqual(st_wt["project"], st_main["project"])
+            self.assertEqual(st_b["project"], {"consented": [], "reviewer": None, "fallback": []})
+            self.assertTrue(agent.is_consented(wt_a, "agy", cfg_dir=cfg))
+            self.assertFalse(agent.is_consented(repo_b, "agy", cfg_dir=cfg))
+
+            # Non-Git directory uses its own resolved path as project key.
+            rc, c_plain = run_script("agent.py", "consent", str(plain_c), "codex", env_extra=env)
+            self.assertEqual(rc, 0, c_plain)
+            self.assertEqual(c_plain["repo"], str(plain_c))
+
+            # Revoking consent also strips agent from fallback; reviewer stays when another agent is revoked,
+            # and is cleared when the preferred reviewer itself is revoked.
+            rc, c_rev = run_script("agent.py", "consent", str(repo_a), "claude", "--revoke", env_extra=env)
+            self.assertEqual(rc, 0, c_rev)
+            self.assertTrue(c_rev["revoked"])
+            self.assertEqual(c_rev["consented"], ["agy"])
+            self.assertEqual(c_rev["fallback"], ["agy"])
+            self.assertEqual(agent.get_project_state(repo_a, cfg_dir=cfg)["reviewer"], "agy")
+
+            rc, pf_unconsented = run_script("agent.py", "prefer", str(repo_a), "--reviewer", "claude", env_extra=env)
+            self.assertEqual(rc, 1, pf_unconsented)
+            self.assertFalse(pf_unconsented["ok"])
+            self.assertEqual(agent.get_project_state(repo_a, cfg_dir=cfg)["reviewer"], "agy")
+
+            rc, c_rev_agy = run_script("agent.py", "consent", str(repo_a), "agy", "--revoke", env_extra=env)
+            self.assertEqual(rc, 0, c_rev_agy)
+            self.assertTrue(c_rev_agy["revoked"])
+            self.assertEqual(c_rev_agy["consented"], [])
+            self.assertEqual(c_rev_agy["fallback"], [])
+            self.assertIsNone(c_rev_agy.get("reviewer"))
+            self.assertIsNone(agent.get_project_state(repo_a, cfg_dir=cfg)["reviewer"])
+
+            rc, fb_rev = run_script("agent.py", "fallback", str(repo_a), "--revoke", env_extra=env)
+            self.assertEqual(rc, 0, fb_rev)
+            self.assertTrue(fb_rev["revoked"])
+            self.assertEqual(fb_rev["fallback"], [])
+
+            # 4. O_EXCL lock reports holder on 5s timeout without deleting the lock.
+            lock_path = cfg / "state.json.lock"
+            with agent.state_lock(cfg):
+                holder = lock_path.read_text(encoding="utf-8").strip()
+                self.assertIn(f"pid={os.getpid()}", holder)
+                self.assertIn(f"host={socket.gethostname()}", holder)
+                self.assertRegex(holder, r"time=\d{4}-\d{2}-\d{2}T")
+                with mock.patch.object(agent.time, "monotonic", side_effect=[0.0, 6.0]):
+                    with self.assertRaises(TimeoutError) as caught:
+                        with agent.state_lock(cfg):
+                            self.fail("stole an existing state lock")
+                self.assertIn(str(lock_path), str(caught.exception))
+                self.assertIn(holder, str(caught.exception))
+                self.assertEqual(lock_path.read_text(encoding="utf-8").strip(), holder)
+            self.assertFalse(lock_path.exists())
+
+            # 5. Concurrent writes serialized cleanly without lost updates.
+            agent_ids = [f"agent{i}" for i in range(8)]
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(lambda aid: agent.set_consent(repo_b, aid, cfg_dir=cfg), agent_ids))
+            self.assertTrue(all(r["ok"] for r in results))
+            self.assertEqual(sorted(agent.get_project_state(repo_b, cfg_dir=cfg)["consented"]), sorted(agent_ids))
+
+            # 6. Corrupted state.json causes commands to fail without overwriting the file.
+            state_path = cfg / "state.json"
+            for bad_bytes in (b"{broken json", b"[]", b'{"version": 1, "projects": []}'):
+                with self.subTest(bad_state=bad_bytes):
+                    state_path.write_bytes(bad_bytes)
+                    for cmd_args in (
+                        ("status", str(repo_a)),
+                        ("consent", str(repo_a), "codex"),
+                        ("prefer", str(repo_a), "--reviewer", "codex"),
+                        ("fallback", str(repo_a), "--revoke"),
+                        ("save", "x1", "--readonly-args", "--ro"),
+                    ):
+                        rc_bad, err_bad = run_script("agent.py", *cmd_args, env_extra=env)
+                        self.assertEqual(rc_bad, 1, (cmd_args, err_bad))
+                        self.assertFalse(err_bad["ok"])
+                        self.assertEqual(state_path.read_bytes(), bad_bytes)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

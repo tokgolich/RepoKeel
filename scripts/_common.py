@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -58,6 +59,17 @@ def assert_safe_write_path(root: Path, target: Path, allow_git_dir: Path | None 
         if cur == cur.parent:
             break
         cur = cur.parent
+
+
+def config_dir() -> Path:
+    """Resolve user config directory: REPOKEEL_CONFIG_DIR -> $XDG_CONFIG_HOME/repokeel -> ~/.config/repokeel."""
+    explicit = os.environ.get("REPOKEEL_CONFIG_DIR", "")
+    if explicit:
+        return Path(os.path.expanduser(explicit))
+    xdg = os.environ.get("XDG_CONFIG_HOME", "")
+    if xdg:
+        return Path(os.path.expanduser(xdg)) / "repokeel"
+    return Path.home() / ".config" / "repokeel"
 
 
 def main_worktree_root(repo: Path) -> Path | None:
