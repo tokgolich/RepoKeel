@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Lightweight multi-agent dispatcher for RepoKeel (v2.2.1).
+"""Lightweight multi-agent dispatcher for RepoKeel (v2.7.0).
 
 Security & reliability guarantees:
-- Passes prompts via stdin (never via CLI args) to avoid Windows .cmd truncation/injection
-- Grants explicit write flags in `work` mode (codex --sandbox workspace-write, claude --permission-mode acceptEdits)
+- Data-driven command templates via scripts/agent.py (no per-Agent branching, no shell=True)
+- Per-project user consent gate before probing or sending any repository content
+- Automatic capability probing in an isolated temporary Git repo before first invocation
+- Capability-aware review diff delivery (inline truncated / inline full / 0600 external temp file)
 - Validates task card path inside repo, strict task ID format, and real git worktree registration
 - Auto-claims or verifies active claim before `work`, and checks post-run changes against `write_scope`
 - `review` uses `git diff HEAD` + untracked file list + strict `--base` validation
 - Read-only verification uses file path + SHA256 content hashes (not just `git status` labels)
+- Never interactive (no input()); `work` and `ask` never auto-switch agents
 """
 
 from __future__ import annotations
@@ -25,14 +28,15 @@ import tempfile
 import unicodedata
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_DIR = SCRIPT_DIR.parent
 DEFAULT_AGENTS_FILE = SKILL_DIR / "agents.json"
-USER_AGENTS_FILE = Path.home() / ".config" / "repokeel" / "agents.json"
 REVIEW_TEMPLATE = SKILL_DIR / "templates" / "REVIEW.md"
 
 sys.path.insert(0, str(SCRIPT_DIR))
+import agent  # noqa: E402
 import claim  # noqa: E402
 from _common import (  # noqa: E402
     SPEC_EMBED_LIMIT,
@@ -41,36 +45,175 @@ from _common import (  # noqa: E402
     ensure_utf8_stdio,
     load_spec_bundle,
     main_worktree_root,
-    split_card,
     parse_card_field,
+    split_card,
     validate_task_id,
 )
 
 SKIP_HASH_DIRS = {".git", "node_modules", "target", "__pycache__", ".venv", "venv", ".worktrees"}
+DIFF_INLINE_TRUNCATE_CHARS = 24_000
+ARG_LIMIT_WINDOWS_CHARS = 30_000
+ARG_LIMIT_POSIX_BYTES = 100_000
 
 
-def load_agents() -> dict[str, dict]:
-    agents: dict[str, dict] = {}
-    for cfg in (DEFAULT_AGENTS_FILE, USER_AGENTS_FILE):
-        if cfg.is_file():
-            data = json.loads(cfg.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                for item in data:
-                    if isinstance(item, dict) and "id" in item:
-                        agents[item["id"]] = item
-    return agents
+def _consent_bypass_enabled() -> bool:
+    # Test-only hook: skip per-project consent gate ONLY when REPOKEEL_TEST_CONSENT_ALL=1.
+    return os.environ.get("REPOKEEL_TEST_CONSENT_ALL") == "1"
 
 
-def find_binary(agent_cfg: dict) -> str | None:
-    for name in agent_cfg.get("find", []):
-        p = shutil.which(name)
-        if p:
-            return p
-    for raw in agent_cfg.get("paths", []):
-        expanded = Path(os.path.expanduser(raw))
-        if expanded.is_file() and os.access(expanded, os.X_OK):
-            return str(expanded)
-    return None
+def _normalize_agent_id(raw: str) -> str:
+    """Strip multi-instance '#n' suffix from a card owner (e.g. 'codex#1' -> 'codex')."""
+    if not raw:
+        return ""
+    return raw.split("#", 1)[0].strip()
+
+
+def _agent_vendor(agent_id: str, agents: dict[str, dict[str, Any]]) -> str:
+    """Return configured vendor for agent_id (falls back to KNOWN_KIND_TEMPLATES)."""
+    aid = _normalize_agent_id(agent_id)
+    if not aid:
+        return ""
+    cfg = agents.get(aid)
+    if cfg is not None:
+        try:
+            resolved = agent.resolve_template(cfg)
+            vendor = resolved.get("vendor")
+            if isinstance(vendor, str) and vendor:
+                return vendor
+        except ValueError:
+            vendor = cfg.get("vendor")
+            if isinstance(vendor, str) and vendor:
+                return vendor
+    known = agent.KNOWN_KIND_TEMPLATES.get(aid)
+    if known and isinstance(known.get("vendor"), str):
+        return known["vendor"]
+    return ""
+
+
+def _probe_summary(probe_res: dict[str, Any]) -> dict[str, Any]:
+    rec = probe_res.get("probe") or {}
+    summary: dict[str, Any] = {
+        "ran": not bool(probe_res.get("cached", False)),
+        "cached": bool(probe_res.get("cached", False)),
+        "ok": bool(probe_res.get("ok")),
+        "readonly_ok": rec.get("readonly_ok"),
+        "write_ok": rec.get("write_ok"),
+        "can_read_files": rec.get("can_read_files"),
+        "can_run_commands": rec.get("can_run_commands"),
+        "can_read_external": rec.get("can_read_external"),
+    }
+    if probe_res.get("reason"):
+        summary["reason"] = probe_res["reason"]
+    if probe_res.get("error"):
+        summary["error"] = probe_res["error"]
+    return summary
+
+
+def build_alternatives(
+    repo: Path,
+    agents: dict[str, dict[str, Any]],
+    state: dict[str, Any],
+    *,
+    exclude: set[str] | None = None,
+    implementer: str = "",
+    readonly: bool = True,
+) -> list[dict[str, Any]]:
+    """Build ranked replacement agent candidates per design section 1.5 (Q2):
+    1. Consented in this project AND different vendor from implementer
+    2. Consented in this project
+    3. Installed locally, not yet consented (requires asking the user)
+    Within each tier, project-selected agents (preferred reviewer, fallback order) rank first.
+    """
+    excluded = set(exclude or ())
+    proj = agent.get_project_state(repo, state=state)
+    consented = set(proj["consented"])
+    preferred = proj.get("reviewer") or ""
+    fallback_order = list(proj.get("fallback", []))
+    impl_vendor = _agent_vendor(implementer, agents)
+
+    ranked: list[tuple[tuple[int, int, int, int, str], dict[str, Any]]] = []
+    for aid, cfg in agents.items():
+        if aid in excluded:
+            continue
+        binary = agent.find_binary(cfg)
+        if not binary:
+            continue
+        try:
+            resolved = agent.resolve_template(cfg)
+        except ValueError:
+            continue
+        if not readonly and resolved.get("readonly_args") is not None and resolved.get("write_args") is None:
+            continue
+        probe = agent.get_valid_probe(state, aid, cfg, binary)
+        if probe is not None:
+            if readonly and probe.get("readonly_ok") is False:
+                continue
+            if not readonly and probe.get("write_ok") is False:
+                continue
+        vendor = str(resolved.get("vendor") or "")
+        is_cons = aid in consented
+        diff_vendor = bool(impl_vendor and vendor and vendor.lower() != impl_vendor.lower())
+        if is_cons and diff_vendor:
+            tier = 0
+        elif is_cons:
+            tier = 1
+        else:
+            tier = 2
+        pref_rank = 0 if aid == preferred else 1
+        fb_rank = fallback_order.index(aid) if aid in fallback_order else len(fallback_order)
+        vendor_tie = 0 if diff_vendor else 1
+        sort_key = (tier, pref_rank, fb_rank, vendor_tie, aid)
+        ranked.append((
+            sort_key,
+            {
+                "id": aid,
+                "name": cfg.get("name", aid),
+                "vendor": vendor,
+                "consented": is_cons,
+                "different_vendor": diff_vendor,
+                "preferred": aid == preferred,
+                "needs_consent": not is_cons,
+                "probed": probe is not None,
+                "binary": binary,
+            },
+        ))
+
+    ranked.sort(key=lambda item: item[0])
+    return [item[1] for item in ranked]
+
+
+def _failure_result(
+    agent_id: str,
+    cwd: Path,
+    reason: str,
+    detail: str,
+    *,
+    alternatives: list[dict[str, Any]],
+    returncode: int | None = None,
+    stdout: str = "",
+    stderr: str = "",
+    readonly_violation: bool = False,
+    mutated_files: list[str] | None = None,
+    probe: dict[str, Any] | None = None,
+    diff_delivery: str | None = None,
+) -> dict[str, Any]:
+    res: dict[str, Any] = {
+        "ok": False,
+        "agent": agent_id,
+        "cwd": str(cwd),
+        "returncode": returncode,
+        "readonly_violation": readonly_violation,
+        "mutated_files": (mutated_files or [])[:20],
+        "stdout": stdout,
+        "stderr": stderr,
+        "failure": {"reason": reason, "detail": detail},
+        "alternatives": alternatives,
+    }
+    if probe is not None:
+        res["probe"] = probe
+    if diff_delivery is not None:
+        res["diff_delivery"] = diff_delivery
+    return res
 
 
 def snapshot_tree_hashes(repo: Path, max_files: int = 2000) -> dict[str, str]:
@@ -93,36 +236,6 @@ def snapshot_tree_hashes(repo: Path, max_files: int = 2000) -> dict[str, str]:
             if count >= max_files:
                 return hashes
     return hashes
-
-
-def build_command(agent_cfg: dict, binary: str, readonly: bool, model: str = "") -> list[str]:
-    """Construct CLI invocation reading prompt from stdin (safe on all platforms)."""
-    kind = agent_cfg.get("kind", "generic")
-    if kind == "codex":
-        cmd = [binary, "exec", "--skip-git-repo-check"]
-        cmd.extend(["--sandbox", "read-only" if readonly else "workspace-write"])
-        if model:
-            cmd.extend(["--model", model])
-        cmd.append("-")  # Read prompt from stdin
-        return cmd
-    if kind == "claude":
-        cmd = [binary, "-p"]
-        if model:
-            cmd.extend(["--model", model])
-        if readonly:
-            cmd.extend(["--tools", "Read,Grep,Glob"])
-        else:
-            cmd.extend(["--permission-mode", "acceptEdits"])
-        return cmd
-    if kind == "gemini":
-        cmd = [binary]
-        if model:
-            cmd.extend(["-m", model])
-        if not readonly:
-            cmd.append("--yolo")
-        return cmd
-    raw_args = agent_cfg.get("args", [])
-    return [binary] + [a.replace("{model}", model) for a in raw_args if "{prompt}" not in a]
 
 
 def parse_card(card_path: Path) -> dict:
@@ -199,8 +312,8 @@ def card_spec_ref(card_path: Path) -> str:
         raise RuntimeError(str(exc)) from exc
 
 
-def review_card_and_spec(repo: Path, card: str) -> str:
-    """Card + spec section of a review brief, resolved with the main checkout as the authority.
+def _review_card_and_owner(repo: Path, card: str) -> tuple[str, str]:
+    """Resolve authoritative task card + spec section and return (brief_note, card_owner).
 
     OSS mode ignores tasks/ and docs/internal/, so a task worktree usually lacks the card and its spec and
     they are read from the main (coordination) checkout. When both checkouts hold a copy, they must agree
@@ -245,6 +358,10 @@ def review_card_and_spec(repo: Path, card: str) -> str:
         )
     card_root = next(r for r in roots if r in found)  # main checkout first: it is the authority
     cp = found[card_root]
+    try:
+        card_owner = parse_card_field(cp, "owner")
+    except CardFieldError as exc:
+        raise RuntimeError(str(exc)) from exc
     origin = "" if card_root == repo else (f"，读取自主工作区 {card_root}" if card_root == main_root else f"，读取自 {card_root}")
     note = f"\n关联任务卡（{rel.as_posix()}{origin}）：\n{cp.read_text(encoding='utf-8', errors='ignore')[:4000]}\n"
     spec_ref = refs[card_root]
@@ -264,6 +381,11 @@ def review_card_and_spec(repo: Path, card: str) -> str:
                     )
         spec_root = holders[0] if holders else card_root
         note += "\n" + spec_brief(spec_root, spec_ref, for_review=True)
+    return note, card_owner
+
+
+def review_card_and_spec(repo: Path, card: str) -> str:
+    note, _ = _review_card_and_owner(repo, card)
     return note
 
 
@@ -328,42 +450,228 @@ def get_registered_worktrees(repo: Path) -> dict[Path, str]:
     return wts
 
 
-def invoke_agent(
+def _prepare_agent(
     agent_id: str,
     cwd: Path,
+    *,
+    readonly: bool,
+    implementer: str = "",
+    exclude_alternatives: set[str] | None = None,
+    project_repo: Path | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Run pre-invocation gates in order: binary lookup -> consent check -> auto-probe -> capability gate.
+
+    Returns (prepared_context, None) on success, or (None, failure_result) on rejection.
+    """
+    repo_for_project = project_repo if project_repo is not None else cwd
+    test_override = os.environ.get("REPOKEEL_TEST_DISPATCH_CMD", "")
+    agents = agent.load_agents()
+    state = agent.load_state()
+    excl = set(exclude_alternatives or ()) | {agent_id}
+
+    if test_override:
+        if not _consent_bypass_enabled() and not agent.is_consented(repo_for_project, agent_id, state=state):
+            alts = build_alternatives(repo_for_project, agents, state, exclude=excl, implementer=implementer, readonly=readonly)
+            pkey = agent.project_key(repo_for_project)
+            return None, _failure_result(
+                agent_id,
+                cwd,
+                "needs_consent",
+                f"Agent '{agent_id}' is not consented for project '{pkey}'. Ask the user and run `agent.py consent <repo> {agent_id}`.",
+                alternatives=alts,
+            )
+        return {
+            "test_override": test_override,
+            "agent_id": agent_id,
+            "agent_cfg": agents.get(agent_id),
+            "binary": None,
+            "agents": agents,
+            "state": state,
+            "probe_record": None,
+            "probe_summary": None,
+        }, None
+
+    # 1. Binary lookup
+    agent_cfg = agents.get(agent_id)
+    if agent_cfg is None:
+        alts = build_alternatives(repo_for_project, agents, state, exclude=excl, implementer=implementer, readonly=readonly)
+        return None, _failure_result(
+            agent_id,
+            cwd,
+            "not_installed",
+            f"Unknown agent '{agent_id}'. Configured agents: {sorted(agents.keys())}",
+            alternatives=alts,
+        )
+    binary = agent.find_binary(agent_cfg)
+    if not binary:
+        alts = build_alternatives(repo_for_project, agents, state, exclude=excl, implementer=implementer, readonly=readonly)
+        return None, _failure_result(
+            agent_id,
+            cwd,
+            "not_installed",
+            f"Agent CLI '{agent_id}' is not installed or not found in PATH or common directories.",
+            alternatives=alts,
+        )
+
+    # 2. Per-project consent gate (before any probe or sending any content)
+    if not _consent_bypass_enabled() and not agent.is_consented(repo_for_project, agent_id, state=state):
+        alts = build_alternatives(repo_for_project, agents, state, exclude=excl, implementer=implementer, readonly=readonly)
+        pkey = agent.project_key(repo_for_project)
+        return None, _failure_result(
+            agent_id,
+            cwd,
+            "needs_consent",
+            f"Agent '{agent_id}' is not consented for project '{pkey}'. Ask the user and run `agent.py consent <repo> {agent_id}`.",
+            alternatives=alts,
+        )
+
+    # 3. Cached probe check / automatic probe
+    probe_rec = agent.get_valid_probe(state, agent_id, agent_cfg, binary)
+    need_probe = probe_rec is None or (not readonly and probe_rec.get("write_ok") is None)
+    probe_sum: dict[str, Any] | None = None
+    if need_probe:
+        probe_res = agent.probe_agent(agent_id, check_write=not readonly)
+        probe_sum = _probe_summary(probe_res)
+        state = agent.load_state()
+        if not probe_res.get("ok"):
+            alts = build_alternatives(repo_for_project, agents, state, exclude=excl, implementer=implementer, readonly=readonly)
+            detail = str(probe_res.get("error") or probe_res.get("reason") or f"Probe failed for agent '{agent_id}'.")
+            return None, _failure_result(
+                agent_id,
+                cwd,
+                "probe_failed",
+                detail,
+                alternatives=alts,
+                probe=probe_sum,
+            )
+        probe_rec = probe_res.get("probe") or {}
+
+    # 4. Capability gate
+    if readonly and not probe_rec.get("readonly_ok"):
+        alts = build_alternatives(repo_for_project, agents, state, exclude=excl, implementer=implementer, readonly=readonly)
+        return None, _failure_result(
+            agent_id,
+            cwd,
+            "readonly_unverified",
+            f"Agent '{agent_id}' failed read-only verification (probe readonly_ok=False); refusing read-only invocation.",
+            alternatives=alts,
+            probe=probe_sum,
+        )
+    if not readonly and not probe_rec.get("write_ok"):
+        alts = build_alternatives(repo_for_project, agents, state, exclude=excl, implementer=implementer, readonly=readonly)
+        extra = f" ({probe_sum['error']})" if probe_sum and probe_sum.get("error") else ""
+        return None, _failure_result(
+            agent_id,
+            cwd,
+            "write_unverified",
+            f"Agent '{agent_id}' failed write capability verification (probe write_ok=False){extra}.",
+            alternatives=alts,
+            probe=probe_sum,
+        )
+
+    return {
+        "test_override": "",
+        "agent_id": agent_id,
+        "agent_cfg": agent_cfg,
+        "binary": binary,
+        "agents": agents,
+        "state": state,
+        "probe_record": probe_rec,
+        "probe_summary": probe_sum,
+    }, None
+
+
+def _execute_prepared(
+    prepared: dict[str, Any],
+    cwd: Path,
     prompt: str,
+    *,
     readonly: bool,
     timeout: int,
     model: str = "",
-) -> dict:
-    test_override = os.environ.get("REPOKEEL_TEST_DISPATCH_CMD", "")
-    if test_override:
-        cmd = [sys.executable, "-c", test_override]
+    implementer: str = "",
+    exclude_alternatives: set[str] | None = None,
+    project_repo: Path | None = None,
+    diff_delivery: str | None = None,
+) -> dict[str, Any]:
+    """Expand template and execute an already-prepared agent with hash checks, timeout and stderr clipping."""
+    agent_id = str(prepared["agent_id"])
+    repo_for_project = project_repo if project_repo is not None else cwd
+    excl = set(exclude_alternatives or ()) | {agent_id}
+    probe_sum = prepared.get("probe_summary")
+
+    if prepared["test_override"]:
+        cmd = [sys.executable, "-c", prepared["test_override"]]
+        stdin_prompt: str | None = prompt
     else:
-        agents = load_agents()
-        if agent_id not in agents:
-            raise RuntimeError(f"Unknown agent '{agent_id}'. Available: {sorted(agents.keys())}")
-        binary = find_binary(agents[agent_id])
-        if not binary:
-            raise RuntimeError(f"Agent CLI '{agent_id}' is not installed or not found in PATH.")
-        if os.name == "nt" and binary.lower().endswith((".cmd", ".bat")):
-            raise RuntimeError(f"Refusing direct Windows batch wrapper '{binary}'; configure node entrypoint in agents.json.")
-        cmd = build_command(agents[agent_id], binary, readonly=readonly, model=model)
+        try:
+            cmd, stdin_prompt = agent.expand_template(
+                prepared["agent_cfg"],
+                prepared["binary"],
+                prompt,
+                readonly=readonly,
+                model=model,
+            )
+        except ValueError as exc:
+            alts = build_alternatives(
+                repo_for_project, prepared["agents"], prepared["state"],
+                exclude=excl, implementer=implementer, readonly=readonly,
+            )
+            return _failure_result(
+                agent_id,
+                cwd,
+                "template_error",
+                str(exc),
+                alternatives=alts,
+                probe=probe_sum,
+                diff_delivery=diff_delivery,
+            )
 
     before_hashes = snapshot_tree_hashes(cwd) if readonly else {}
+    run_kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+        "shell": False,
+    }
+    if stdin_prompt is None:
+        run_kwargs["stdin"] = subprocess.DEVNULL
+    else:
+        run_kwargs["input"] = stdin_prompt
+
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cwd),
-            input=prompt,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
+        proc = subprocess.run(cmd, **run_kwargs)
+    except subprocess.TimeoutExpired:
+        alts = build_alternatives(
+            repo_for_project, prepared["agents"], prepared["state"],
+            exclude=excl, implementer=implementer, readonly=readonly,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"Agent '{agent_id}' timed out after {timeout}s.") from exc
+        return _failure_result(
+            agent_id,
+            cwd,
+            "timeout",
+            f"Agent '{agent_id}' timed out after {timeout}s.",
+            alternatives=alts,
+            probe=probe_sum,
+            diff_delivery=diff_delivery,
+        )
+    except OSError as exc:
+        alts = build_alternatives(
+            repo_for_project, prepared["agents"], prepared["state"],
+            exclude=excl, implementer=implementer, readonly=readonly,
+        )
+        return _failure_result(
+            agent_id,
+            cwd,
+            "exec_error",
+            f"Failed to execute agent '{agent_id}': {exc}",
+            alternatives=alts,
+            probe=probe_sum,
+            diff_delivery=diff_delivery,
+        )
 
     mutated_files: list[str] = []
     if readonly:
@@ -371,16 +679,96 @@ def invoke_agent(
         all_keys = set(before_hashes) | set(after_hashes)
         mutated_files = sorted(k for k in all_keys if before_hashes.get(k) != after_hashes.get(k))
 
-    return {
-        "ok": proc.returncode == 0 and len(mutated_files) == 0,
+    stderr_clipped = clip_stderr(proc.stderr) if proc.returncode != 0 else ""
+    stdout_text = proc.stdout.strip()
+
+    if mutated_files:
+        alts = build_alternatives(
+            repo_for_project, prepared["agents"], prepared["state"],
+            exclude=excl, implementer=implementer, readonly=readonly,
+        )
+        return _failure_result(
+            agent_id,
+            cwd,
+            "readonly_violation",
+            f"Read-only agent '{agent_id}' mutated working-tree files: {mutated_files[:5]}",
+            alternatives=alts,
+            returncode=proc.returncode,
+            stdout=stdout_text,
+            stderr=stderr_clipped,
+            readonly_violation=True,
+            mutated_files=mutated_files,
+            probe=probe_sum,
+            diff_delivery=diff_delivery,
+        )
+
+    if proc.returncode != 0:
+        alts = build_alternatives(
+            repo_for_project, prepared["agents"], prepared["state"],
+            exclude=excl, implementer=implementer, readonly=readonly,
+        )
+        detail = stderr_clipped or f"Agent '{agent_id}' exited with code {proc.returncode}."
+        return _failure_result(
+            agent_id,
+            cwd,
+            "nonzero_exit",
+            detail,
+            alternatives=alts,
+            returncode=proc.returncode,
+            stdout=stdout_text,
+            stderr=stderr_clipped,
+            probe=probe_sum,
+            diff_delivery=diff_delivery,
+        )
+
+    res: dict[str, Any] = {
+        "ok": True,
         "agent": agent_id,
         "cwd": str(cwd),
         "returncode": proc.returncode,
-        "readonly_violation": len(mutated_files) > 0,
-        "mutated_files": mutated_files[:20],
-        "stdout": proc.stdout.strip(),
-        "stderr": clip_stderr(proc.stderr) if proc.returncode != 0 else "",
+        "readonly_violation": False,
+        "mutated_files": [],
+        "stdout": stdout_text,
+        "stderr": "",
     }
+    if probe_sum is not None:
+        res["probe"] = probe_sum
+    if diff_delivery is not None:
+        res["diff_delivery"] = diff_delivery
+    return res
+
+
+def invoke_agent(
+    agent_id: str,
+    cwd: Path,
+    prompt: str,
+    readonly: bool,
+    timeout: int,
+    model: str = "",
+    *,
+    implementer: str = "",
+    project_repo: Path | None = None,
+) -> dict[str, Any]:
+    prepared, failure = _prepare_agent(
+        agent_id,
+        cwd,
+        readonly=readonly,
+        implementer=implementer,
+        project_repo=project_repo,
+    )
+    if failure is not None:
+        return failure
+    assert prepared is not None
+    return _execute_prepared(
+        prepared,
+        cwd,
+        prompt,
+        readonly=readonly,
+        timeout=timeout,
+        model=model,
+        implementer=implementer,
+        project_repo=project_repo,
+    )
 
 
 def clip_stderr(text: str, head: int = 200, tail: int = 800) -> str:
@@ -391,21 +779,26 @@ def clip_stderr(text: str, head: int = 200, tail: int = 800) -> str:
     return f"{text[:head]}\n…（中间省略 {len(text) - head - tail} 字）…\n{text[-tail:]}"
 
 
-def cmd_scan() -> dict:
-    agents = load_agents()
+def cmd_scan() -> dict[str, Any]:
+    agents = agent.load_agents()
+    state = agent.load_state()
     found = []
     for aid, cfg in agents.items():
-        binary = find_binary(cfg)
+        binary = agent.find_binary(cfg)
+        probe = agent.get_valid_probe(state, aid, cfg, binary)
+        vendor = _agent_vendor(aid, agents)
         found.append({
             "id": aid,
             "name": cfg.get("name", aid),
+            "vendor": vendor,
             "installed": bool(binary),
             "binary": binary or "",
+            "probed": probe is not None,
         })
     return {"ok": True, "action": "scan", "agents": found}
 
 
-def cmd_ask(args: argparse.Namespace) -> dict:
+def cmd_ask(args: argparse.Namespace) -> dict[str, Any]:
     repo = Path(args.repo).resolve()
     prompt = (
         "【只读咨询模式】严禁修改任何文件、严禁执行 git commit、严禁转派给其他 Agent。\n\n"
@@ -414,6 +807,7 @@ def cmd_ask(args: argparse.Namespace) -> dict:
     )
     if args.dry_run:
         return {"ok": True, "action": "ask", "dry_run": True, "to": args.to, "prompt": prompt}
+    # ask never auto-switches agents; invoke_agent returns failure + alternatives on rejection/error.
     res = invoke_agent(args.to, repo, prompt, readonly=True, timeout=args.timeout, model=args.model)
     res["action"] = "ask"
     return res
@@ -581,7 +975,7 @@ def update_worker_card(repo: Path, card_path: Path, tid: str, worker: str, resul
     return update
 
 
-def cmd_work(args: argparse.Namespace) -> dict:
+def cmd_work(args: argparse.Namespace) -> dict[str, Any]:
     repo = Path(args.repo).resolve()
     card_path = (repo / args.card).resolve()
     try:
@@ -603,46 +997,20 @@ def cmd_work(args: argparse.Namespace) -> dict:
     if cur_owner and cur_owner != args.to and not cur_owner.startswith(args.to + "#"):
         raise RuntimeError(f"Task {tid} is already owned by '{cur_owner}'; refusing dispatch to '{args.to}'.")
 
-    # Auto-claim if unclaimed (unless --dry-run)
-    claimed = False
-    if not cur_owner and not args.dry_run:
-        r_claim = subprocess.run(
-            [sys.executable, str(SCRIPT_DIR / "claim.py"), "claim", str(repo), rel_card, "--agent", args.to],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-        )
-        if r_claim.returncode != 0:
-            raise RuntimeError(f"Auto-claim failed before dispatch: {r_claim.stdout.strip() or r_claim.stderr.strip()}")
-        claimed = True
-
     scopes = [str(s) for s in (card.get("scopes") or [])]
     scope_str = ", ".join(scopes) if scopes else "（按任务卡约定）"
+    implementer = _normalize_agent_id(cur_owner)
 
+    # Validate worktree path before any side effects (even on --dry-run)
     work_dir = repo
-    worktree_created = False
+    wt_root = (repo / ".worktrees").resolve()
+    wt_path = (wt_root / tid).resolve()
     if args.worktree:
-        wt_root = (repo / ".worktrees").resolve()
-        wt_path = (wt_root / tid).resolve()
         if not wt_path.is_relative_to(wt_root):
             raise RuntimeError(f"Invalid worktree target outside .worktrees/: {wt_path}")
-        branch = f"agent/{args.to}/{tid}"
         registered = get_registered_worktrees(repo)
-        if wt_path.exists():
-            if wt_path not in registered:
-                raise RuntimeError(f"Existing path '{wt_path}' is NOT a registered git worktree of this repo.")
-        elif not args.dry_run:
-            wt_root.mkdir(parents=True, exist_ok=True)
-            r_wt = subprocess.run(
-                ["git", "worktree", "add", str(wt_path), "-b", branch],
-                cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace",
-            )
-            if r_wt.returncode != 0:
-                r_wt2 = subprocess.run(
-                    ["git", "worktree", "add", str(wt_path), branch],
-                    cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace",
-                )
-                if r_wt2.returncode != 0:
-                    raise RuntimeError(f"Failed to create worktree {wt_path}: {r_wt2.stderr.strip()}")
-            worktree_created = True
+        if wt_path.exists() and wt_path not in registered:
+            raise RuntimeError(f"Existing path '{wt_path}' is NOT a registered git worktree of this repo.")
         work_dir = wt_path
 
     prompt = (
@@ -670,10 +1038,64 @@ def cmd_work(args: argparse.Namespace) -> dict:
             "prompt": prompt,
         }
 
+    # Pre-invocation gates (install / consent / write probe) run BEFORE auto-claim or worktree creation
+    # so a refused dispatch leaves zero side effects. `work` never auto-switches agents.
+    prepared, failure = _prepare_agent(
+        args.to,
+        repo,
+        readonly=False,
+        implementer=implementer,
+        project_repo=repo,
+    )
+    if failure is not None:
+        failure["action"] = "work"
+        failure["task_id"] = tid
+        failure["auto_claimed"] = False
+        failure["worktree_created"] = False
+        return failure
+    assert prepared is not None
+
+    # Auto-claim if unclaimed
+    claimed = False
+    if not cur_owner:
+        r_claim = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "claim.py"), "claim", str(repo), rel_card, "--agent", args.to],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        if r_claim.returncode != 0:
+            raise RuntimeError(f"Auto-claim failed before dispatch: {r_claim.stdout.strip() or r_claim.stderr.strip()}")
+        claimed = True
+
+    worktree_created = False
+    if args.worktree and not wt_path.exists():
+        branch = f"agent/{args.to}/{tid}"
+        wt_root.mkdir(parents=True, exist_ok=True)
+        r_wt = subprocess.run(
+            ["git", "worktree", "add", str(wt_path), "-b", branch],
+            cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        if r_wt.returncode != 0:
+            r_wt2 = subprocess.run(
+                ["git", "worktree", "add", str(wt_path), branch],
+                cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            if r_wt2.returncode != 0:
+                raise RuntimeError(f"Failed to create worktree {wt_path}: {r_wt2.stderr.strip()}")
+        worktree_created = True
+
     # Determine the coordination location before the worker can change the checkout.
     is_git = (repo / ".git").exists() or claim.run_git(repo, ["rev-parse", "--is-inside-work-tree"]).returncode == 0
     lock_dir = claim.get_lock_dir(repo, is_git)
-    res = invoke_agent(args.to, work_dir, prompt, readonly=False, timeout=args.timeout, model=args.model)
+    res = _execute_prepared(
+        prepared,
+        work_dir,
+        prompt,
+        readonly=False,
+        timeout=args.timeout,
+        model=args.model,
+        implementer=implementer,
+        project_repo=repo,
+    )
     changed, scope_error = changed_paths(work_dir) if is_git else ([], "")
     scope_violations = [path for path in changed if not path_in_scopes(path, scopes)]
     res["action"] = "work"
@@ -688,7 +1110,116 @@ def cmd_work(args: argparse.Namespace) -> dict:
     return res
 
 
-def cmd_review(args: argparse.Namespace) -> dict:
+def _exceeds_arg_limit(argv: list[str], *, is_windows: bool | None = None) -> bool:
+    """Check whether passing argv exceeds OS CLI argument length limits (design section 1.5)."""
+    win = (os.name == "nt") if is_windows is None else is_windows
+    if win:
+        total_chars = sum(len(a) for a in argv) + max(len(argv) - 1, 0)
+        return total_chars > ARG_LIMIT_WINDOWS_CHARS
+    total_bytes = sum(len(a.encode("utf-8")) for a in argv)
+    return total_bytes > ARG_LIMIT_POSIX_BYTES
+
+
+def _write_external_review_file(content: str, repo: Path) -> Path:
+    """Write the complete review brief to a 0600 temporary file outside the repository."""
+    repo_res = repo.resolve()
+    main_res = (main_worktree_root(repo) or repo).resolve()
+    tmp_root = Path(tempfile.gettempdir()).resolve()
+    if tmp_root.is_relative_to(repo_res) or tmp_root.is_relative_to(main_res):
+        raise RuntimeError(f"Temporary directory '{tmp_root}' lies inside repository; refusing to write external review file")
+    fd, raw_path = tempfile.mkstemp(prefix="repokeel-review-", suffix=".md", dir=str(tmp_root))
+    path = Path(raw_path)
+    try:
+        if os.name != "nt":
+            os.chmod(path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            fd = -1
+            stream.write(content)
+        return path
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _cleanup_temp_file(path: Path) -> str:
+    """Delete a temporary review file; return error message if deletion fails."""
+    try:
+        path.unlink()
+        return ""
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        return f"Failed to delete temporary review file {path}: {exc}"
+
+
+def _format_review_prompt(
+    repo: Path,
+    base_line: str,
+    card_note: str,
+    untracked_block: str,
+    rubric: str,
+    diff_body: str,
+) -> str:
+    return (
+        "【RepoKeel 独立只读审查】严禁修改任何代码文件、严禁执行 git commit。\n"
+        f"工作目录：{repo}\n"
+        f"{base_line}"
+        f"{card_note}{untracked_block}\n"
+        f"请严格按以下审查规范输出结论：\n{rubric}\n\n"
+        f"待审查 Diff：\n```diff\n{diff_body or '(no tracked diff found; inspect working tree as needed)'}\n```\n"
+    )
+
+
+def _format_external_file_prompt(repo: Path, temp_file: Path) -> str:
+    return (
+        "【RepoKeel 独立只读审查】严禁修改任何代码文件、严禁执行 git commit。\n"
+        f"工作目录：{repo}\n"
+        "由于待审查完整 Diff 超过命令行参数长度上限，完整审查单（含 Diff 基线、关联任务卡、规格、审查规范与完整 Diff）"
+        f"已写入仓库外的临时文件：\n`{temp_file}`\n\n"
+        "请先完整读取该文件，再严格按其中的审查规范与验收标准输出审查结论。\n"
+    )
+
+
+def untracked_as_diff(repo: Path, files: list[str]) -> str:
+    """Render untracked files as new-file diff hunks for reviewers that can neither run commands nor read files.
+
+    Such reviewers only see what the brief contains; without this, new modules would be silently unreviewed.
+    """
+    parts: list[str] = []
+    for rel in files:
+        path = repo / rel
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            parts.append(f"diff --git a/{rel} b/{rel}\nnew file (unreadable: {exc})")
+            continue
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            parts.append(f"diff --git a/{rel} b/{rel}\nnew file\nBinary file {rel} ({len(data)} bytes) not shown")
+            continue
+        lines = text.splitlines()
+        body = "\n".join("+" + line for line in lines)
+        parts.append(
+            f"diff --git a/{rel} b/{rel}\nnew file\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(lines)} @@\n{body}"
+        )
+    return "\n".join(parts)
+
+
+def _truncate_diff_for_cmd_agent(raw_diff: str, diff_cmd: list[str]) -> tuple[str, bool, str]:
+    if len(raw_diff) > DIFF_INLINE_TRUNCATE_CHARS:
+        hint = " ".join(diff_cmd)
+        txt = raw_diff[:DIFF_INLINE_TRUNCATE_CHARS] + f"\n... [diff truncated at 24KB; run `{hint}` for full diff] ..."
+        return txt, True, "inline_truncated"
+    return raw_diff, False, "inline_full"
+
+
+def cmd_review(args: argparse.Namespace) -> dict[str, Any]:
     repo = Path(args.repo).resolve()
     if args.base:
         r_chk = subprocess.run(["git", "rev-parse", "--verify", args.base], cwd=str(repo), capture_output=True, text=True)
@@ -714,11 +1245,7 @@ def cmd_review(args: argparse.Namespace) -> dict:
     )
 
     r_diff = subprocess.run(diff_cmd, cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace")
-    diff_txt = r_diff.stdout.rstrip("\n")
-    truncated = False
-    if len(diff_txt) > 24000:
-        diff_txt = diff_txt[:24000] + "\n... [diff truncated at 24KB] ..."
-        truncated = True
+    raw_diff = r_diff.stdout.rstrip("\n")
 
     # Include untracked file list so new modules are never silently skipped
     r_untracked = subprocess.run(
@@ -729,39 +1256,267 @@ def cmd_review(args: argparse.Namespace) -> dict:
 
     rubric = REVIEW_TEMPLATE.read_text(encoding="utf-8") if REVIEW_TEMPLATE.is_file() else ""
     card_note = ""
+    card_owner = ""
     if args.card:
-        card_note = review_card_and_spec(repo, args.card)
+        card_note, card_owner = _review_card_and_owner(repo, args.card)
+
+    implementer = _normalize_agent_id(card_owner) or _normalize_agent_id(args.implementer)
 
     untracked_block = ""
     if untracked_files:
         untracked_block = "\n未跟踪的新建文件（请一并审阅）：\n" + "\n".join(f"- `{u}`" for u in untracked_files[:30]) + "\n"
 
-    prompt = (
-        "【RepoKeel 独立只读审查】严禁修改任何代码文件、严禁执行 git commit。\n"
-        f"工作目录：{repo}\n"
-        f"{base_line}"
-        f"{card_note}{untracked_block}\n"
-        f"请严格按以下审查规范输出结论：\n{rubric}\n\n"
-        f"待审查 Diff：\n```diff\n{diff_txt or '(no tracked diff found; inspect working tree as needed)'}\n```\n"
-    )
+    # Resolve target reviewer (--to optional: falls back to project's remembered reviewer)
+    state = agent.load_state()
+    proj = agent.get_project_state(repo, state=state)
+    primary_id = (args.to or "").strip() or (proj.get("reviewer") or "")
+    if not primary_id:
+        agents = agent.load_agents()
+        alts = build_alternatives(repo, agents, state, implementer=implementer, readonly=True)
+        pkey = agent.project_key(repo)
+        return {
+            "ok": False,
+            "action": "review",
+            "failure": {
+                "reason": "needs_reviewer",
+                "detail": (
+                    f"No reviewer specified (--to) and no preferred reviewer remembered for project '{pkey}'. "
+                    "Ask the user to pick a reviewer and save it via `agent.py prefer <repo> --reviewer <id>`."
+                ),
+            },
+            "alternatives": alts,
+            "truncated": False,
+            "untracked_files": untracked_files,
+        }
+
     if args.dry_run:
+        diff_txt, truncated, diff_delivery = _truncate_diff_for_cmd_agent(raw_diff, diff_cmd)
+        prompt = _format_review_prompt(repo, base_line, card_note, untracked_block, rubric, diff_txt)
         return {
             "ok": True,
             "action": "review",
             "dry_run": True,
-            "to": args.to,
+            "to": primary_id,
             "diff_base": base_ref,
             "diff_base_sha": base_sha,
             "diff_bytes": len(diff_txt),
             "truncated": truncated,
+            "diff_delivery": diff_delivery,
             "untracked_files": untracked_files,
             "prompt": prompt,
         }
-    res = invoke_agent(args.to, repo, prompt, readonly=True, timeout=args.timeout, model=args.model)
-    res["action"] = "review"
-    res["truncated"] = truncated
-    res["untracked_files"] = untracked_files
-    return res
+
+    # Build candidate order: primary reviewer first, then authorized project fallback order (if any).
+    fallback_order = list(proj.get("fallback", []))
+    candidates = [primary_id]
+    for fid in fallback_order:
+        if fid not in candidates:
+            candidates.append(fid)
+
+    attempts: list[dict[str, Any]] = []
+    tried: set[str] = set()
+    last_res: dict[str, Any] | None = None
+    last_truncated = False
+
+    for cand_id in candidates:
+        tried.add(cand_id)
+        # Re-check consent and probe on every attempt (design section 5).
+        prepared, failure = _prepare_agent(
+            cand_id,
+            repo,
+            readonly=True,
+            implementer=implementer,
+            exclude_alternatives=tried,
+            project_repo=repo,
+        )
+        if failure is not None:
+            attempts.append({
+                "agent": cand_id,
+                "ok": False,
+                "returncode": failure.get("returncode"),
+                "failure": failure.get("failure"),
+                "diff_delivery": None,
+            })
+            last_res = failure
+            last_truncated = False
+            # If the explicitly requested / primary reviewer lacks consent, stop and ask the user (AC-7).
+            if cand_id == primary_id and (failure.get("failure") or {}).get("reason") == "needs_consent":
+                break
+            continue
+        assert prepared is not None
+
+        # Choose diff delivery according to this reviewer's probed capabilities (design section 1.5).
+        temp_file: Path | None = None
+        cleanup_error = ""
+        truncated = False
+        diff_delivery = "inline_full"
+        prompt_to_send = ""
+
+        if prepared["test_override"]:
+            diff_txt, truncated, diff_delivery = _truncate_diff_for_cmd_agent(raw_diff, diff_cmd)
+            prompt_to_send = _format_review_prompt(repo, base_line, card_note, untracked_block, rubric, diff_txt)
+        else:
+            probe_rec = prepared["probe_record"] or {}
+            can_run_commands = bool(probe_rec.get("can_run_commands"))
+            can_read_external = bool(probe_rec.get("can_read_external"))
+            review_diff = raw_diff
+            if not can_run_commands and not probe_rec.get("can_read_files") and untracked_files:
+                # The reviewer cannot open the listed new files itself: inline their full content.
+                extra = untracked_as_diff(repo, untracked_files)
+                review_diff = f"{raw_diff}\n{extra}" if raw_diff else extra
+            uses_stdin = agent.template_uses_stdin(prepared["agent_cfg"], readonly=True)
+
+            if can_run_commands:
+                diff_txt, truncated, diff_delivery = _truncate_diff_for_cmd_agent(raw_diff, diff_cmd)
+                prompt_to_send = _format_review_prompt(repo, base_line, card_note, untracked_block, rubric, diff_txt)
+            elif uses_stdin:
+                truncated = False
+                diff_delivery = "inline_full"
+                prompt_to_send = _format_review_prompt(repo, base_line, card_note, untracked_block, rubric, review_diff)
+            else:
+                full_prompt = _format_review_prompt(repo, base_line, card_note, untracked_block, rubric, review_diff)
+                try:
+                    test_argv, _ = agent.expand_template(
+                        prepared["agent_cfg"],
+                        prepared["binary"],
+                        full_prompt,
+                        readonly=True,
+                        model=args.model,
+                    )
+                except ValueError as exc:
+                    alts = build_alternatives(
+                        repo, prepared["agents"], prepared["state"],
+                        exclude=tried, implementer=implementer, readonly=True,
+                    )
+                    fail = _failure_result(
+                        cand_id, repo, "template_error", str(exc),
+                        alternatives=alts, probe=prepared.get("probe_summary"),
+                    )
+                    attempts.append({
+                        "agent": cand_id,
+                        "ok": False,
+                        "returncode": None,
+                        "failure": fail.get("failure"),
+                        "diff_delivery": None,
+                    })
+                    last_res = fail
+                    continue
+
+                if not _exceeds_arg_limit(test_argv):
+                    truncated = False
+                    diff_delivery = "inline_full"
+                    prompt_to_send = full_prompt
+                elif can_read_external:
+                    temp_file = _write_external_review_file(full_prompt, repo)
+                    truncated = False
+                    diff_delivery = "file"
+                    prompt_to_send = _format_external_file_prompt(repo, temp_file)
+                else:
+                    alts = build_alternatives(
+                        repo, prepared["agents"], prepared["state"],
+                        exclude=tried, implementer=implementer, readonly=True,
+                    )
+                    fail = _failure_result(
+                        cand_id,
+                        repo,
+                        "diff_undeliverable",
+                        (
+                            f"Review diff exceeds CLI argument limit for '{cand_id}', which cannot run commands "
+                            "and cannot read external files."
+                        ),
+                        alternatives=alts,
+                        probe=prepared.get("probe_summary"),
+                    )
+                    attempts.append({
+                        "agent": cand_id,
+                        "ok": False,
+                        "returncode": None,
+                        "failure": fail.get("failure"),
+                        "diff_delivery": None,
+                    })
+                    last_res = fail
+                    continue
+
+        try:
+            res = _execute_prepared(
+                prepared,
+                repo,
+                prompt_to_send,
+                readonly=True,
+                timeout=args.timeout,
+                model=args.model,
+                implementer=implementer,
+                exclude_alternatives=tried,
+                project_repo=repo,
+                diff_delivery=diff_delivery,
+            )
+        finally:
+            if temp_file is not None:
+                cleanup_error = _cleanup_temp_file(temp_file)
+
+        if cleanup_error:
+            res["temp_file_cleanup_error"] = cleanup_error
+
+        attempts.append({
+            "agent": cand_id,
+            "ok": bool(res.get("ok")),
+            "returncode": res.get("returncode"),
+            "failure": res.get("failure"),
+            "diff_delivery": diff_delivery,
+        })
+
+        if res.get("ok"):
+            res["action"] = "review"
+            res["truncated"] = truncated
+            res["untracked_files"] = untracked_files
+            res["diff_delivery"] = diff_delivery
+            if cand_id != primary_id:
+                res["attempts"] = attempts
+                first_failure = attempts[0].get("failure") or {}
+                res["reviewer_switched"] = {
+                    "from": primary_id,
+                    "to": cand_id,
+                    "reason": str(first_failure.get("reason") or "failed"),
+                }
+            return res
+
+        last_res = res
+        last_truncated = truncated
+        # Never mask a read-only violation by switching to another reviewer.
+        if res.get("readonly_violation"):
+            break
+
+    # All candidate reviewers failed
+    if len(attempts) == 1 and last_res is not None:
+        last_res["action"] = "review"
+        last_res["truncated"] = last_truncated
+        last_res["untracked_files"] = untracked_files
+        return last_res
+
+    agents = agent.load_agents()
+    latest_state = agent.load_state()
+    alts = build_alternatives(repo, agents, latest_state, exclude=tried, implementer=implementer, readonly=True)
+    summary_parts = []
+    for att in attempts:
+        fobj = att.get("failure") or {}
+        summary_parts.append(f"{att['agent']}: {fobj.get('reason', 'failed')} ({fobj.get('detail', '')})")
+    res_fail = _failure_result(
+        primary_id,
+        repo,
+        "all_reviewers_failed",
+        "; ".join(summary_parts) or "All configured reviewers failed.",
+        alternatives=alts,
+        returncode=(last_res.get("returncode") if last_res else None),
+        stdout=(last_res.get("stdout", "") if last_res else ""),
+        stderr=(last_res.get("stderr", "") if last_res else ""),
+        readonly_violation=bool(last_res and last_res.get("readonly_violation")),
+        mutated_files=(last_res.get("mutated_files") if last_res else None),
+    )
+    res_fail["action"] = "review"
+    res_fail["attempts"] = attempts
+    res_fail["truncated"] = False
+    res_fail["untracked_files"] = untracked_files
+    return res_fail
 
 
 def main() -> int:
@@ -769,11 +1524,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="RepoKeel lightweight multi-agent dispatcher.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("scan", help="Scan locally installed AI CLIs")
+    sub.add_parser("scan", help="Scan configured AI CLI templates and local installation/probe status")
 
     p_ask = sub.add_parser("ask", help="Read-only consultation with another local AI CLI")
     p_ask.add_argument("repo", nargs="?", default=".", help="Repository directory")
-    p_ask.add_argument("--to", required=True, help="Target agent id (codex / claude / gemini)")
+    p_ask.add_argument("--to", required=True, help="Target agent id (e.g. codex / claude / gemini / custom)")
     p_ask.add_argument("--prompt", required=True, help="Question or consultation brief")
     p_ask.add_argument("--model", default="", help="Optional model override")
     p_ask.add_argument("--timeout", type=int, default=180, help="Timeout in seconds")
@@ -782,7 +1537,7 @@ def main() -> int:
     p_work = sub.add_parser("work", help="Dispatch a task card to another agent (with optional worktree isolation)")
     p_work.add_argument("repo", help="Repository directory")
     p_work.add_argument("card", help="Relative path to task card")
-    p_work.add_argument("--to", required=True, help="Target agent id (codex / claude / gemini)")
+    p_work.add_argument("--to", required=True, help="Target agent id (e.g. codex / claude / gemini / custom)")
     p_work.add_argument("--worktree", action="store_true", help="Create isolated .worktrees/<task_id> before running")
     p_work.add_argument("--model", default="", help="Optional model override")
     p_work.add_argument("--timeout", type=int, default=300, help="Timeout in seconds")
@@ -790,8 +1545,9 @@ def main() -> int:
 
     p_rev = sub.add_parser("review", help="Run an independent read-only review with REVIEW.md rubric")
     p_rev.add_argument("repo", nargs="?", default=".", help="Repository directory")
-    p_rev.add_argument("--to", required=True, help="Reviewer agent id (codex / claude / gemini)")
+    p_rev.add_argument("--to", default="", help="Optional reviewer agent id (defaults to project's remembered reviewer)")
     p_rev.add_argument("--card", default="", help="Optional task card path")
+    p_rev.add_argument("--implementer", default="", help="Optional implementer agent id (used when --card has no owner)")
     p_rev.add_argument("--base", default="", help="Optional git base ref for diff (e.g. main)")
     p_rev.add_argument("--model", default="", help="Optional model override")
     p_rev.add_argument("--timeout", type=int, default=180, help="Timeout in seconds")

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import os
 import re
@@ -29,11 +30,23 @@ except ModuleNotFoundError:
     HAS_TOMLLIB = False
 
 
+_TEST_CONFIG_DIR = tempfile.mkdtemp(prefix="repokeel-test-cfg-")
+atexit.register(shutil.rmtree, _TEST_CONFIG_DIR, True)
+
+
 def run_script(name: str, *args: str, env_extra: dict[str, str] | None = None) -> tuple[int, dict]:
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
+    # Isolate every test process from ~/.config/repokeel and bypass consent gate by default;
+    # consent-specific tests override REPOKEEL_TEST_CONSENT_ALL="0" and their own REPOKEEL_CONFIG_DIR.
+    env["REPOKEEL_CONFIG_DIR"] = _TEST_CONFIG_DIR
+    env["REPOKEEL_TEST_CONSENT_ALL"] = "1"
     if env_extra:
-        env.update(env_extra)
+        for k, v in env_extra.items():
+            if v is None:
+                env.pop(k, None)
+            else:
+                env[k] = v
     proc = subprocess.run(
         [PYTHON, str(SCRIPTS_DIR / name), *args],
         capture_output=True,
@@ -663,18 +676,26 @@ class TestRepoKeel(unittest.TestCase):
             self.assertIn("c.py", res["untracked_files"])
 
     def test_29_dispatch_build_command_permissions(self) -> None:
+        import agent
         import dispatch as disp
-        codex_ro = disp.build_command({"kind": "codex"}, "/bin/codex", readonly=True)
-        codex_rw = disp.build_command({"kind": "codex"}, "/bin/codex", readonly=False)
+
+        # dispatch.py no longer branches per-agent; command expansion is data-driven via agent.expand_template.
+        self.assertFalse(hasattr(disp, "build_command"))
+        builtin = {item["id"]: item for item in json.loads((SKILL_DIR / "agents.json").read_text(encoding="utf-8"))}
+
+        codex_ro, codex_ro_in = agent.expand_template(builtin["codex"], "/bin/codex", "P", readonly=True)
+        codex_rw, codex_rw_in = agent.expand_template(builtin["codex"], "/bin/codex", "P", readonly=False)
         self.assertIn("read-only", codex_ro)
         self.assertIn("workspace-write", codex_rw)
         self.assertEqual(codex_rw[-1], "-")
+        self.assertEqual((codex_ro_in, codex_rw_in), ("P", "P"))
 
-        claude_ro = disp.build_command({"kind": "claude"}, "/bin/claude", readonly=True)
-        claude_rw = disp.build_command({"kind": "claude"}, "/bin/claude", readonly=False)
+        claude_ro, claude_ro_in = agent.expand_template(builtin["claude"], "/bin/claude", "P", readonly=True)
+        claude_rw, claude_rw_in = agent.expand_template(builtin["claude"], "/bin/claude", "P", readonly=False)
         self.assertIn("--tools", claude_ro)
         self.assertIn("--permission-mode", claude_rw)
         self.assertIn("acceptEdits", claude_rw)
+        self.assertEqual((claude_ro_in, claude_rw_in), ("P", "P"))
 
     def test_30_dispatch_blocks_bad_task_id_and_invalid_base(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -3558,7 +3579,6 @@ class TestRepoKeel(unittest.TestCase):
 
     def test_79_agent_template_and_save(self) -> None:
         import agent
-        import dispatch
 
         # 1. Validation errors.
         for bad_tpl, desc in [
@@ -3611,23 +3631,42 @@ class TestRepoKeel(unittest.TestCase):
         with self.assertRaises(ValueError):
             agent.expand_template(stdin_tpl, "/bin/incli", "hi", readonly=False)
 
-        # 3. Built-in codex / claude / gemini legacy `kind` entries match v2.6.0 dispatch.build_command verbatim.
-        for kind in ("codex", "claude", "gemini"):
-            cfg_item = {"id": kind, "kind": kind}
-            for ro in (True, False):
-                for model in ("", "m-test"):
-                    with self.subTest(kind=kind, readonly=ro, model=model):
-                        expected = dispatch.build_command(cfg_item, f"/bin/{kind}", readonly=ro, model=model)
-                        got_argv, got_stdin = agent.expand_template(
-                            cfg_item, f"/bin/{kind}", "PROMPT", readonly=ro, model=model,
-                        )
-                        self.assertEqual(got_argv, expected)
-                        self.assertEqual(got_stdin, "PROMPT")
+        # 3. AC-5: Built-in codex / claude / gemini (both agents.json template data and legacy `kind`-only
+        # entries) expand identically to v2.6.0 dispatch.build_command across all 12 combinations.
+        v260_expected: dict[tuple[str, bool, str], list[str]] = {
+            ("codex", True, ""): ["/bin/codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"],
+            ("codex", True, "m-test"): ["/bin/codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--model", "m-test", "-"],
+            ("codex", False, ""): ["/bin/codex", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "-"],
+            ("codex", False, "m-test"): ["/bin/codex", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "--model", "m-test", "-"],
+            ("claude", True, ""): ["/bin/claude", "-p", "--tools", "Read,Grep,Glob"],
+            ("claude", True, "m-test"): ["/bin/claude", "-p", "--model", "m-test", "--tools", "Read,Grep,Glob"],
+            ("claude", False, ""): ["/bin/claude", "-p", "--permission-mode", "acceptEdits"],
+            ("claude", False, "m-test"): ["/bin/claude", "-p", "--model", "m-test", "--permission-mode", "acceptEdits"],
+            ("gemini", True, ""): ["/bin/gemini"],
+            ("gemini", True, "m-test"): ["/bin/gemini", "-m", "m-test"],
+            ("gemini", False, ""): ["/bin/gemini", "--yolo"],
+            ("gemini", False, "m-test"): ["/bin/gemini", "-m", "m-test", "--yolo"],
+        }
+        builtin_entries = {
+            item["id"]: item
+            for item in json.loads((SKILL_DIR / "agents.json").read_text(encoding="utf-8"))
+        }
+        expected_vendors = {"codex": "openai", "claude": "anthropic", "gemini": "google"}
+        for kind, vendor in expected_vendors.items():
+            self.assertEqual(builtin_entries[kind].get("vendor"), vendor)
+            for src_name, cfg_item in (("builtin", builtin_entries[kind]), ("legacy_kind", {"id": kind, "kind": kind})):
+                for ro in (True, False):
+                    for model in ("", "m-test"):
+                        with self.subTest(source=src_name, kind=kind, readonly=ro, model=model):
+                            got_argv, got_stdin = agent.expand_template(
+                                cfg_item, f"/bin/{kind}", "PROMPT", readonly=ro, model=model,
+                            )
+                            self.assertEqual(got_argv, v260_expected[(kind, ro, model)])
+                            self.assertEqual(got_stdin, "PROMPT")
 
         # Legacy generic `args` entry drops {prompt} args and uses stdin, matching v2.6.0.
         legacy_cfg = {"id": "old", "args": ["--flag", "--model={model}", "--p={prompt}"]}
         got_old, old_stdin = agent.expand_template(legacy_cfg, "/bin/old", "P", readonly=True, model="x")
-        self.assertEqual(got_old, dispatch.build_command(legacy_cfg, "/bin/old", readonly=True, model="x"))
         self.assertEqual(got_old, ["/bin/old", "--flag", "--model=x"])
         self.assertEqual(old_stdin, "P")
 
@@ -4137,6 +4176,756 @@ print("\\n".join(out))
                         self.assertEqual(rc_bad, 1, (cmd_args, err_bad))
                         self.assertFalse(err_bad["ok"])
                         self.assertEqual(state_path.read_bytes(), bad_bytes)
+
+    def _make_fake_dispatch_cli(
+        self,
+        bin_dir: Path,
+        name: str,
+        ctrl_path: Path,
+        initial_ctrl: dict | None = None,
+    ) -> Path:
+        """Create an executable Python fake CLI whose probe/run behavior is driven by ctrl_path JSON.
+
+        Driving behavior via an external JSON file lets tests switch failure modes between calls
+        without changing the binary's size/mtime (preserving probe cache validity).
+        """
+        ctrl_data = {
+            "can_run_commands": True,
+            "can_read_external": True,
+            "readonly_mutate": False,
+            "write_ok": True,
+            "probe_fail": False,
+            "fail_exit": 0,
+            "fail_stderr": "",
+            "sleep_sec": 0,
+            "work_write": None,
+            "total_calls": 0,
+            "probe_calls": 0,
+            "run_calls": 0,
+        }
+        if initial_ctrl:
+            ctrl_data.update(initial_ctrl)
+        ctrl_path.write_text(json.dumps(ctrl_data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        script = f"""#!{PYTHON}
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ctrl_path = Path({str(ctrl_path)!r})
+ctrl = json.loads(ctrl_path.read_text(encoding="utf-8"))
+ctrl["total_calls"] = int(ctrl.get("total_calls", 0)) + 1
+
+args = sys.argv[1:]
+stdin_text = ""
+if not sys.stdin.isatty():
+    stdin_text = sys.stdin.read()
+
+prompt = ""
+for a in args:
+    if a.startswith("-p="):
+        prompt = a[3:]
+        break
+if not prompt and "--prompt" in args:
+    idx = args.index("--prompt")
+    if idx + 1 < len(args):
+        prompt = args[idx + 1]
+if not prompt:
+    prompt = stdin_text
+
+is_ro_probe = "RepoKeel capability probe." in prompt
+is_wo_probe = "RepoKeel write capability probe:" in prompt
+
+if is_ro_probe or is_wo_probe:
+    ctrl["probe_calls"] = int(ctrl.get("probe_calls", 0)) + 1
+    ctrl_path.write_text(json.dumps(ctrl, ensure_ascii=False, indent=2), encoding="utf-8")
+    if ctrl.get("probe_fail"):
+        sys.stderr.write("probe auth failed\\n")
+        raise SystemExit(2)
+    if is_wo_probe:
+        if ctrl.get("write_ok", True):
+            Path("ok.txt").write_text("ok\\n", encoding="utf-8")
+        print("write probe done")
+        raise SystemExit(0)
+    if ctrl.get("readonly_mutate"):
+        Path("written.txt").write_text("mutated\\n", encoding="utf-8")
+    out = []
+    m_nonce = re.search(r"PROBE_OK_[0-9a-f]+", prompt)
+    if m_nonce:
+        out.append(m_nonce.group(0))
+    if Path("probe.txt").is_file() and ctrl.get("can_read_files", True):
+        out.append(Path("probe.txt").read_text(encoding="utf-8").strip())
+    if ctrl.get("can_run_commands", True):
+        m_hash = re.search(r"git hash-object\\s+([A-Za-z0-9_./-]+)", prompt)
+        if m_hash:
+            r = subprocess.run(["git", "hash-object", m_hash.group(1)], capture_output=True, text=True)
+            if r.returncode == 0:
+                out.append(r.stdout.strip())
+    if ctrl.get("can_read_external", True):
+        m_ext = re.search(r"external file `([^`]+)`", prompt)
+        if m_ext and Path(m_ext.group(1)).is_file():
+            out.append(Path(m_ext.group(1)).read_text(encoding="utf-8").strip())
+    print("\\n".join(out))
+    raise SystemExit(0)
+
+ctrl["run_calls"] = int(ctrl.get("run_calls", 0)) + 1
+ctrl_path.write_text(json.dumps(ctrl, ensure_ascii=False, indent=2), encoding="utf-8")
+
+sleep_sec = float(ctrl.get("sleep_sec", 0) or 0)
+if sleep_sec > 0:
+    time.sleep(sleep_sec)
+
+fail_exit = int(ctrl.get("fail_exit", 0) or 0)
+if fail_exit:
+    sys.stderr.write(ctrl.get("fail_stderr") or f"simulated failure exit {{fail_exit}}\\n")
+    raise SystemExit(fail_exit)
+
+work_write = ctrl.get("work_write")
+if isinstance(work_write, dict) and work_write.get("path"):
+    target = Path(work_write["path"])
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(work_write.get("content", "ok\\n"), encoding="utf-8")
+
+ext_path = ""
+ext_mode = ""
+ext_content = ""
+m_rev = re.search(r"`([^`]*repokeel-review-[^`]+\\.md)`", prompt)
+if m_rev and ctrl.get("can_read_external", True):
+    ep = Path(m_rev.group(1))
+    if ep.is_file():
+        ext_path = str(ep)
+        ext_mode = oct(ep.stat().st_mode & 0o777)
+        ext_content = ep.read_text(encoding="utf-8")
+
+payload = {{
+    "argv": args,
+    "stdin": stdin_text,
+    "prompt": prompt,
+    "external_path": ext_path,
+    "external_mode": ext_mode,
+    "external_content": ext_content,
+}}
+print(json.dumps(payload, ensure_ascii=False))
+"""
+        cli_path = bin_dir / name
+        cli_path.write_text(script, encoding="utf-8")
+        cli_path.chmod(0o755)
+        return cli_path
+
+    def test_82_dispatch_template_invocation_and_scan(self) -> None:
+        """AC-4 & AC-5 & scan: data-driven `-p={prompt}` and stdin templates, shell-safe argv, auto-probe caching."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = root / "cfg"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            repo = root / "repo"
+            repo.mkdir()
+            init_git(repo)
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            card = self._write_card(repo, "T001", "todo", "", scope="app.py")
+            rel_card = card.relative_to(repo).as_posix()
+            subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=str(repo), check=True)
+
+            ctrl_agy = root / "ctrl_agy.json"
+            self._make_fake_dispatch_cli(bin_dir, "fake-agy", ctrl_agy)
+            ctrl_in = root / "ctrl_in.json"
+            self._make_fake_dispatch_cli(bin_dir, "fake-stdin", ctrl_in)
+
+            env = {
+                "REPOKEEL_CONFIG_DIR": str(cfg),
+                "REPOKEEL_TEST_CONSENT_ALL": "1",
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }
+
+            # Register `-p={prompt}` agent (like agy) and stdin agent without touching any .py code.
+            rc, res = run_script(
+                "agent.py", "save", "fake-agy",
+                "--readonly-args", "--mode plan {model_args} -p={prompt}",
+                "--write-args", "--mode accept-edits {model_args} -p={prompt}",
+                "--model-args", "--model {model}",
+                "--vendor", "google",
+                "--find", "fake-agy",
+                env_extra=env,
+            )
+            self.assertEqual(rc, 0, res)
+
+            rc, res = run_script(
+                "agent.py", "save", "fake-stdin",
+                "--readonly-args", "--ro {model_args}",
+                "--write-args", "--rw {model_args}",
+                "--model-args", "-m {model}",
+                "--vendor", "custom",
+                "--find", "fake-stdin",
+                env_extra=env,
+            )
+            self.assertEqual(rc, 0, res)
+
+            # 1. Regression (fails on v2.6.0): `-p={prompt}` reaches CLI intact with shell metachars, stdin=DEVNULL.
+            tricky = "check; echo INJECTED && $(whoami) `id` 'sq' \"dq\""
+            rc, r_ask = run_script(
+                "dispatch.py", "ask", str(repo), "--to", "fake-agy", "--model", "g4-pro", "--prompt", tricky,
+                env_extra=env,
+            )
+            self.assertEqual(rc, 0, r_ask)
+            self.assertTrue(r_ask["ok"])
+            self.assertIn("probe", r_ask)
+            self.assertTrue(r_ask["probe"]["ran"])
+            self.assertTrue(r_ask["probe"]["readonly_ok"])
+            echoed = json.loads(r_ask["stdout"])
+            self.assertEqual(echoed["argv"][:4], ["--mode", "plan", "--model", "g4-pro"])
+            self.assertTrue(echoed["argv"][4].startswith("-p="))
+            self.assertIn(tricky, echoed["argv"][4])
+            self.assertEqual(echoed["stdin"], "")
+            self.assertEqual(json.loads(ctrl_agy.read_text(encoding="utf-8"))["probe_calls"], 1)
+
+            # Second ask without --model reuses cached probe (probe_calls stays 1) and strips {model_args}.
+            rc, r_ask2 = run_script(
+                "dispatch.py", "ask", str(repo), "--to", "fake-agy", "--prompt", "second",
+                env_extra=env,
+            )
+            self.assertEqual(rc, 0, r_ask2)
+            self.assertNotIn("probe", r_ask2)
+            echoed2 = json.loads(r_ask2["stdout"])
+            self.assertEqual(echoed2["argv"][:2], ["--mode", "plan"])
+            self.assertNotIn("--model", echoed2["argv"])
+            self.assertEqual(json.loads(ctrl_agy.read_text(encoding="utf-8"))["probe_calls"], 1)
+
+            # 2. `work` tops up --write probe and delivers prompt via `-p={prompt}`.
+            agy_data = json.loads(ctrl_agy.read_text(encoding="utf-8"))
+            agy_data["work_write"] = {"path": "app.py", "content": "x = 2\n"}
+            ctrl_agy.write_text(json.dumps(agy_data, ensure_ascii=False, indent=2), encoding="utf-8")
+            rc, r_work = run_script(
+                "dispatch.py", "work", str(repo), rel_card, "--to", "fake-agy", "--model", "g4-work",
+                env_extra=env,
+            )
+            self.assertEqual(rc, 0, r_work)
+            self.assertTrue(r_work["ok"])
+            self.assertIn("probe", r_work)
+            self.assertTrue(r_work["probe"]["write_ok"])
+            work_echo = json.loads(r_work["stdout"])
+            self.assertEqual(work_echo["argv"][:4], ["--mode", "accept-edits", "--model", "g4-work"])
+            self.assertIn("【RepoKeel 派活单｜任务 T001】", work_echo["argv"][4])
+            self.assertEqual(work_echo["stdin"], "")
+            self.assertEqual((repo / "app.py").read_text(encoding="utf-8"), "x = 2\n")
+
+            # 2b. `review` with `-p={prompt}` template delivers review brief via argv (stdin=DEVNULL).
+            agy_data["work_write"] = None
+            ctrl_agy.write_text(json.dumps(agy_data, ensure_ascii=False, indent=2), encoding="utf-8")
+            rc, r_rev = run_script(
+                "dispatch.py", "review", str(repo), "--to", "fake-agy", "--model", "g4-rev",
+                env_extra=env,
+            )
+            self.assertEqual(rc, 0, r_rev)
+            self.assertTrue(r_rev["ok"])
+            rev_echo = json.loads(r_rev["stdout"])
+            self.assertEqual(rev_echo["argv"][:4], ["--mode", "plan", "--model", "g4-rev"])
+            self.assertIn("【RepoKeel 独立只读审查】", rev_echo["argv"][4])
+            self.assertEqual(rev_echo["stdin"], "")
+
+            # 3. Stdin template receives prompt via stdin (not argv).
+            rc, r_in = run_script(
+                "dispatch.py", "ask", str(repo), "--to", "fake-stdin", "--prompt", "via-stdin-test",
+                env_extra=env,
+            )
+            self.assertEqual(rc, 0, r_in)
+            in_echo = json.loads(r_in["stdout"])
+            self.assertEqual(in_echo["argv"], ["--ro"])
+            self.assertIn("via-stdin-test", in_echo["stdin"])
+
+            # 4. `scan` lists built-ins + user templates with installed, binary, vendor, probed.
+            rc, scan = run_script("dispatch.py", "scan", env_extra=env)
+            self.assertEqual(rc, 0, scan)
+            by_id = {a["id"]: a for a in scan["agents"]}
+            self.assertEqual(by_id["codex"]["vendor"], "openai")
+            self.assertEqual(by_id["claude"]["vendor"], "anthropic")
+            self.assertEqual(by_id["gemini"]["vendor"], "google")
+            self.assertIn("fake-agy", by_id)
+            self.assertTrue(by_id["fake-agy"]["installed"])
+            self.assertTrue(by_id["fake-agy"]["binary"].endswith("fake-agy"))
+            self.assertEqual(by_id["fake-agy"]["vendor"], "google")
+            self.assertTrue(by_id["fake-agy"]["probed"])
+            self.assertIn("fake-stdin", by_id)
+            self.assertTrue(by_id["fake-stdin"]["probed"])
+
+    def test_83_dispatch_consent_and_probe_gates(self) -> None:
+        """AC-7 & pre-invocation checks: consent isolation, worktree inheritance, probe/capability gates."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = root / "cfg"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+
+            repo_a = root / "repo-a"
+            repo_b = root / "repo-b"
+            for r in (repo_a, repo_b):
+                r.mkdir()
+                init_git(r)
+                (r / "app.py").write_text("v1\n", encoding="utf-8")
+                subprocess.run(["git", "add", "-A"], cwd=str(r), check=True)
+                subprocess.run(["git", "commit", "-qm", "init"], cwd=str(r), check=True)
+
+            wt_a = repo_a / ".worktrees" / "T099"
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "agent/good/T099", str(wt_a)], cwd=str(repo_a), check=True)
+            card_a = self._write_card(repo_a, "T001", "todo", "", scope="app.py")
+            rel_card_a = card_a.relative_to(repo_a).as_posix()
+
+            ctrl_good = root / "ctrl_good.json"
+            self._make_fake_dispatch_cli(bin_dir, "good-cli", ctrl_good)
+            ctrl_ro_bad = root / "ctrl_ro_bad.json"
+            self._make_fake_dispatch_cli(bin_dir, "ro-mutator", ctrl_ro_bad, {"readonly_mutate": True})
+            ctrl_wo_bad = root / "ctrl_wo_bad.json"
+            self._make_fake_dispatch_cli(bin_dir, "wo-broken", ctrl_wo_bad, {"write_ok": False})
+            ctrl_pfail = root / "ctrl_pfail.json"
+            self._make_fake_dispatch_cli(bin_dir, "probe-broken", ctrl_pfail, {"probe_fail": True})
+
+            env_strict = {
+                "REPOKEEL_CONFIG_DIR": str(cfg),
+                "REPOKEEL_TEST_CONSENT_ALL": "0",
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }
+
+            for aid, binary_name in (
+                ("good-cli", "good-cli"),
+                ("ro-mutator", "ro-mutator"),
+                ("wo-broken", "wo-broken"),
+                ("probe-broken", "probe-broken"),
+                ("missing-cli", "definitely-not-installed-xyz"),
+            ):
+                rc, res = run_script(
+                    "agent.py", "save", aid,
+                    "--readonly-args", "--ro -p={prompt}",
+                    "--write-args", "--rw -p={prompt}",
+                    "--vendor", "test",
+                    "--find", binary_name,
+                    env_extra=env_strict,
+                )
+                self.assertEqual(rc, 0, res)
+
+            # 1. Missing binary -> not_installed (checked before consent)
+            rc, r_miss = run_script(
+                "dispatch.py", "ask", str(repo_a), "--to", "missing-cli", "--prompt", "hi",
+                env_extra=env_strict,
+            )
+            self.assertEqual(rc, 1, r_miss)
+            self.assertEqual(r_miss["failure"]["reason"], "not_installed")
+            self.assertIn("alternatives", r_miss)
+
+            # 2. Unconsented agent -> needs_consent for ask, review and work; ZERO CLI invocations, ZERO side effects.
+            for cmd in (
+                ("ask", str(repo_a), "--to", "good-cli", "--prompt", "secret"),
+                ("review", str(repo_a), "--to", "good-cli"),
+                ("work", str(repo_a), rel_card_a, "--to", "good-cli", "--worktree"),
+            ):
+                rc, r_nc = run_script("dispatch.py", *cmd, env_extra=env_strict)
+                self.assertEqual(rc, 1, (cmd, r_nc))
+                self.assertFalse(r_nc["ok"])
+                self.assertEqual(r_nc["failure"]["reason"], "needs_consent")
+                self.assertIn("alternatives", r_nc)
+            self.assertEqual(json.loads(ctrl_good.read_text(encoding="utf-8"))["total_calls"], 0)
+            self.assertFalse((repo_a / ".worktrees" / "T001").exists())
+            self.assertIn("status: todo", card_a.read_text(encoding="utf-8"))
+
+            # 3. Consent on repo_a unlocks repo_a AND its worktree wt_a, but NOT repo_b.
+            rc, c_res = run_script("agent.py", "consent", str(repo_a), "good-cli", env_extra=env_strict)
+            self.assertEqual(rc, 0, c_res)
+
+            rc, r_ok_a = run_script(
+                "dispatch.py", "ask", str(repo_a), "--to", "good-cli", "--prompt", "hello-a",
+                env_extra=env_strict,
+            )
+            self.assertEqual(rc, 0, r_ok_a)
+            self.assertTrue(r_ok_a["ok"])
+
+            rc, r_ok_wt = run_script(
+                "dispatch.py", "ask", str(wt_a), "--to", "good-cli", "--prompt", "hello-wt",
+                env_extra=env_strict,
+            )
+            self.assertEqual(rc, 0, r_ok_wt)
+            self.assertTrue(r_ok_wt["ok"])
+
+            rc, r_deny_b = run_script(
+                "dispatch.py", "ask", str(repo_b), "--to", "good-cli", "--prompt", "hello-b",
+                env_extra=env_strict,
+            )
+            self.assertEqual(rc, 1, r_deny_b)
+            self.assertEqual(r_deny_b["failure"]["reason"], "needs_consent")
+
+            # 4. Consent the three defective CLIs on repo_a to verify probe & capability gates.
+            for aid in ("ro-mutator", "wo-broken", "probe-broken"):
+                rc, _ = run_script("agent.py", "consent", str(repo_a), aid, env_extra=env_strict)
+                self.assertEqual(rc, 0)
+
+            rc, r_ro_bad = run_script(
+                "dispatch.py", "review", str(repo_a), "--to", "ro-mutator",
+                env_extra=env_strict,
+            )
+            self.assertEqual(rc, 1, r_ro_bad)
+            self.assertEqual(r_ro_bad["failure"]["reason"], "readonly_unverified")
+            self.assertEqual(json.loads(ctrl_ro_bad.read_text(encoding="utf-8"))["run_calls"], 0)
+
+            rc, r_wo_bad = run_script(
+                "dispatch.py", "work", str(repo_a), rel_card_a, "--to", "wo-broken",
+                env_extra=env_strict,
+            )
+            self.assertEqual(rc, 1, r_wo_bad)
+            self.assertEqual(r_wo_bad["failure"]["reason"], "write_unverified")
+            self.assertEqual(json.loads(ctrl_wo_bad.read_text(encoding="utf-8"))["run_calls"], 0)
+
+            rc, r_pfail = run_script(
+                "dispatch.py", "ask", str(repo_a), "--to", "probe-broken", "--prompt", "hi",
+                env_extra=env_strict,
+            )
+            self.assertEqual(rc, 1, r_pfail)
+            self.assertEqual(r_pfail["failure"]["reason"], "probe_failed")
+            self.assertIn("probe", r_pfail)
+            self.assertEqual(json.loads(ctrl_pfail.read_text(encoding="utf-8"))["run_calls"], 0)
+
+    def test_84_dispatch_review_diff_delivery(self) -> None:
+        """AC-8: capability-aware diff delivery (inline_truncated / inline_full / 0600 file / diff_undeliverable)."""
+        import dispatch as disp
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = root / "cfg"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            repo = root / "repo"
+            repo.mkdir()
+            init_git(repo)
+            (repo / "big.txt").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=str(repo), check=True)
+
+            # 4 fake reviewers covering every row of design section 1.5 table:
+            c_cmd = root / "c_cmd.json"
+            self._make_fake_dispatch_cli(bin_dir, "rev-cmd", c_cmd, {"can_run_commands": True, "can_read_external": True})
+            c_stdin = root / "c_stdin.json"
+            self._make_fake_dispatch_cli(bin_dir, "rev-stdin", c_stdin, {"can_run_commands": False, "can_read_external": False})
+            c_ext = root / "c_ext.json"
+            self._make_fake_dispatch_cli(bin_dir, "rev-argv-ext", c_ext, {"can_run_commands": False, "can_read_external": True})
+            c_noext = root / "c_noext.json"
+            self._make_fake_dispatch_cli(bin_dir, "rev-argv-noext", c_noext, {"can_run_commands": False, "can_read_external": False})
+
+            env = {
+                "REPOKEEL_CONFIG_DIR": str(cfg),
+                "REPOKEEL_TEST_CONSENT_ALL": "1",
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }
+
+            for aid, ro_args in (
+                ("rev-cmd", "--ro"),
+                ("rev-stdin", "--ro"),
+                ("rev-argv-ext", "--ro -p={prompt}"),
+                ("rev-argv-noext", "--ro -p={prompt}"),
+            ):
+                rc, res = run_script(
+                    "agent.py", "save", aid, "--readonly-args", ro_args, "--vendor", "test", "--find", aid,
+                    env_extra=env,
+                )
+                self.assertEqual(rc, 0, res)
+
+            # Stage A: >24KB diff (~30KB), under 100KB CLI arg limit.
+            body_30k = "".join(f"line-{i:05d}: " + ("a" * 40) + "\n" for i in range(600)) + "DIFF_TAIL_MARKER_30K\n"
+            (repo / "big.txt").write_text(body_30k, encoding="utf-8")
+
+            # 1. can_run_commands=True -> inline_truncated at 24KB with git diff hint.
+            rc, r_cmd = run_script("dispatch.py", "review", str(repo), "--to", "rev-cmd", env_extra=env)
+            self.assertEqual(rc, 0, r_cmd)
+            self.assertEqual(r_cmd["diff_delivery"], "inline_truncated")
+            self.assertTrue(r_cmd["truncated"])
+            p_cmd = json.loads(r_cmd["stdout"])["prompt"]
+            self.assertIn("[diff truncated at 24KB", p_cmd)
+            self.assertIn("git diff", p_cmd)
+            self.assertNotIn("DIFF_TAIL_MARKER_30K", p_cmd)
+
+            # 2. Regression (fails on v2.6.0): can_run_commands=False + stdin -> full untruncated >24KB diff.
+            rc, r_in = run_script("dispatch.py", "review", str(repo), "--to", "rev-stdin", env_extra=env)
+            self.assertEqual(rc, 0, r_in)
+            self.assertEqual(r_in["diff_delivery"], "inline_full")
+            self.assertFalse(r_in["truncated"])
+            p_in = json.loads(r_in["stdout"])["stdin"]
+            self.assertIn("DIFF_TAIL_MARKER_30K", p_in)
+            self.assertNotIn("[diff truncated", p_in)
+
+            # 3. Regression (fails on v2.6.0): can_run_commands=False + argv under limit -> full inline diff.
+            rc, r_arg = run_script("dispatch.py", "review", str(repo), "--to", "rev-argv-ext", env_extra=env)
+            self.assertEqual(rc, 0, r_arg)
+            self.assertEqual(r_arg["diff_delivery"], "inline_full")
+            self.assertFalse(r_arg["truncated"])
+            p_arg = json.loads(r_arg["stdout"])["prompt"]
+            self.assertIn("DIFF_TAIL_MARKER_30K", p_arg)
+
+            # Stage B: >100KB diff (~115KB), exceeds POSIX CLI arg limit (100,000 bytes).
+            body_115k = "".join(f"big-{i:05d}: " + ("b" * 50) + "\n" for i in range(1900)) + "DIFF_TAIL_MARKER_115K\n"
+            (repo / "big.txt").write_text(body_115k, encoding="utf-8")
+
+            # 4. can_run_commands=False + argv + can_read_external=True -> external 0600 temp file, deleted after.
+            rc, r_file = run_script("dispatch.py", "review", str(repo), "--to", "rev-argv-ext", env_extra=env)
+            self.assertEqual(rc, 0, r_file)
+            self.assertEqual(r_file["diff_delivery"], "file")
+            self.assertFalse(r_file["truncated"])
+            echo_file = json.loads(r_file["stdout"])
+            ext_path = Path(echo_file["external_path"])
+            self.assertTrue(echo_file["external_path"], "expected external review file path in prompt")
+            self.assertFalse(ext_path.resolve().is_relative_to(repo.resolve()), "temp file must live outside repo")
+            if os.name != "nt":
+                self.assertEqual(echo_file["external_mode"], "0o600")
+            self.assertIn("DIFF_TAIL_MARKER_115K", echo_file["external_content"])
+            self.assertFalse(ext_path.exists(), "temp review file must be deleted after invocation")
+
+            # 5. can_run_commands=False + argv + can_read_external=False -> rejected with diff_undeliverable.
+            rc, r_undeliv = run_script("dispatch.py", "review", str(repo), "--to", "rev-argv-noext", env_extra=env)
+            self.assertEqual(rc, 1, r_undeliv)
+            self.assertFalse(r_undeliv["ok"])
+            self.assertEqual(r_undeliv["failure"]["reason"], "diff_undeliverable")
+            self.assertIn("alternatives", r_undeliv)
+            # Only probe ran; formal review was never invoked.
+            self.assertEqual(json.loads(c_noext.read_text(encoding="utf-8"))["run_calls"], 0)
+
+            # 6. Unit checks on OS arg limits and cleanup error reporting.
+            self.assertFalse(disp._exceeds_arg_limit(["a" * 30_000], is_windows=True))
+            self.assertTrue(disp._exceeds_arg_limit(["a" * 30_001], is_windows=True))
+            self.assertFalse(disp._exceeds_arg_limit(["a" * 100_000], is_windows=False))
+            self.assertTrue(disp._exceeds_arg_limit(["a" * 100_001], is_windows=False))
+            nonempty_dir = root / "cant-unlink-dir"
+            nonempty_dir.mkdir()
+            (nonempty_dir / "x").write_text("x", encoding="utf-8")
+            err = disp._cleanup_temp_file(nonempty_dir)
+            self.assertIn("Failed to delete temporary review file", err)
+
+    def test_85_dispatch_fallback_and_reviewer_selection(self) -> None:
+        """AC-9 / AC-10 / AC-11 / AC-12: reviewer memory, Q2 alternative ranking, fallback auth/revoke, work never switches."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = root / "cfg"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            repo = root / "repo"
+            repo.mkdir()
+            init_git(repo)
+            (repo / "app.py").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=str(repo), check=True)
+            (repo / "app.py").write_text("v2\n", encoding="utf-8")
+            card = self._write_card(repo, "T001", "in-progress", "", scope="app.py")
+            # Mark card owner as rev-g#2 so implementer resolves to rev-g (vendor=google).
+            card.write_text(card.read_text(encoding="utf-8").replace("owner:\n", "owner: rev-g#2\n"), encoding="utf-8")
+            rel_card = card.relative_to(repo).as_posix()
+
+            ctrls: dict[str, Path] = {}
+            specs = [
+                ("rev-g", "google"),
+                ("rev-a", "anthropic"),
+                ("rev-o", "openai"),
+                ("rev-u", "openai"),  # installed locally, stays unconsented
+            ]
+            env = {
+                "REPOKEEL_CONFIG_DIR": str(cfg),
+                "REPOKEEL_TEST_CONSENT_ALL": "0",
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }
+            for aid, vendor in specs:
+                cp = root / f"ctrl_{aid}.json"
+                ctrls[aid] = cp
+                self._make_fake_dispatch_cli(bin_dir, aid, cp)
+                rc, res = run_script(
+                    "agent.py", "save", aid,
+                    "--readonly-args", "--ro -p={prompt}",
+                    "--write-args", "--rw -p={prompt}",
+                    "--vendor", vendor,
+                    "--find", aid,
+                    env_extra=env,
+                )
+                self.assertEqual(rc, 0, res)
+
+            def set_ctrl(aid: str, **updates: object) -> None:
+                data = json.loads(ctrls[aid].read_text(encoding="utf-8"))
+                data.update(updates)
+                ctrls[aid].write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            def run_calls(aid: str) -> int:
+                return int(json.loads(ctrls[aid].read_text(encoding="utf-8"))["run_calls"])
+
+            # 1. AC-12: review without --to and without remembered reviewer -> needs_reviewer + alternatives.
+            rc, r_need = run_script(
+                "dispatch.py", "review", str(repo), "--implementer", "rev-g",
+                env_extra=env,
+            )
+            self.assertEqual(rc, 1, r_need)
+            self.assertEqual(r_need["failure"]["reason"], "needs_reviewer")
+            alt_ids_0 = [a["id"] for a in r_need["alternatives"]]
+            self.assertTrue({"rev-a", "rev-o", "rev-u", "rev-g"}.issubset(set(alt_ids_0)))
+            # Unconsented different-vendor candidates precede same-vendor rev-g.
+            self.assertLess(alt_ids_0.index("rev-a"), alt_ids_0.index("rev-g"))
+
+            # Consent rev-g, rev-a, rev-o (leave rev-u unconsented); remember rev-o as preferred reviewer.
+            for aid in ("rev-g", "rev-a", "rev-o"):
+                rc, _ = run_script("agent.py", "consent", str(repo), aid, env_extra=env)
+                self.assertEqual(rc, 0)
+            rc, _ = run_script("agent.py", "prefer", str(repo), "--reviewer", "rev-o", env_extra=env)
+            self.assertEqual(rc, 0)
+
+            # AC-12: review without --to uses remembered rev-o.
+            rc, r_mem = run_script("dispatch.py", "review", str(repo), env_extra=env)
+            self.assertEqual(rc, 0, r_mem)
+            self.assertEqual(r_mem["agent"], "rev-o")
+            self.assertEqual(run_calls("rev-o"), 1)
+
+            # 2. AC-9: primary reviewer fails (nonzero exit) without fallback -> NO switching; Q2 ordering in alternatives.
+            set_ctrl("rev-a", fail_exit=3, fail_stderr="quota exceeded")
+            rc, r_fail = run_script(
+                "dispatch.py", "review", str(repo), "--to", "rev-a", "--card", rel_card,
+                env_extra=env,
+            )
+            self.assertEqual(rc, 1, r_fail)
+            self.assertFalse(r_fail["ok"])
+            self.assertEqual(r_fail["failure"]["reason"], "nonzero_exit")
+            self.assertIn("quota exceeded", r_fail["failure"]["detail"])
+            self.assertNotIn("reviewer_switched", r_fail)
+            # No other agent was invoked.
+            self.assertEqual(run_calls("rev-o"), 1)
+            self.assertEqual(run_calls("rev-g"), 0)
+            self.assertEqual(run_calls("rev-u"), 0)
+
+            # Verify Q2 ordering: [consented+diff_vendor (rev-o), consented+same_vendor (rev-g), unconsented (rev-u)].
+            fake_alts = [a["id"] for a in r_fail["alternatives"] if a["id"].startswith("rev-")]
+            self.assertEqual(fake_alts, ["rev-o", "rev-g", "rev-u"])
+
+            # Timeout failure also returns structured failure + alternatives without switching.
+            set_ctrl("rev-a", fail_exit=0, sleep_sec=3)
+            rc, r_to = run_script(
+                "dispatch.py", "review", str(repo), "--to", "rev-a", "--timeout", "1",
+                env_extra=env,
+            )
+            self.assertEqual(rc, 1, r_to)
+            self.assertEqual(r_to["failure"]["reason"], "timeout")
+            self.assertEqual(run_calls("rev-o"), 1)
+            set_ctrl("rev-a", fail_exit=3, sleep_sec=0)
+
+            # 3. AC-10: authorize fallback order [rev-a, rev-o] -> primary failure switches to rev-o cleanly.
+            rc, _ = run_script("agent.py", "fallback", str(repo), "--order", "rev-a,rev-o", env_extra=env)
+            self.assertEqual(rc, 0)
+
+            rc, r_sw = run_script(
+                "dispatch.py", "review", str(repo), "--to", "rev-a", "--card", rel_card,
+                env_extra=env,
+            )
+            self.assertEqual(rc, 0, r_sw)
+            self.assertTrue(r_sw["ok"])
+            self.assertEqual(r_sw["agent"], "rev-o")
+            self.assertEqual(r_sw["reviewer_switched"], {"from": "rev-a", "to": "rev-o", "reason": "nonzero_exit"})
+            self.assertEqual(len(r_sw["attempts"]), 2)
+            self.assertEqual([a["agent"] for a in r_sw["attempts"]], ["rev-a", "rev-o"])
+            self.assertEqual(run_calls("rev-o"), 2)
+
+            # When all fallback candidates fail, report all_reviewers_failed with combined attempts & alternatives.
+            set_ctrl("rev-o", fail_exit=4, fail_stderr="rev-o down")
+            rc, r_allfail = run_script(
+                "dispatch.py", "review", str(repo), "--to", "rev-a", "--card", rel_card,
+                env_extra=env,
+            )
+            self.assertEqual(rc, 1, r_allfail)
+            self.assertEqual(r_allfail["failure"]["reason"], "all_reviewers_failed")
+            self.assertEqual(len(r_allfail["attempts"]), 2)
+            self.assertIn("rev-a", r_allfail["failure"]["detail"])
+            self.assertIn("rev-o", r_allfail["failure"]["detail"])
+            alt_after_all = {a["id"] for a in r_allfail["alternatives"]}
+            self.assertNotIn("rev-a", alt_after_all)
+            self.assertNotIn("rev-o", alt_after_all)
+            set_ctrl("rev-o", fail_exit=0, fail_stderr="")
+
+            # Revoking fallback restores AC-9 (no automatic switch).
+            rc, _ = run_script("agent.py", "fallback", str(repo), "--revoke", env_extra=env)
+            self.assertEqual(rc, 0)
+            o_before_rev = run_calls("rev-o")
+            rc, r_after_rev = run_script(
+                "dispatch.py", "review", str(repo), "--to", "rev-a",
+                env_extra=env,
+            )
+            self.assertEqual(rc, 1, r_after_rev)
+            self.assertEqual(r_after_rev["failure"]["reason"], "nonzero_exit")
+            self.assertNotIn("reviewer_switched", r_after_rev)
+            self.assertEqual(run_calls("rev-o"), o_before_rev)
+
+            # 4. AC-11: even with fallback authorized, `work` and `ask` NEVER auto-switch.
+            rc, _ = run_script("agent.py", "fallback", str(repo), "--order", "rev-a,rev-o", env_extra=env)
+            self.assertEqual(rc, 0)
+            work_card = self._write_card(repo, "T002", "claimed", "", scope="app.py")
+            work_card.write_text(
+                work_card.read_text(encoding="utf-8").replace("owner:\n", "owner: rev-a\n"),
+                encoding="utf-8",
+            )
+            rel_work_card = work_card.relative_to(repo).as_posix()
+
+            # Pre-probe write capability for rev-a while healthy, then make formal work run fail.
+            set_ctrl("rev-a", fail_exit=0)
+            rc, _ = run_script("agent.py", "probe", "rev-a", "--write", env_extra=env)
+            self.assertEqual(rc, 0)
+            set_ctrl("rev-a", fail_exit=5, fail_stderr="worker crashed")
+
+            o_before_work = run_calls("rev-o")
+            rc, r_work_fail = run_script(
+                "dispatch.py", "work", str(repo), rel_work_card, "--to", "rev-a",
+                env_extra=env,
+            )
+            self.assertEqual(rc, 1, r_work_fail)
+            self.assertFalse(r_work_fail["ok"])
+            self.assertEqual(r_work_fail["failure"]["reason"], "nonzero_exit")
+            self.assertIn("alternatives", r_work_fail)
+            self.assertNotIn("reviewer_switched", r_work_fail)
+            self.assertEqual(run_calls("rev-o"), o_before_work, "work must NEVER auto-switch")
+
+            rc, r_ask_fail = run_script(
+                "dispatch.py", "ask", str(repo), "--to", "rev-a", "--prompt", "hi",
+                env_extra=env,
+            )
+            self.assertEqual(rc, 1, r_ask_fail)
+            self.assertEqual(r_ask_fail["failure"]["reason"], "nonzero_exit")
+            self.assertNotIn("reviewer_switched", r_ask_fail)
+            self.assertEqual(run_calls("rev-o"), o_before_work, "ask must NEVER auto-switch")
+
+            # 5. Safety stops even with fallback authorized (rev-a, rev-o authorized above).
+            set_ctrl("rev-a", fail_exit=0, fail_stderr="")
+            with self.subTest("unconsented primary reviewer stops; fallback is not used"):
+                rc, _ = run_script("agent.py", "consent", str(repo), "rev-g", "--revoke", env_extra=env)
+                self.assertEqual(rc, 0)
+                o_before = run_calls("rev-o")
+                rc, r_nc = run_script("dispatch.py", "review", str(repo), "--to", "rev-g", env_extra=env)
+                self.assertEqual(rc, 1, r_nc)
+                self.assertEqual(r_nc["failure"]["reason"], "needs_consent")
+                self.assertNotIn("reviewer_switched", r_nc)
+                self.assertEqual(run_calls("rev-o"), o_before)
+            with self.subTest("a reviewer that mutated files is never masked by switching"):
+                set_ctrl("rev-a", work_write={"path": "app.py", "content": "tampered\n"})
+                o_before = run_calls("rev-o")
+                rc, r_mut = run_script("dispatch.py", "review", str(repo), "--to", "rev-a", env_extra=env)
+                self.assertEqual(rc, 1, r_mut)
+                self.assertTrue(r_mut["readonly_violation"], r_mut)
+                self.assertNotIn("reviewer_switched", r_mut)
+                self.assertEqual(run_calls("rev-o"), o_before)
+                set_ctrl("rev-a", work_write=None)
+                (repo / "app.py").write_text("v2\n", encoding="utf-8")
+
+            # 6. A reviewer that can neither run commands nor read files gets untracked files inline.
+            cp = root / "ctrl_rev-n.json"
+            self._make_fake_dispatch_cli(bin_dir, "rev-n", cp, {"can_run_commands": False, "can_read_files": False})
+            rc, res = run_script("agent.py", "save", "rev-n", "--readonly-args", "--ro -p={prompt}",
+                                 "--vendor", "other", "--find", "rev-n", env_extra=env)
+            self.assertEqual(rc, 0, res)
+            rc, _ = run_script("agent.py", "consent", str(repo), "rev-n", env_extra=env)
+            self.assertEqual(rc, 0)
+            (repo / "new_mod.py").write_text("UNTRACKED_TOKEN_42 = 1\n", encoding="utf-8")
+            rc, r_new = run_script("dispatch.py", "review", str(repo), "--to", "rev-n", env_extra=env)
+            self.assertEqual(rc, 0, r_new)
+            payload = json.loads(r_new["stdout"])
+            self.assertIn("+UNTRACKED_TOKEN_42 = 1", payload["prompt"])
+            self.assertIn("+++ b/new_mod.py", payload["prompt"])
 
 
 if __name__ == "__main__":

@@ -2,34 +2,46 @@
   {
     "id": "codex",
     "name": "Codex CLI (OpenAI)",
+    "vendor": "openai",
     "kind": "codex",
     "find": ["codex"],
     "paths": [
       "/opt/homebrew/bin/codex",
       "/usr/local/bin/codex",
       "~/AppData/Roaming/npm/codex.cmd"
-    ]
+    ],
+    "readonly_args": ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "{model_args}", "-"],
+    "write_args": ["exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "{model_args}", "-"],
+    "model_args": ["--model", "{model}"]
   },
   {
     "id": "claude",
     "name": "Claude Code (Anthropic)",
+    "vendor": "anthropic",
     "kind": "claude",
     "find": ["claude"],
     "paths": [
       "~/.local/bin/claude",
       "~/.claude/local/claude",
       "~/AppData/Roaming/npm/claude.cmd"
-    ]
+    ],
+    "readonly_args": ["-p", "{model_args}", "--tools", "Read,Grep,Glob"],
+    "write_args": ["-p", "{model_args}", "--permission-mode", "acceptEdits"],
+    "model_args": ["--model", "{model}"]
   },
   {
     "id": "gemini",
     "name": "Gemini CLI (Google)",
+    "vendor": "google",
     "kind": "gemini",
     "find": ["gemini"],
     "paths": [
       "/opt/homebrew/bin/gemini",
       "/usr/local/bin/gemini",
       "~/AppData/Roaming/npm/gemini.cmd"
-    ]
+    ],
+    "readonly_args": ["{model_args}"],
+    "write_args": ["{model_args}", "--yolo"],
+    "model_args": ["-m", "{model}"]
   }
 ]
