@@ -1146,7 +1146,7 @@ class TestRepoKeel(unittest.TestCase):
             rest = "".join(body[hdr_idx + 1:])
 
             # 1) UTF-8 BOM + header on the very first line: recorded mode is kept, no header re-inserted
-            agents.write_bytes(("﻿" + body[hdr_idx] + rest).encode("utf-8"))
+            agents.write_bytes(("\ufeff" + body[hdr_idx] + rest).encode("utf-8"))
             self.assertEqual(run_script("detect.py", str(p))[1]["existing_oss_mode"], "gitignore")
             rc_v, vres = run_script("validate.py", str(p), "--strict")
             self.assertEqual(rc_v, 0, vres)
