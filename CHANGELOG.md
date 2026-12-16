@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Updated `references/agents.md` with a verified read-only template for Antigravity CLI (`agy` 1.5.31, tested on macOS) using session-only `--settings` `permissions.deny` (`write_file(*)`, `command(*)`, `mcp(*)`, `read_url(*)`, `execute_url(*)`) instead of `--mode plan`, verified across repeated forced probes, adversarial write/subagent/workflow checks, and an end-to-end `dispatch.py review` run.
+
 ## v2.10.0 (2026-12-15)
 
 - **Added: opt-in operations practices for Profile A** (the P2 items of the 2026-12-14 coverage review). Profile A gains section 13, five items that each state when they apply, and projects that meet none of the conditions skip them:

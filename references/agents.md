@@ -71,18 +71,17 @@
    - **写过一次就记住**：只读模板只要在试跑或真实只读调用中改过一次文件，就记为「只读不可靠」（`readonly_tainted`，含来源 `probe` / `run`、时间与当时的改动），之后试跑即使没写也仍然 `readonly_ok: false`，`dispatch.py` 拒绝把它用于 `ask` / `review`，也不会出现在只读候选里。这条记录与试跑缓存分开保存，CLI 升级不会清掉它；只有用 `save --replace` 改了只读参数（`--readonly-args` 或 `--model-args`）才会重新判定，只改可写参数或名称不会。`agent.py status` 会显示它。
    - 若试跑未通过（如调不通、只读模板误改了文件、或可写未落盘），重新核对 `--help` 调整参数并带 `--replace` 保存后重试；仍无法确认只读或可写能力的，如实告知用户，**不得**将未通过 `readonly_ok` 的模板用于 `ask` / `review`。
 
-### 实测示例：Antigravity CLI（`agy`，2026-12-15 实测）
+### 实测示例：Antigravity CLI（`agy` 1.5.31，2026-12-16 macOS 实测）
 
 | 用途 | 模板 | 试跑结果 |
 |---|---|---|
-| 可写（`work`） | `--write-args "--mode auto --sandbox {model_args} -p={prompt}"`，`--model-args "--model {model}"` | 能写文件、运行命令；T005–T007 均由它在隔离 worktree 中实现 |
-| 只读（`ask` / `review`） | 暂无可用模板 `[待验证]` | 见下 |
+| 可写（`work`） | `--write-args "--mode auto --sandbox {model_args} -p={prompt}"`，`--model-args "--model {model}"` | `write_ok: true`，能写文件、运行命令；T005–T007 均由它在隔离 worktree 中实现 |
+| 只读（`ask` / `review`） | `--readonly-args "--disable-slash-commands --sandbox --settings '{\"agentMode\":\"\",\"toolPermission\":\"request-review\",\"artifactReviewPolicy\":\"always-proceed\",\"enableTerminalSandbox\":true,\"permissions\":{\"allow\":[\"read_file(*)\"],\"deny\":[\"write_file(*)\",\"command(*)\",\"mcp(*)\",\"read_url(*)\",\"execute_url(*)\"]}}' {model_args} -p={prompt}"`，`--model-args "--model {model}"` | `readonly_ok: true`、`can_read_files: true`、`can_read_external: true`、`can_run_commands: false`（连续 3 次 `--force` 试跑、直接/子代理/工作流对抗写入测试及端到端 `dispatch.py review` 均零改动；diff 由 `dispatch.py` 自动内联或通过外部临时文件交付，与内置 `claude` 审查方一致） |
 
-- **只读试跑均未通过**：
-  - `--mode plan` 在非交互运行时，遇到需要授权的工具会自动拒绝，并且什么都不输出。
-  - 加 `--dangerously-skip-permissions`，或用 `--settings` 的 `permissions.allow` 只放行 `command(git …)`，都能正常回复，但都会按要求新建 `written.txt`，`readonly_ok` 为 false。
-  - 同一模板时写时不写：多次复现都会写入，也有一次 `--force` 重测没写，缓存随即显示可靠，随后的真实审查就在用户仓库里运行了它。这正说明只读不能凭一次试跑判断；现在写过一次就会被记住（见上），只读调用也改在副本中运行（见第 5 节）。
-- **结论**：在找到能通过试跑的只读写法之前，`agy` 只用于 `work`；审查请选其他已通过试跑的 Agent。
+- **为何不能用 `--mode plan`**：`--mode plan` 仅在提示词前拼接 `/plan` 引导先规划，并不在权限引擎层禁止写文件；而 `agy` 对工作区内 `write_file` 默认自动放行。结果是不授权时无头模式静默无输出，加 `--dangerously-skip-permissions` 或只配 `permissions.allow` 时又会出现“时写时不写”（一旦写入即触发 `readonly_tainted` 拒绝，见上）。
+- **为何同时封死 `command(*)`**：`agy` 终端沙箱将工作区挂载为可写，且 `command(prefix)` 规则放行简单文件重定向（如 `git status > written.txt`）。只有通过会话级 `--settings`（仅本次生效，不修改磁盘上的 `~/.gemini/antigravity-cli/settings.json`）在 `permissions.deny` 中同时封死 `write_file(*)`、`command(*)`、`mcp(*)` 与网络/浏览器（优先级 `Deny > Ask > Allow`，子代理与 `run_workflow` 均受其约束），才能在引擎层确保只读。
+- **保存命令注意**：用 `agent.py save` 保存时，须确保传给脚本的 `--readonly-args` 中单引号把紧凑 JSON 括住、保留内部双引号（保存后可在 `agents.json` 中核对 `--settings` 后一项是否为合法 JSON 字符串；运行期 `dispatch.py` 走 `shell=False` 参数数组，跨平台不受 shell 引号影响）。
+- **结论**：使用上述 `--settings` 只读模板并经本机 `agent.py probe agy` 通过后，`agy` 可同时用于 `work` 与 `ask` / `review`（未实测平台仍以本机 `probe` 结果为准）。
 
 ---
 
