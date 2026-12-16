@@ -29,6 +29,7 @@ TEMPLATES_DIR = SKILL_DIR / "templates"
 sys.path.insert(0, str(SCRIPT_DIR))
 from _common import (  # noqa: E402
     DATE_RE,
+    assert_safe_write_path,
     ensure_utf8_stdio,
     find_header_line,
     git_tracked_under,
@@ -73,32 +74,6 @@ README_QUICKREF = """
 - **开工读什么**：`AGENTS.md` → `docs/AGENT-PROTOCOL.md`（如有）→ `HANDOFF.md` → 自己认领的 `tasks/` 任务卡。
 - **收尾写什么**：在 `handoff/YYYY-MM-DD-<agent>.md` 追加会话日志，核对收尾 3 项 DoD（活文档 / 规范入口 / 交接看板）。
 """
-
-
-def assert_safe_write_path(root: Path, target: Path, allow_git_dir: Path | None = None) -> None:
-    """Prevent writing outside root via symlinked files or parent directories."""
-    root_res = root.resolve()
-    git_res = allow_git_dir.resolve() if allow_git_dir else None
-
-    # Check if target itself is a symlink pointing outside root
-    if target.is_symlink():
-        resolved = target.resolve()
-        if not resolved.is_relative_to(root_res):
-            raise RuntimeError(f"Refusing to write through out-of-repo symlink: {target} -> {resolved}")
-
-    # Check every existing parent directory up to root
-    cur = target.parent
-    while True:
-        if cur.exists():
-            cur_res = cur.resolve()
-            in_root = cur_res.is_relative_to(root_res)
-            in_git = bool(git_res and cur_res.is_relative_to(git_res))
-            if not (in_root or in_git):
-                raise RuntimeError(f"Refusing to write outside workspace boundary: {target} (parent resolves to {cur_res})")
-            break
-        if cur == cur.parent:
-            break
-        cur = cur.parent
 
 
 def is_git_tracked(root: Path, rel_path: str) -> bool:

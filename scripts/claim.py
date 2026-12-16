@@ -29,7 +29,7 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from _common import clean_scalar, ensure_utf8_stdio, split_card  # noqa: E402
+from _common import clean_scalar, ensure_utf8_stdio, infer_coord_ref, split_card  # noqa: E402
 
 VALID_STATUSES = {"todo", "claimed", "in-progress", "review", "blocked", "done"}
 ALLOWED_TRANSITIONS = {
@@ -145,16 +145,6 @@ def check_card_clean(repo: Path, rel_path: str) -> None:
 def is_card_ignored(repo: Path, rel_path: str) -> bool:
     r = run_git(repo, ["check-ignore", "-q", "--", rel_path])
     return r.returncode == 0
-
-
-def infer_coord_ref(repo: Path) -> str | None:
-    r = run_git(repo, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-    if r.returncode == 0 and r.stdout.strip():
-        return r.stdout.strip().split("/", 1)[-1]
-    for cand in ("main", "master"):
-        if run_git(repo, ["show-ref", "--verify", "--quiet", f"refs/heads/{cand}"]).returncode == 0:
-            return cand
-    return None
 
 
 def check_coord_branch(repo: Path, explicit_ref: str) -> str:

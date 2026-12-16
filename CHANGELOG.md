@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Updated `references/agents.md` with a verified read-only template for Antigravity CLI (`agy` 1.5.31, tested on macOS) using session-only `--settings` `permissions.deny` (`write_file(*)`, `command(*)`, `mcp(*)`, `read_url(*)`, `execute_url(*)`) instead of `--mode plan`, verified across repeated forced probes, adversarial write/subagent/workflow checks, and an end-to-end `dispatch.py review` run.
+- Deduplicated `assert_safe_write_path` (`scripts/bootstrap.py`) and `infer_coord_ref` (`scripts/claim.py`) to reuse `scripts/_common.py`, and listed all 10 CLI scripts (adding `task.py` and `agent.py`) in `README.md` and `README.en.md`.
 
 ## v2.10.0 (2026-12-15)
 

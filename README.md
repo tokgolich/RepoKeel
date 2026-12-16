@@ -79,7 +79,7 @@ ln -s ~/.skills/repokeel ~/.gemini/config/skills/repokeel
 
 ## 进阶：底层脚本与 CI 集成（可选）
 
-普通用户无需手动执行。以下 8 个零依赖脚本可供 CI 或自定义流程直接调用：
+普通用户无需手动执行。以下 10 个零依赖脚本可供 CI 或自定义流程直接调用：
 
 ```bash
 python3 scripts/detect.py /path/to/repo --guide
@@ -87,9 +87,11 @@ python3 scripts/bootstrap.py /path/to/repo --summary "一句话定位" --dry-run
 python3 scripts/validate.py /path/to/repo --strict
 python3 scripts/spec.py new /path/to/repo "用户登录"
 python3 scripts/spec.py check /path/to/repo docs/internal/specs/20261215-login
+python3 scripts/task.py new /path/to/repo "用户登录" --scope src/auth/
 python3 scripts/release.py check /path/to/repo 2.3.0
 python3 scripts/session.py resume /path/to/repo --agent codex
 python3 scripts/claim.py claim /path/to/repo tasks/T001-core.md --agent codex --instance 1
+python3 scripts/agent.py status /path/to/repo
 python3 scripts/dispatch.py review /path/to/repo --to claude
 ```
 
