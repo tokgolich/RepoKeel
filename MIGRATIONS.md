@@ -4,6 +4,14 @@
 
 ---
 
+## v2.11.1（Skill 补丁，不改框架版本号 `2026-12-13`：修复 Claude 只读模板禁用延迟加载导致的 Token 暴涨）
+
+### 增量升级检查项
+- [ ] **已有项目无需迁移**：同步全局 Skill 后直接生效；仅 `claude` 试跑缓存因模板哈希变化自动刷新一次，`consent` 授权不受影响。
+- [ ] 如希望 `claude` 只读调用彻底跳过外部 MCP（进一步节省 Token 或用于高敏感仓库），可通过 `agent.py save claude --replace` 在 `readonly_args` 中追加 `--strict-mcp-config`。
+
+---
+
 ## v2.11.0（Skill 增量，不改框架版本号 `2026-12-13`：默认模板放开联网与 `work` 模式工具）
 
 ### 新增机制

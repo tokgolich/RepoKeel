@@ -26,7 +26,7 @@ import agent  # noqa: E402
 from _common import ensure_utf8_stdio, parse_agents_header  # noqa: E402
 
 CURRENT_VERSION = "2026-12-13"
-SKILL_VERSION = "2.11.0"
+SKILL_VERSION = "2.11.1"
 
 PUBLIC_GIT_HOSTS = {
     "github.com", "gitlab.com", "gitee.com", "codeberg.org", "bitbucket.org",

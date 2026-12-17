@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.11.1 (2026-12-17)
+
+- **Fixed: included `ToolSearch` in the built-in `claude` read-only template** (`agents.json` and `KNOWN_KIND_TEMPLATES`: `--tools Read,Grep,Glob,WebSearch,WebFetch,ToolSearch --allowedTools ...`). Previously, omitting `ToolSearch` from `--tools` disabled Claude Code's deferred tool loading and eagerly injected every configured MCP server's full JSON schema into every read-only call (on a machine with 316 MCP tools, first-turn cache creation spiked from ~30k to ~245k tokens). Keeping `ToolSearch` preserves normal on-demand MCP loading and cuts cold read-only context size by ~88% while keeping `Write`, `Edit`, and `Bash` unavailable. Users who want to skip external MCP servers entirely for read-only calls can override with `--strict-mcp-config` via `agent.py save --replace` (documented in `references/agents.md`).
+
 ## v2.11.0 (2026-12-17)
 
 - **Changed: enabled web access and work-mode tools in default templates** (no new `dispatch.py` flags; local read-only file protection stays intact):
