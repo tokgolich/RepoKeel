@@ -25,7 +25,7 @@
       "~/.claude/local/claude",
       "~/AppData/Roaming/npm/claude.cmd"
     ],
-    "readonly_args": ["-p", "{model_args}", "--tools", "Read,Grep,Glob,WebSearch,WebFetch", "--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch"],
+    "readonly_args": ["-p", "{model_args}", "--tools", "Read,Grep,Glob,WebSearch,WebFetch,ToolSearch", "--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch,ToolSearch"],
     "write_args": ["-p", "{model_args}", "--permission-mode", "acceptEdits", "--allowedTools", "Bash,WebSearch,WebFetch"],
     "model_args": ["--model", "{model}"]
   },

@@ -744,7 +744,7 @@ class TestRepoKeel(unittest.TestCase):
         claude_ro, claude_ro_in = agent.expand_template(builtin["claude"], "/bin/claude", "P", readonly=True)
         claude_rw, claude_rw_in = agent.expand_template(builtin["claude"], "/bin/claude", "P", readonly=False)
         self.assertIn("--tools", claude_ro)
-        self.assertIn("Read,Grep,Glob,WebSearch,WebFetch", claude_ro)
+        self.assertIn("Read,Grep,Glob,WebSearch,WebFetch,ToolSearch", claude_ro)
         self.assertIn("--allowedTools", claude_ro)
         self.assertIn("--permission-mode", claude_rw)
         self.assertIn("acceptEdits", claude_rw)
@@ -3728,8 +3728,8 @@ class TestRepoKeel(unittest.TestCase):
             ("codex", True, "m-test"): ["/bin/codex", "--search", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--model", "m-test", "-"],
             ("codex", False, ""): ["/bin/codex", "--search", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "-"],
             ("codex", False, "m-test"): ["/bin/codex", "--search", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "--model", "m-test", "-"],
-            ("claude", True, ""): ["/bin/claude", "-p", "--tools", "Read,Grep,Glob,WebSearch,WebFetch", "--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch"],
-            ("claude", True, "m-test"): ["/bin/claude", "-p", "--model", "m-test", "--tools", "Read,Grep,Glob,WebSearch,WebFetch", "--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch"],
+            ("claude", True, ""): ["/bin/claude", "-p", "--tools", "Read,Grep,Glob,WebSearch,WebFetch,ToolSearch", "--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch,ToolSearch"],
+            ("claude", True, "m-test"): ["/bin/claude", "-p", "--model", "m-test", "--tools", "Read,Grep,Glob,WebSearch,WebFetch,ToolSearch", "--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch,ToolSearch"],
             ("claude", False, ""): ["/bin/claude", "-p", "--permission-mode", "acceptEdits", "--allowedTools", "Bash,WebSearch,WebFetch"],
             ("claude", False, "m-test"): ["/bin/claude", "-p", "--model", "m-test", "--permission-mode", "acceptEdits", "--allowedTools", "Bash,WebSearch,WebFetch"],
             ("gemini", True, ""): ["/bin/gemini"],

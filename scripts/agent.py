@@ -54,7 +54,7 @@ KNOWN_KIND_TEMPLATES: dict[str, dict[str, Any]] = {
     },
     "claude": {
         "vendor": "anthropic",
-        "readonly_args": ["-p", "{model_args}", "--tools", "Read,Grep,Glob,WebSearch,WebFetch", "--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch"],
+        "readonly_args": ["-p", "{model_args}", "--tools", "Read,Grep,Glob,WebSearch,WebFetch,ToolSearch", "--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch,ToolSearch"],
         "write_args": ["-p", "{model_args}", "--permission-mode", "acceptEdits", "--allowedTools", "Bash,WebSearch,WebFetch"],
         "model_args": ["--model", "{model}"],
     },
