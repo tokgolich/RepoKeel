@@ -4,6 +4,19 @@
 
 ---
 
+## v2.11.0（Skill 增量，不改框架版本号 `2026-12-13`：默认模板放开联网与 `work` 模式工具）
+
+### 新增机制
+- 内置 `codex` 与 `claude` 模板（`agents.json` 及 `KNOWN_KIND_TEMPLATES`）默认在保持本地只读不写盘的前提下放开联网搜索/读网页，`claude` 的 `work` 模板同步放行 `Bash` 与联网（`gemini` 保持不变，联网能力 `[待验证]`）；未新增 `dispatch.py` 开关。
+- `references/agents.md` 更新了 `agy` 1.5.31 实测通过的只读与可写模板（会话级 `--settings` `permissions.deny` 替代 `--mode plan`，并放行 `read_url(*)`）。
+
+### 增量升级检查项
+- [ ] **已有项目无需迁移**：不改动框架版本、骨架文件或忽略规则，同步全局 Skill 后直接生效。
+- [ ] **试跑缓存自动刷新**：因 `codex` / `claude` 模板哈希变化，下次调用时会自动重跑一次 `probe` 并缓存；各项目已有 `consent` 授权记录不受影响。
+- [ ] **敏感 / 不可信仓库提示**：若需对极高敏感或不可信陌生仓库保持离线审查，可用 `agent.py save --replace` 收紧本机模板（例如去掉 `--search`、`WebFetch` 或将 `read_url(*)` 移回 `deny`）。
+
+---
+
 ## v2.10.0（Skill 增量，不改框架版本号 `2026-12-13`：运维与持续改进规范）
 
 ### 新增机制
