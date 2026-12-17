@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Enabled web access by default in read-only and write templates for `codex` (`--search`) and `claude` (read-only: `--tools Read,Grep,Glob,WebSearch,WebFetch --allowedTools ...`; write: `--permission-mode acceptEdits --allowedTools Bash,WebSearch,WebFetch`) in `agents.json` and `KNOWN_KIND_TEMPLATES`, and updated the verified `agy` example in `references/agents.md` to allow `read_url(*)` while keeping local file-write protection intact. Existing `codex` / `claude` probe caches automatically refresh due to template hash changes; users inspecting sensitive or untrusted repositories can tighten local overrides via `agent.py save --replace`.
 - Updated `references/agents.md` with a verified read-only template for Antigravity CLI (`agy` 1.5.31, tested on macOS) using session-only `--settings` `permissions.deny` (`write_file(*)`, `command(*)`, `mcp(*)`, `read_url(*)`, `execute_url(*)`) instead of `--mode plan`, verified across repeated forced probes, adversarial write/subagent/workflow checks, and an end-to-end `dispatch.py review` run.
 - Deduplicated `assert_safe_write_path` (`scripts/bootstrap.py`) and `infer_coord_ref` (`scripts/claim.py`) to reuse `scripts/_common.py`, and listed all 10 CLI scripts (adding `task.py` and `agent.py`) in `README.md` and `README.en.md`.
 

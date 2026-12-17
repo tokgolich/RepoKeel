@@ -44,19 +44,18 @@ _IS_WINDOWS = os.name == "nt"
 WINDOWS_REJECTED_EXTS = frozenset({".cmd", ".bat"})
 SKIP_HASH_DIRS = {".git", "node_modules", "target", "__pycache__", ".venv", "venv", ".worktrees"}
 
-# Known templates matching v2.6.0 dispatch.py build_command() output verbatim,
-# kept as fallback for legacy `kind`-only entries in default or user agents.json.
+# Known templates matching built-in agents.json (fallback for legacy `kind`-only entries in user agents.json).
 KNOWN_KIND_TEMPLATES: dict[str, dict[str, Any]] = {
     "codex": {
         "vendor": "openai",
-        "readonly_args": ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "{model_args}", "-"],
-        "write_args": ["exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "{model_args}", "-"],
+        "readonly_args": ["--search", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "{model_args}", "-"],
+        "write_args": ["--search", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "{model_args}", "-"],
         "model_args": ["--model", "{model}"],
     },
     "claude": {
         "vendor": "anthropic",
-        "readonly_args": ["-p", "{model_args}", "--tools", "Read,Grep,Glob"],
-        "write_args": ["-p", "{model_args}", "--permission-mode", "acceptEdits"],
+        "readonly_args": ["-p", "{model_args}", "--tools", "Read,Grep,Glob,WebSearch,WebFetch", "--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch"],
+        "write_args": ["-p", "{model_args}", "--permission-mode", "acceptEdits", "--allowedTools", "Bash,WebSearch,WebFetch"],
         "model_args": ["--model", "{model}"],
     },
     "gemini": {

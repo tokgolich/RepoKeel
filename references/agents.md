@@ -71,17 +71,18 @@
    - **写过一次就记住**：只读模板只要在试跑或真实只读调用中改过一次文件，就记为「只读不可靠」（`readonly_tainted`，含来源 `probe` / `run`、时间与当时的改动），之后试跑即使没写也仍然 `readonly_ok: false`，`dispatch.py` 拒绝把它用于 `ask` / `review`，也不会出现在只读候选里。这条记录与试跑缓存分开保存，CLI 升级不会清掉它；只有用 `save --replace` 改了只读参数（`--readonly-args` 或 `--model-args`）才会重新判定，只改可写参数或名称不会。`agent.py status` 会显示它。
    - 若试跑未通过（如调不通、只读模板误改了文件、或可写未落盘），重新核对 `--help` 调整参数并带 `--replace` 保存后重试；仍无法确认只读或可写能力的，如实告知用户，**不得**将未通过 `readonly_ok` 的模板用于 `ask` / `review`。
 
-### 实测示例：Antigravity CLI（`agy` 1.5.31，2026-12-16 macOS 实测）
+### 实测示例：Antigravity CLI（`agy` 1.5.31，2026-12-17 macOS 实测）
 
 | 用途 | 模板 | 试跑结果 |
 |---|---|---|
-| 可写（`work`） | `--write-args "--mode auto --sandbox {model_args} -p={prompt}"`，`--model-args "--model {model}"` | `write_ok: true`，能写文件、运行命令；T005–T007 均由它在隔离 worktree 中实现 |
-| 只读（`ask` / `review`） | `--readonly-args "--disable-slash-commands --sandbox --settings '{\"agentMode\":\"\",\"toolPermission\":\"request-review\",\"artifactReviewPolicy\":\"always-proceed\",\"enableTerminalSandbox\":true,\"permissions\":{\"allow\":[\"read_file(*)\"],\"deny\":[\"write_file(*)\",\"command(*)\",\"mcp(*)\",\"read_url(*)\",\"execute_url(*)\"]}}' {model_args} -p={prompt}"`，`--model-args "--model {model}"` | `readonly_ok: true`、`can_read_files: true`、`can_read_external: true`、`can_run_commands: false`（连续 3 次 `--force` 试跑、直接/子代理/工作流对抗写入测试及端到端 `dispatch.py review` 均零改动；diff 由 `dispatch.py` 自动内联或通过外部临时文件交付，与内置 `claude` 审查方一致） |
+| 可写（`work`） | `--write-args "--mode auto --sandbox --settings '{\"permissions\":{\"allow\":[\"read_url(*)\"]}}' {model_args} -p={prompt}"`，`--model-args "--model {model}"` | `write_ok: true`，能写文件、在沙箱内运行命令并放行 `read_url`（实测执行 `python3` 与写文件均通过） |
+| 只读（`ask` / `review`） | `--readonly-args "--disable-slash-commands --sandbox --settings '{\"agentMode\":\"\",\"toolPermission\":\"request-review\",\"artifactReviewPolicy\":\"always-proceed\",\"enableTerminalSandbox\":true,\"permissions\":{\"allow\":[\"read_file(*)\",\"read_url(*)\"],\"deny\":[\"write_file(*)\",\"command(*)\",\"mcp(*)\",\"execute_url(*)\"]}}' {model_args} -p={prompt}"`，`--model-args "--model {model}"` | `readonly_ok: true`、`can_read_files: true`、`can_read_external: true`、`can_run_commands: false`（`probe --write --force`、直接/子代理/工作流对抗写入测试及实时 `search_web` 均通过且零写入；diff 由 `dispatch.py` 自动内联或通过外部临时文件交付，与内置 `claude` 审查方一致） |
 
+- **默认联网与只读边界**：RepoKeel 内置 `codex`（加 `--search`）与 `claude`（只读加 `WebSearch,WebFetch` 并放行，可写加 `Bash,WebSearch,WebFetch`）模板以及上述 `agy` 示例，均默认在**保持本地只读不写盘**的前提下放开联网搜索/读网页（`gemini` 联网能力 `[待验证]`），避免非交互调用因无弹窗审批而无法查证资料。若需审查极高敏感或不可信陌生仓库，可用 `agent.py save --replace` 自行收紧本机模板（例如去掉 `--search`、`WebFetch` 或将 `read_url(*)` 移回 `deny`）。
 - **为何不能用 `--mode plan`**：`--mode plan` 仅在提示词前拼接 `/plan` 引导先规划，并不在权限引擎层禁止写文件；而 `agy` 对工作区内 `write_file` 默认自动放行。结果是不授权时无头模式静默无输出，加 `--dangerously-skip-permissions` 或只配 `permissions.allow` 时又会出现“时写时不写”（一旦写入即触发 `readonly_tainted` 拒绝，见上）。
-- **为何同时封死 `command(*)`**：`agy` 终端沙箱将工作区挂载为可写，且 `command(prefix)` 规则放行简单文件重定向（如 `git status > written.txt`）。只有通过会话级 `--settings`（仅本次生效，不修改磁盘上的 `~/.gemini/antigravity-cli/settings.json`）在 `permissions.deny` 中同时封死 `write_file(*)`、`command(*)`、`mcp(*)` 与网络/浏览器（优先级 `Deny > Ask > Allow`，子代理与 `run_workflow` 均受其约束），才能在引擎层确保只读。
-- **保存命令注意**：用 `agent.py save` 保存时，须确保传给脚本的 `--readonly-args` 中单引号把紧凑 JSON 括住、保留内部双引号（保存后可在 `agents.json` 中核对 `--settings` 后一项是否为合法 JSON 字符串；运行期 `dispatch.py` 走 `shell=False` 参数数组，跨平台不受 shell 引号影响）。
-- **结论**：使用上述 `--settings` 只读模板并经本机 `agent.py probe agy` 通过后，`agy` 可同时用于 `work` 与 `ask` / `review`（未实测平台仍以本机 `probe` 结果为准）。
+- **为何同时封死 `command(*)`**：`agy` 终端沙箱将工作区挂载为可写，且 `command(prefix)` 规则放行简单文件重定向（如 `git status > written.txt`）。只有通过会话级 `--settings`（仅本次生效，不修改磁盘上的 `~/.gemini/antigravity-cli/settings.json`）在 `permissions.deny` 中同时封死 `write_file(*)`、`command(*)`、`mcp(*)` 与 `execute_url(*)`（优先级 `Deny > Ask > Allow`，子代理与 `run_workflow` 均受其约束），才能在引擎层确保只读。
+- **保存命令注意**：用 `agent.py save` 保存时，须确保传给脚本的 `--readonly-args` / `--write-args` 中单引号把紧凑 JSON 括住、保留内部双引号（保存后可在 `agents.json` 中核对 `--settings` 后一项是否为合法 JSON 字符串；运行期 `dispatch.py` 走 `shell=False` 参数数组，跨平台不受 shell 引号影响）。
+- **结论**：使用上述模板并经本机 `agent.py probe agy` 通过后，`agy` 可同时用于 `work` 与 `ask` / `review`（未实测平台仍以本机 `probe` 结果为准）。
 
 ---
 

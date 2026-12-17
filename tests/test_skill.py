@@ -734,7 +734,9 @@ class TestRepoKeel(unittest.TestCase):
 
         codex_ro, codex_ro_in = agent.expand_template(builtin["codex"], "/bin/codex", "P", readonly=True)
         codex_rw, codex_rw_in = agent.expand_template(builtin["codex"], "/bin/codex", "P", readonly=False)
+        self.assertIn("--search", codex_ro)
         self.assertIn("read-only", codex_ro)
+        self.assertIn("--search", codex_rw)
         self.assertIn("workspace-write", codex_rw)
         self.assertEqual(codex_rw[-1], "-")
         self.assertEqual((codex_ro_in, codex_rw_in), ("P", "P"))
@@ -742,8 +744,11 @@ class TestRepoKeel(unittest.TestCase):
         claude_ro, claude_ro_in = agent.expand_template(builtin["claude"], "/bin/claude", "P", readonly=True)
         claude_rw, claude_rw_in = agent.expand_template(builtin["claude"], "/bin/claude", "P", readonly=False)
         self.assertIn("--tools", claude_ro)
+        self.assertIn("Read,Grep,Glob,WebSearch,WebFetch", claude_ro)
+        self.assertIn("--allowedTools", claude_ro)
         self.assertIn("--permission-mode", claude_rw)
         self.assertIn("acceptEdits", claude_rw)
+        self.assertIn("--allowedTools", claude_rw)
         self.assertEqual((claude_ro_in, claude_rw_in), ("P", "P"))
 
     def test_30_dispatch_blocks_bad_task_id_and_invalid_base(self) -> None:
@@ -3716,16 +3721,17 @@ class TestRepoKeel(unittest.TestCase):
             agent.expand_template(stdin_tpl, "/bin/incli", "hi", readonly=False)
 
         # 3. AC-5: Built-in codex / claude / gemini (both agents.json template data and legacy `kind`-only
-        # entries) expand identically to v2.6.0 dispatch.build_command across all 12 combinations.
-        v260_expected: dict[tuple[str, bool, str], list[str]] = {
-            ("codex", True, ""): ["/bin/codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"],
-            ("codex", True, "m-test"): ["/bin/codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--model", "m-test", "-"],
-            ("codex", False, ""): ["/bin/codex", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "-"],
-            ("codex", False, "m-test"): ["/bin/codex", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "--model", "m-test", "-"],
-            ("claude", True, ""): ["/bin/claude", "-p", "--tools", "Read,Grep,Glob"],
-            ("claude", True, "m-test"): ["/bin/claude", "-p", "--model", "m-test", "--tools", "Read,Grep,Glob"],
-            ("claude", False, ""): ["/bin/claude", "-p", "--permission-mode", "acceptEdits"],
-            ("claude", False, "m-test"): ["/bin/claude", "-p", "--model", "m-test", "--permission-mode", "acceptEdits"],
+        # entries) expand consistently across all 12 combinations (with web search & work-mode tools enabled
+        # for codex and claude while keeping read-only file boundaries intact).
+        expected_expansions: dict[tuple[str, bool, str], list[str]] = {
+            ("codex", True, ""): ["/bin/codex", "--search", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"],
+            ("codex", True, "m-test"): ["/bin/codex", "--search", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--model", "m-test", "-"],
+            ("codex", False, ""): ["/bin/codex", "--search", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "-"],
+            ("codex", False, "m-test"): ["/bin/codex", "--search", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "--model", "m-test", "-"],
+            ("claude", True, ""): ["/bin/claude", "-p", "--tools", "Read,Grep,Glob,WebSearch,WebFetch", "--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch"],
+            ("claude", True, "m-test"): ["/bin/claude", "-p", "--model", "m-test", "--tools", "Read,Grep,Glob,WebSearch,WebFetch", "--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch"],
+            ("claude", False, ""): ["/bin/claude", "-p", "--permission-mode", "acceptEdits", "--allowedTools", "Bash,WebSearch,WebFetch"],
+            ("claude", False, "m-test"): ["/bin/claude", "-p", "--model", "m-test", "--permission-mode", "acceptEdits", "--allowedTools", "Bash,WebSearch,WebFetch"],
             ("gemini", True, ""): ["/bin/gemini"],
             ("gemini", True, "m-test"): ["/bin/gemini", "-m", "m-test"],
             ("gemini", False, ""): ["/bin/gemini", "--yolo"],
@@ -3745,7 +3751,7 @@ class TestRepoKeel(unittest.TestCase):
                             got_argv, got_stdin = agent.expand_template(
                                 cfg_item, f"/bin/{kind}", "PROMPT", readonly=ro, model=model,
                             )
-                            self.assertEqual(got_argv, v260_expected[(kind, ro, model)])
+                            self.assertEqual(got_argv, expected_expansions[(kind, ro, model)])
                             self.assertEqual(got_stdin, "PROMPT")
 
         # Legacy generic `args` entry drops {prompt} args and uses stdin, matching v2.6.0.

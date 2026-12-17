@@ -10,8 +10,8 @@
       "/usr/local/bin/codex",
       "~/AppData/Roaming/npm/codex.cmd"
     ],
-    "readonly_args": ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "{model_args}", "-"],
-    "write_args": ["exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "{model_args}", "-"],
+    "readonly_args": ["--search", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "{model_args}", "-"],
+    "write_args": ["--search", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "{model_args}", "-"],
     "model_args": ["--model", "{model}"]
   },
   {
@@ -25,8 +25,8 @@
       "~/.claude/local/claude",
       "~/AppData/Roaming/npm/claude.cmd"
     ],
-    "readonly_args": ["-p", "{model_args}", "--tools", "Read,Grep,Glob"],
-    "write_args": ["-p", "{model_args}", "--permission-mode", "acceptEdits"],
+    "readonly_args": ["-p", "{model_args}", "--tools", "Read,Grep,Glob,WebSearch,WebFetch", "--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch"],
+    "write_args": ["-p", "{model_args}", "--permission-mode", "acceptEdits", "--allowedTools", "Bash,WebSearch,WebFetch"],
     "model_args": ["--model", "{model}"]
   },
   {
