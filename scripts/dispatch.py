@@ -22,12 +22,14 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import unicodedata
+from collections.abc import Sequence
 from datetime import date
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -256,23 +258,52 @@ def _abs_git_path(cwd: Path, raw: str | None) -> Path | None:
     return path if path.is_absolute() else (cwd / path).resolve()
 
 
-def _copy_listing(src: Path) -> tuple[bool, list[str], list[str]]:
-    """Return (is_git, paths_to_copy, skipped_submodules). Ignored files are never listed."""
-    if _git_text(src, "rev-parse", "--is-inside-work-tree") != "true":
-        paths: list[str] = []
-        for dirpath, dirnames, filenames in os.walk(src):
-            dirnames[:] = sorted(d for d in dirnames if d != ".git")
-            for fn in sorted(filenames):
-                paths.append((Path(dirpath) / fn).relative_to(src).as_posix())
-            if len(paths) > COPY_MAX_FILES:
-                break
-        return False, paths, []
-    staged = _git_bytes(src, "ls-files", "-z", "--stage")
-    others = _git_bytes(src, "ls-files", "-z", "--others", "--exclude-standard")
+_ALLOWED_ENV_NAMES = frozenset({".env.example", ".env.sample", ".env.template"})
+_SSH_KEY_PREFIXES = ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
+
+
+def _is_abs_or_drive_path(raw: str) -> bool:
+    return (
+        raw.startswith(("/", "\\"))
+        or (len(raw) >= 2 and raw[1] == ":")
+        or Path(raw).is_absolute()
+        or PureWindowsPath(raw).is_absolute()
+    )
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(path))
+
+
+def _is_sensitive_filename(name: str) -> bool:
+    """Return True for common credential and private-key basenames (case-insensitive)."""
+    low = name.lower()
+    if low == ".env" or low.startswith(".env."):
+        return low not in _ALLOWED_ENV_NAMES
+    if low.endswith((".pem", ".key")):
+        return True
+    if low.startswith(_SSH_KEY_PREFIXES):
+        return not low.endswith(".pub")
+    return False
+
+
+def _has_symlink_component(root: Path, parts: tuple[str, ...]) -> bool:
+    cur = root
+    for part in parts:
+        cur = cur / part
+        if _is_symlink_or_junction(cur):
+            return True
+    return False
+
+
+def _git_ls_files(src: Path, *pathspecs: str) -> tuple[list[str], list[str]]:
+    extra = ("--", *pathspecs) if pathspecs else ()
+    staged = _git_bytes(src, "ls-files", "-z", "--stage", *extra)
+    others = _git_bytes(src, "ls-files", "-z", "--others", "--exclude-standard", *extra)
     if staged is None or others is None:
         raise IsolationError("isolation_failed", f"Could not list files in '{src}' with git ls-files.")
     seen: set[str] = set()
-    paths = []
+    paths: list[str] = []
     submodules: list[str] = []
     for entry in staged.split(b"\0"):
         if not entry:
@@ -291,22 +322,315 @@ def _copy_listing(src: Path) -> tuple[bool, list[str], list[str]]:
         if rel and rel not in seen:
             seen.add(rel)
             paths.append(rel)
+    return paths, submodules
+
+
+def _validate_only_entry(src_res: Path, raw: Any) -> tuple[str, Path, os.stat_result]:
+    if not isinstance(raw, str) or not raw or not raw.strip():
+        raise IsolationError("isolation_failed", "Invalid --only path: provide a non-empty relative path.")
+    if "\x00" in raw:
+        raise IsolationError("isolation_failed", f"Invalid --only path {raw!r}: NUL byte is not allowed.")
+    if "\\" in raw:
+        raise IsolationError(
+            "isolation_failed",
+            f"Invalid --only path {raw!r}: backslashes are not allowed; use '/' separators.",
+        )
+    if _is_abs_or_drive_path(raw):
+        raise IsolationError(
+            "isolation_failed",
+            f"Invalid --only path {raw!r}: absolute paths, UNC paths, and drive prefixes are not allowed.",
+        )
+    posix = PurePosixPath(raw)
+    if posix.anchor or not posix.parts:
+        raise IsolationError(
+            "isolation_failed",
+            f"Invalid --only path {raw!r}: provide a relative file or subdirectory path inside the repository.",
+        )
+    for part in posix.parts:
+        if part == "..":
+            raise IsolationError("isolation_failed", f"Invalid --only path {raw!r}: '..' is not allowed.")
+        if part.lower() == ".git":
+            raise IsolationError("isolation_failed", f"Invalid --only path {raw!r}: '.git' paths are not allowed.")
+
+    cur = src_res
+    for part in posix.parts:
+        cur = cur / part
+        try:
+            is_link = _is_symlink_or_junction(cur)
+        except OSError as exc:
+            raise IsolationError("isolation_failed", f"Invalid --only path {raw!r}: {exc}") from exc
+        if is_link:
+            link_rel = cur.relative_to(src_res).as_posix()
+            raise IsolationError(
+                "isolation_failed",
+                f"--only does not accept symlinks ({link_rel!r} via {raw!r}); pass a regular file or directory path.",
+            )
+
+    try:
+        st = os.lstat(cur)
+    except FileNotFoundError:
+        raise IsolationError("isolation_failed", f"--only path does not exist: {raw!r}.") from None
+    except OSError as exc:
+        raise IsolationError("isolation_failed", f"Cannot access --only path {raw!r}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise IsolationError(
+            "isolation_failed",
+            f"--only does not accept symlinks ({raw!r}); pass a regular file or directory path.",
+        )
+
+    try:
+        target_res = cur.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise IsolationError("isolation_failed", f"Cannot resolve --only path {raw!r}: {exc}") from exc
+    if not target_res.is_relative_to(src_res):
+        raise IsolationError("isolation_failed", f"--only path escapes the repository: {raw!r}.")
+    return posix.as_posix(), cur, st
+
+
+def _subset_listing(
+    src_res: Path,
+    only: Sequence[str],
+    *,
+    max_files: int = COPY_MAX_FILES,
+) -> tuple[list[str], list[str], list[str]]:
+    """Resolve explicit `--only` paths to (sorted_files, skipped_submodules, skipped_links)."""
+    is_git: bool | None = None
+    selected: set[str] = set()
+    submodules: dict[str, None] = {}
+    skipped_links: dict[str, None] = {}
+
+    for raw in only:
+        rel_norm, target, st = _validate_only_entry(src_res, raw)
+        if stat.S_ISREG(st.st_mode):
+            if _is_sensitive_filename(target.name):
+                raise IsolationError(
+                    "isolation_failed",
+                    f"Refusing sensitive credential/key file in --only: {rel_norm!r}.",
+                )
+            selected.add(rel_norm)
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            raise IsolationError(
+                "isolation_failed",
+                f"--only path must be a regular file or directory: {raw!r}.",
+            )
+
+        if is_git is None:
+            is_git = _git_text(src_res, "rev-parse", "--is-inside-work-tree") == "true"
+
+        found_in_dir = 0
+        if is_git:
+            try:
+                chk = subprocess.run(
+                    ["git", "check-ignore", "-q", "--", rel_norm],
+                    cwd=str(src_res),
+                    capture_output=True,
+                )
+            except OSError as exc:
+                raise IsolationError(
+                    "isolation_failed",
+                    f"Could not check Git ignore status for {rel_norm!r}: {exc}",
+                ) from exc
+            if chk.returncode == 0:
+                raise IsolationError(
+                    "isolation_failed",
+                    (
+                        f"--only directory {rel_norm!r} is ignored by Git; refusing directory expansion to avoid "
+                        "copying sensitive files. Pass ignored files individually with repeated --only flags."
+                    ),
+                )
+            if chk.returncode != 1:
+                err = chk.stderr.decode("utf-8", errors="replace").strip()
+                raise IsolationError(
+                    "isolation_failed",
+                    f"Could not check Git ignore status for {rel_norm!r}: {err or f'exit code {chk.returncode}'}.",
+                )
+
+            raw_paths, raw_subs = _git_ls_files(src_res, f":(literal){rel_norm}")
+            for sub in raw_subs:
+                submodules[sub] = None
+            for rel_file in raw_paths:
+                fposix = PurePosixPath(rel_file)
+                fparts = fposix.parts
+                if not fparts or any(p.lower() == ".git" for p in fparts):
+                    continue
+                rel_clean = fposix.as_posix()
+                fp = src_res.joinpath(*fparts)
+                try:
+                    if _has_symlink_component(src_res, fparts):
+                        skipped_links[rel_clean] = None
+                        continue
+                    fst = os.lstat(fp)
+                except FileNotFoundError:
+                    continue  # tracked/staged file deleted from the working tree
+                except OSError as exc:
+                    raise IsolationError(
+                        "isolation_failed",
+                        f"Cannot access {rel_clean!r} under {rel_norm!r}: {exc}",
+                    ) from exc
+                if stat.S_ISLNK(fst.st_mode):
+                    skipped_links[rel_clean] = None
+                    continue
+                if not stat.S_ISREG(fst.st_mode):
+                    continue
+                try:
+                    fp_res = fp.resolve(strict=False)
+                except (OSError, RuntimeError) as exc:
+                    raise IsolationError("isolation_failed", f"Cannot resolve {rel_clean!r}: {exc}") from exc
+                if not fp_res.is_relative_to(src_res):
+                    raise IsolationError("isolation_failed", f"Path {rel_clean!r} under --only escapes the repository.")
+                if _is_sensitive_filename(fparts[-1]):
+                    raise IsolationError(
+                        "isolation_failed",
+                        f"Refusing sensitive credential/key file {rel_clean!r} inside --only directory {rel_norm!r}.",
+                    )
+                selected.add(rel_clean)
+                found_in_dir += 1
+                if len(selected) > max_files:
+                    break
+            if found_in_dir == 0:
+                raise IsolationError(
+                    "isolation_failed",
+                    (
+                        f"--only directory {rel_norm!r} contains no unignored files; "
+                        "pass ignored files individually with repeated --only flags if needed."
+                    ),
+                )
+        else:
+            overflow = False
+            for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+                base = Path(dirpath)
+                kept_dirs: list[str] = []
+                for d in sorted(dirnames):
+                    if d.lower() == ".git":
+                        continue
+                    dp = base / d
+                    if _is_symlink_or_junction(dp):
+                        skipped_links[dp.relative_to(src_res).as_posix()] = None
+                        continue
+                    kept_dirs.append(d)
+                dirnames[:] = kept_dirs
+                for fn in sorted(filenames):
+                    fp = base / fn
+                    rel_clean = fp.relative_to(src_res).as_posix()
+                    if _is_symlink_or_junction(fp):
+                        skipped_links[rel_clean] = None
+                        continue
+                    try:
+                        fst = os.lstat(fp)
+                    except OSError as exc:
+                        raise IsolationError(
+                            "isolation_failed",
+                            f"Cannot access {rel_clean!r} under {rel_norm!r}: {exc}",
+                        ) from exc
+                    if stat.S_ISLNK(fst.st_mode):
+                        skipped_links[rel_clean] = None
+                        continue
+                    if not stat.S_ISREG(fst.st_mode):
+                        continue
+                    try:
+                        fp_res = fp.resolve(strict=False)
+                    except (OSError, RuntimeError) as exc:
+                        raise IsolationError("isolation_failed", f"Cannot resolve {rel_clean!r}: {exc}") from exc
+                    if not fp_res.is_relative_to(src_res):
+                        raise IsolationError("isolation_failed", f"Path {rel_clean!r} under --only escapes the repository.")
+                    if _is_sensitive_filename(fn):
+                        raise IsolationError(
+                            "isolation_failed",
+                            f"Refusing sensitive credential/key file {rel_clean!r} inside --only directory {rel_norm!r}.",
+                        )
+                    selected.add(rel_clean)
+                    found_in_dir += 1
+                    if len(selected) > max_files:
+                        overflow = True
+                        break
+                if overflow:
+                    break
+            if found_in_dir == 0:
+                raise IsolationError(
+                    "isolation_failed",
+                    f"--only directory {rel_norm!r} contains no regular files.",
+                )
+
+    return sorted(selected), list(submodules), list(skipped_links)
+
+
+def _safe_readonly_symlink_target(src_res: Path, copy_dir_res: Path, path: Path, dest: Path) -> str | None:
+    """Return the raw symlink target if it stays inside both `src_res` and `copy_dir_res`, else None."""
+    try:
+        target_raw = os.readlink(path)
+    except OSError:
+        return None
+    if not target_raw or _is_abs_or_drive_path(target_raw):
+        return None
+    try:
+        dest_target = (dest.parent.resolve() / target_raw).resolve(strict=False)
+        src_target = path.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
+    if not dest_target.is_relative_to(copy_dir_res) or not src_target.is_relative_to(src_res):
+        return None
+    return target_raw
+
+
+def _copy_listing(src: Path) -> tuple[bool, list[str], list[str]]:
+    """Return (is_git, paths_to_copy, skipped_submodules). Ignored files are never listed."""
+    if _git_text(src, "rev-parse", "--is-inside-work-tree") != "true":
+        paths: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(src):
+            dirnames[:] = sorted(d for d in dirnames if d != ".git")
+            for fn in sorted(filenames):
+                paths.append((Path(dirpath) / fn).relative_to(src).as_posix())
+            if len(paths) > COPY_MAX_FILES:
+                break
+        return False, paths, []
+    paths, submodules = _git_ls_files(src)
     return True, paths, submodules
 
 
-def create_readonly_copy(src: Path, *, max_bytes: int, max_files: int = COPY_MAX_FILES) -> dict[str, Any]:
+def create_readonly_copy(
+    src: Path,
+    *,
+    max_bytes: int,
+    max_files: int = COPY_MAX_FILES,
+    only: Sequence[str] | None = None,
+) -> dict[str, Any]:
     """Copy the working tree at `src` into a disposable repository outside every repo (design section 1.1).
 
     The copy has its own refs, index and HEAD; only the object store is shared, through `alternates`, so
-    writes the agent makes (files, index, commits, branches) stay in the copy. Files are copied, never
-    hard-linked: an in-place write to a hard link would change the user's file.
+    writes the agent makes (files, index, commits, branches) stay in the copy. When `only` is non-empty,
+    only the validated subset of regular files is copied into a plain directory with no `.git` or
+    `alternates`. Files are copied, never hard-linked: an in-place write to a hard link would change the
+    user's file.
     """
+    if isinstance(only, (str, bytes, os.PathLike)):
+        raise IsolationError("isolation_failed", "Invalid --only value: expected a sequence of relative paths.")
     src = src.resolve()
-    is_git, paths, submodules = _copy_listing(src)
+    subset = bool(only)
+    if subset:
+        assert only is not None
+        is_git = False
+        paths, submodules, pre_skipped_links = _subset_listing(src, only, max_files=max_files)
+    else:
+        is_git, paths, submodules = _copy_listing(src)
+        pre_skipped_links = []
     files: list[tuple[str, Path]] = []
     total = 0
     for rel in paths:
         path = src / rel
+        if subset:
+            if _is_symlink_or_junction(path):
+                raise IsolationError(
+                    "isolation_failed",
+                    f"--only does not accept symlinks ({rel!r}); pass a regular file or directory path.",
+                )
+            if path.is_file():
+                files.append((rel, path))
+                try:
+                    total += os.lstat(path).st_size
+                except OSError:
+                    pass
+            continue
         if path.is_symlink() or path.is_file():
             files.append((rel, path))
             if not path.is_symlink():
@@ -324,6 +648,8 @@ def create_readonly_copy(src: Path, *, max_bytes: int, max_files: int = COPY_MAX
             ),
             {"files": len(files), "bytes": total},
         )
+    if subset and not files:
+        raise IsolationError("isolation_failed", "No regular files remained to copy for --only.")
 
     repo_res = src
     main_res = (main_worktree_root(src) or src).resolve()
@@ -341,10 +667,14 @@ def create_readonly_copy(src: Path, *, max_bytes: int, max_files: int = COPY_MAX
         "files": len(files),
         "bytes": total,
         "skipped_submodules": submodules,
-        "skipped_links": [],
+        "skipped_links": list(pre_skipped_links),
     }
+    if subset:
+        info["subset"] = True
+        info["selected_files"] = [rel for rel, _ in files]
     try:
         copy_dir.mkdir()
+        copy_dir_res = copy_dir.resolve()
         if is_git:
             common = _abs_git_path(src, _git_text(src, "rev-parse", "--git-common-dir"))
             index = _abs_git_path(src, _git_text(src, "rev-parse", "--git-path", "index"))
@@ -373,9 +703,21 @@ def create_readonly_copy(src: Path, *, max_bytes: int, max_files: int = COPY_MAX
         for rel, path in files:
             dest = copy_dir / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
+            if subset:
+                if _is_symlink_or_junction(path):
+                    raise IsolationError(
+                        "isolation_failed",
+                        f"--only does not accept symlinks ({rel!r}); pass a regular file or directory path.",
+                    )
+                shutil.copy2(path, dest)
+                continue
             if path.is_symlink():
+                target_raw = _safe_readonly_symlink_target(src, copy_dir_res, path, dest)
+                if target_raw is None:
+                    info["skipped_links"].append(rel)
+                    continue
                 try:
-                    os.symlink(os.readlink(path), dest)
+                    os.symlink(target_raw, dest)
                 except OSError:
                     info["skipped_links"].append(rel)
                 continue
@@ -1096,9 +1438,16 @@ def cmd_ask(args: argparse.Namespace) -> dict[str, Any]:
         failure["action"] = "ask"
         return failure
     assert prepared is not None
+    only = getattr(args, "only", None)
     try:
-        iso = create_readonly_copy(repo, max_bytes=_max_copy_bytes(args))
+        iso = create_readonly_copy(repo, max_bytes=_max_copy_bytes(args), only=only)
     except IsolationError as exc:
+        if not only and exc.reason == "isolation_too_large":
+            exc = IsolationError(
+                exc.reason,
+                f"{exc.detail} Alternatively, pass --only <relative-path> to copy only the needed files or subdirectories.",
+                exc.info,
+            )
         res = _isolation_failure(args.to, repo, exc, prepared)
         res["action"] = "ask"
         return res
@@ -1893,6 +2242,8 @@ def main() -> int:
     p_ask.add_argument("--dry-run", action="store_true", help="Render prompt without executing")
     p_ask.add_argument("--max-copy-mb", type=float, default=None,
                        help=f"Size limit for the read-only working-tree copy (default {COPY_DEFAULT_MAX_MB} MB)")
+    p_ask.add_argument("--only", action="append", default=None, metavar="PATH",
+                       help="Copy only this repo-relative file or subdirectory into a plain directory without Git (repeatable)")
 
     p_work = sub.add_parser("work", help="Dispatch a task card to another agent (with optional worktree isolation)")
     p_work.add_argument("repo", help="Repository directory")
