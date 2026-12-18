@@ -373,6 +373,59 @@ def validate_template(template: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def template_warnings(cfg: dict[str, Any]) -> list[str]:
+    """Return non-fatal advisory warnings for an agent template configuration."""
+    if not isinstance(cfg, dict):
+        return []
+
+    is_claude = (
+        str(cfg.get("kind") or "").lower() == "claude"
+        or str(cfg.get("id") or "").lower() == "claude"
+    )
+    if not is_claude:
+        find = cfg.get("find")
+        if isinstance(find, list) and find and isinstance(find[0], str) and find[0]:
+            is_claude = Path(find[0].replace("\\", "/")).stem.lower() == "claude"
+    if not is_claude:
+        return []
+
+    readonly_args = cfg.get("readonly_args")
+    if not isinstance(readonly_args, list):
+        return []
+
+    tools_val: str | None = None
+    strict_mcp = False
+    i = 0
+    while i < len(readonly_args):
+        tok = readonly_args[i]
+        if not isinstance(tok, str):
+            i += 1
+            continue
+        if tok == "--strict-mcp-config" or tok.startswith("--strict-mcp-config="):
+            strict_mcp = True
+        elif tok == "--tools":
+            if i + 1 < len(readonly_args) and isinstance(readonly_args[i + 1], str):
+                tools_val = readonly_args[i + 1]
+                i += 2
+                continue
+        elif tok.startswith("--tools="):
+            tools_val = tok.split("=", 1)[1]
+        i += 1
+
+    if tools_val is None or strict_mcp:
+        return []
+
+    items = [part.strip() for part in tools_val.split(",") if part.strip()]
+    if any(item.lower() == "default" for item in items) or "ToolSearch" in items:
+        return []
+
+    return [
+        "Claude readonly_args 指定了 --tools 但未包含 ToolSearch 且未传 --strict-mcp-config："
+        "Claude Code 会关闭 MCP 延迟加载并把全部已安装 MCP 工具 Schema 注入上下文。"
+        "请在 --tools 中保留 ToolSearch，或添加 --strict-mcp-config。"
+    ]
+
+
 def resolve_template(agent_cfg: dict[str, Any]) -> dict[str, Any]:
     """Normalize an agent config (new template, legacy `kind`, or legacy `args`) without mutating input."""
     if not isinstance(agent_cfg, dict):
@@ -964,7 +1017,7 @@ def probe_agent(
     agent_cfg = agents[agent_id]
     binary = find_binary(agent_cfg)
     if not binary:
-        return {
+        not_found_res: dict[str, Any] = {
             "ok": False,
             "action": "probe",
             "id": agent_id,
@@ -972,11 +1025,16 @@ def probe_agent(
             "reason": "not_installed",
             "error": f"Agent CLI '{agent_id}' is not installed or not found.",
         }
+        warns = template_warnings(agent_cfg)
+        if warns:
+            not_found_res["warnings"] = warns
+        return not_found_res
     if os.name == "nt" and binary.lower().endswith(tuple(WINDOWS_REJECTED_EXTS)):
         raise RuntimeError(f"Refusing direct Windows batch wrapper '{binary}'.")
 
     fp = binary_fingerprint(binary)
     thash = template_hash(agent_cfg)
+    warns = template_warnings(resolve_template(agent_cfg))
 
     # Validate state.json before running anything; corrupted state must fail closed.
     state = load_state(cfg_dir)
@@ -1000,6 +1058,8 @@ def probe_agent(
         }
         if taint:
             cached_res["readonly_tainted"] = taint
+        if warns:
+            cached_res["warnings"] = warns
         return cached_res
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="repokeel-probe-"))
@@ -1144,6 +1204,8 @@ def probe_agent(
         res["reason"] = fail_reason
     if error_msg:
         res["error"] = error_msg
+    if warns:
+        res["warnings"] = warns
     return res
 
 
@@ -1200,7 +1262,7 @@ def save_agent(
 
         update_state(_drop_probe, cfg_dir=target_dir)
 
-    return {
+    res: dict[str, Any] = {
         "ok": True,
         "action": "save",
         "id": aid,
@@ -1209,6 +1271,10 @@ def save_agent(
         "template": validated,
         "template_hash": template_hash(validated),
     }
+    warns = template_warnings(validated)
+    if warns:
+        res["warnings"] = warns
+    return res
 
 
 def _ensure_project_entry(state: dict[str, Any], pkey: str) -> dict[str, Any]:
