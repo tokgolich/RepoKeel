@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.12.0 (2026-12-18)
+
+- **Added: repeatable `--only <relative-path>` for `dispatch.py ask`** (not supported on `review` or `work`; PR #19). Copies only the requested paths into a plain read-only directory without `.git` or `alternates`, preserves per-project consent on `<repo>`, and reports `isolation.subset` and `isolation.selected_files`. Supports explicitly listed git-ignored files while rejecting ignored or empty directories, symlinks/junctions, invalid paths, `.git`, and common credential/key filenames (`.env` / `.env.*` except `.example`, `.sample`, `.template`; `*.pem`; `*.key`; `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*` except `*.pub`). Updated the `ask` `isolation_too_large` guidance to mention `--only`.
+- **Fixed: symlink escape in full-repository `create_readonly_copy`**. Skips absolute, relative, and chained symlinks resolving outside the copy or repository into `skipped_links`, while preserving valid in-repo relative symlinks (e.g. `CLAUDE.md -> AGENTS.md`).
+- **Added: `ToolSearch` invariant warning in `agent.py save` and `probe`**. Emits `warnings` (omitted when empty) when a Claude template's `readonly_args` sets `--tools` (other than `default`) without `ToolSearch` or `--strict-mcp-config`.
+- **Docs (`SKILL.md`, `references/agents.md`)**: added guardrails against bypassing `dispatch.py` or hand-rolling CLI flags, tightened local template customization wording (`agent.py save --replace` by user request only), and noted that `ask --only` isolates repository files and Git history only (not global Claude config, memory, hooks, or MCP).
+- **Tests**: added 5 offline regression tests (`test_102`–`test_106`, total 106 scenarios) and updated `README.md` / `README.en.md`.
+
 ## v2.11.1 (2026-12-17)
 
 - **Fixed: included `ToolSearch` in the built-in `claude` read-only template** (`agents.json` and `KNOWN_KIND_TEMPLATES`: `--tools Read,Grep,Glob,WebSearch,WebFetch,ToolSearch --allowedTools ...`). Previously, omitting `ToolSearch` from `--tools` disabled Claude Code's deferred tool loading and eagerly injected every configured MCP server's full JSON schema into every read-only call (on a machine with 316 MCP tools, first-turn cache creation spiked from ~30k to ~245k tokens). Keeping `ToolSearch` preserves normal on-demand MCP loading and cuts cold read-only context size by ~88% while keeping `Write`, `Edit`, and `Bash` unavailable. Users who want to skip external MCP servers entirely for read-only calls can override with `--strict-mcp-config` via `agent.py save --replace` (documented in `references/agents.md`).
