@@ -78,7 +78,7 @@
 | 可写（`work`） | `--write-args "--mode auto --sandbox --settings '{\"permissions\":{\"allow\":[\"read_url(*)\"]}}' {model_args} -p={prompt}"`，`--model-args "--model {model}"` | `write_ok: true`，能写文件、在沙箱内运行命令并放行 `read_url`（实测执行 `python3` 与写文件均通过） |
 | 只读（`ask` / `review`） | `--readonly-args "--disable-slash-commands --sandbox --settings '{\"agentMode\":\"\",\"toolPermission\":\"request-review\",\"artifactReviewPolicy\":\"always-proceed\",\"enableTerminalSandbox\":true,\"permissions\":{\"allow\":[\"read_file(*)\",\"read_url(*)\"],\"deny\":[\"write_file(*)\",\"command(*)\",\"mcp(*)\",\"execute_url(*)\"]}}' {model_args} -p={prompt}"`，`--model-args "--model {model}"` | `readonly_ok: true`、`can_read_files: true`、`can_read_external: true`、`can_run_commands: false`（`probe --write --force`、直接/子代理/工作流对抗写入测试及实时 `search_web` 均通过且零写入；diff 由 `dispatch.py` 自动内联或通过外部临时文件交付，与内置 `claude` 审查方一致） |
 
-- **默认联网与只读边界**：RepoKeel 内置 `codex`（加 `--search`）与 `claude`（只读加 `WebSearch,WebFetch,ToolSearch` 并放行——保留 `ToolSearch` 以维持 MCP 工具按需延迟加载，避免把全部已装 MCP Schema 全量塞进上下文；可写加 `Bash,WebSearch,WebFetch`）模板以及上述 `agy` 示例，均默认在**保持本地只读不写盘**的前提下放开联网搜索/读网页（`gemini` 联网能力 `[待验证]`），避免非交互调用因无弹窗审批而无法查证资料。若需审查极高敏感或不可信陌生仓库（或希望 `claude` 只读调用彻底跳过外部 MCP 以进一步节省 Token），可用 `agent.py save --replace` 自行收紧本机模板（例如去掉 `--search`、`WebFetch`，给 `claude` 加 `--strict-mcp-config`，或将 `agy` 的 `read_url(*)` 移回 `deny`）。
+- **默认联网与只读边界**：RepoKeel 内置 `codex`（加 `--search`）与 `claude`（只读加 `WebSearch,WebFetch,ToolSearch` 并放行——保留 `ToolSearch` 以维持 MCP 工具按需延迟加载，避免把全部已装 MCP Schema 全量塞进上下文；可写加 `Bash,WebSearch,WebFetch`）模板以及上述 `agy` 示例，均默认在**保持本地只读不写盘**的前提下放开联网搜索/读网页（`gemini` 联网能力 `[待验证]`），避免非交互调用因无弹窗审批而无法查证资料。若需审查极高敏感或不可信陌生仓库（或希望 `claude` 只读调用彻底跳过外部 MCP 以进一步节省 Token），**模板收紧须由用户明确要求并仅通过 `agent.py save --replace` 修改本机模板，主 Agent 不得临时手拼或删改命令参数**（例如去掉 `--search`、`WebFetch`，给 `claude` 加 `--strict-mcp-config`，或将 `agy` 的 `read_url(*)` 移回 `deny`）。此外，`agent.py save` 与 `probe` 会在 `claude` 只读参数设置了 `--tools`（非 `default`）却既不含 `ToolSearch` 也不含 `--strict-mcp-config` 时返回 `warnings` 告警。
 - **为何不能用 `--mode plan`**：`--mode plan` 仅在提示词前拼接 `/plan` 引导先规划，并不在权限引擎层禁止写文件；而 `agy` 对工作区内 `write_file` 默认自动放行。结果是不授权时无头模式静默无输出，加 `--dangerously-skip-permissions` 或只配 `permissions.allow` 时又会出现“时写时不写”（一旦写入即触发 `readonly_tainted` 拒绝，见上）。
 - **为何同时封死 `command(*)`**：`agy` 终端沙箱将工作区挂载为可写，且 `command(prefix)` 规则放行简单文件重定向（如 `git status > written.txt`）。只有通过会话级 `--settings`（仅本次生效，不修改磁盘上的 `~/.gemini/antigravity-cli/settings.json`）在 `permissions.deny` 中同时封死 `write_file(*)`、`command(*)`、`mcp(*)` 与 `execute_url(*)`（优先级 `Deny > Ask > Allow`，子代理与 `run_workflow` 均受其约束），才能在引擎层确保只读。
 - **保存命令注意**：用 `agent.py save` 保存时，须确保传给脚本的 `--readonly-args` / `--write-args` 中单引号把紧凑 JSON 括住、保留内部双引号（保存后可在 `agents.json` 中核对 `--settings` 后一项是否为合法 JSON 字符串；运行期 `dispatch.py` 走 `shell=False` 参数数组，跨平台不受 shell 引号影响）。
@@ -106,7 +106,13 @@
 - **与原仓库共享什么**：副本有自己的分支、暂存区和 HEAD，只通过 alternates 共享对象库。
 - **Agent 改了副本会怎样**：Agent 改动了副本里的文件、暂存区或 HEAD 时，结果返回 `readonly_violation: true` 和 `mutated_files`，用户仓库不受影响，该模板记为只读不可靠。
 - **结束后删除**：无论成功还是失败，副本都会被删除，结果里的 `isolation` 说明副本情况。
-- **副本太大时**：超过 2 万个文件或 512 MB 时不建副本，返回 `isolation_too_large`，也不会退回到在用户仓库里运行；告诉用户实际大小，用户同意后可加 `--max-copy-mb` 放宽。建副本出错返回 `isolation_failed`。
+- **副本太大时**：超过 2 万个文件或 512 MB 时不建副本，返回 `isolation_too_large`，也不会退回到在用户仓库里运行；`ask` 场景可优先使用 `--only` 仅复制所需路径，否则告诉用户实际大小，用户同意后可加 `--max-copy-mb` 放宽。建副本出错返回 `isolation_failed`。
+- **子集复制（`ask --only`）与软链处理**：
+  - 仅限 `ask`（不适用于 `review` / `work`），可重复传入仓库内相对路径，仍按原仓库校验用户授权并受 512 MB / 2 万文件限制。
+  - 子集复制为**普通目录**（不建 `.git`、不挂 `alternates`，避免泄露全仓历史），并在 `isolation.selected_files` 返回实际复制清单。
+  - 单个被忽略文件可显式列出，但拒绝常见凭据/私钥名（不区分大小写：`.env` / `.env.*`，放行 `.env.example`、`.env.sample`、`.env.template`；`*.pem`、`*.key`；`id_rsa*` / `id_ed25519*` / `id_ecdsa*` / `id_dsa*`，放行 `*.pub`）；目录展开只含未忽略文件，若目录本身被忽略或无未忽略文件，会报错提示逐个 `--only` 列出。
+  - `--only` 拒绝软链（含途经软链目录）、绝对路径、`..` 与 `.git`（目录展开遇到的软链会跳过并记入 `skipped_links`）；全量只读副本会跳过绝对软链及指向仓库外的软链（含仓内链式指向仓外）并记入 `skipped_links`（仓内合法相对软链照常保留）。
+  - **隔离边界**：`ask --only` 隔离的是仓库文件与 Git 历史，不会隔离 `claude` 自身的全局 `~/.claude/CLAUDE.md`、memory、hooks 或 MCP 配置；如需彻底无状态盲审，需由用户另行配置独立模板/环境。
 - **不防**：Agent 写副本以外的路径，包括往共享的对象库里新增对象（只新增，不改已有内容），以及访问网络。这些要靠 CLI 自己的沙箱参数，只读模板应尽量带上。
 
 当 `dispatch.py` 调用失败（超时、额度用完、返回非零、找不到命令、试跑失败或 diff 无法交付）时，结果会返回结构化的 `failure` 与排序后的 `alternatives`：
