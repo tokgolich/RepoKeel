@@ -6413,5 +6413,386 @@ print(json.dumps(payload, ensure_ascii=False))
                                           encoding="utf-8")
             self.assertEqual(outcome(), before)
 
+    def test_102_dispatch_ask_only_subset_copy(self) -> None:
+        """dispatch.py ask --only: subset copy of explicit ignored/unignored files, dirs, ignored dirs, and consent."""
+
+        def git_out(repo: Path, *args: str) -> str:
+            return subprocess.run(
+                ["git", *args], cwd=str(repo), check=True, capture_output=True, text=True, encoding="utf-8",
+            ).stdout
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = root / "cfg"
+            repo = root / "repo"
+            repo.mkdir()
+            init_git(repo)
+            (repo / ".gitignore").write_text(".env\ntmp/\n", encoding="utf-8")
+            (repo / "docs").mkdir()
+            (repo / "docs" / "note.txt").write_text("hello note\n", encoding="utf-8")
+            (repo / "unselected.py").write_text("keep_out = True\n", encoding="utf-8")
+            (repo / "src").mkdir()
+            (repo / "src" / "app.py").write_text("val = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=str(repo), check=True)
+
+            # Untracked and ignored files/directories.
+            (repo / "src" / "extra.py").write_text("extra = 2\n", encoding="utf-8")
+            (repo / "src" / ".env").write_text("IGNORED_KEY=placeholder\n", encoding="utf-8")
+            (repo / "tmp" / "out").mkdir(parents=True)
+            img_bytes = b"\xff\xd8\xff\xe0demo-img"
+            (repo / "tmp" / "out" / "a.jpg").write_bytes(img_bytes)
+            (repo / "tmp" / "pkg").mkdir(parents=True)
+            (repo / "tmp" / "pkg" / "item.txt").write_text("pkg\n", encoding="utf-8")
+
+            def repo_snapshot() -> tuple:
+                files = {
+                    p.relative_to(repo).as_posix(): p.read_bytes()
+                    for p in sorted(repo.rglob("*"))
+                    if p.is_file() and ".git" not in p.relative_to(repo).parts
+                }
+                return (
+                    files,
+                    (repo / ".git" / "index").read_bytes(),
+                    git_out(repo, "rev-parse", "HEAD"),
+                    git_out(repo, "status", "--porcelain=v1", "-b"),
+                )
+
+            before = repo_snapshot()
+            marker = root / "ran.marker"
+            inspect_hook = (
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                "sys.stdin.read()\n"
+                "files = sorted(p.relative_to('.').as_posix() for p in Path('.').rglob('*') "
+                "if (p.is_file() or p.is_symlink()) and '.git' not in p.relative_to('.').parts)\n"
+                "print(json.dumps({'cwd': os.getcwd(), 'has_git': os.path.exists('.git'), 'files': files, "
+                "'jpg_hex': Path('tmp/out/a.jpg').read_bytes().hex() if Path('tmp/out/a.jpg').is_file() else None, "
+                "'note': Path('docs/note.txt').read_text(encoding='utf-8') if Path('docs/note.txt').is_file() else None}))\n"
+            )
+            marker_hook = (
+                f"import pathlib, sys; sys.stdin.read(); pathlib.Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n"
+            )
+            env = {"REPOKEEL_CONFIG_DIR": str(cfg), "REPOKEEL_TEST_DISPATCH_CMD": inspect_hook}
+
+            # 1. Repeated --only (unsorted input): explicit ignored file + unignored file in a plain non-git copy.
+            rc, res = run_script(
+                "dispatch.py", "ask", str(repo), "--to", "codex",
+                "--only", "tmp/out/a.jpg", "--only", "docs/note.txt", "--prompt", "hi",
+                env_extra=env,
+            )
+            self.assertEqual(rc, 0, res)
+            self.assertIs(res.get("ok"), True, res)
+            seen = json.loads(res["stdout"])
+            copy_dir = Path(seen["cwd"]).resolve()
+            self.assertFalse(copy_dir.is_relative_to(repo), "subset copy must live outside the repo")
+            self.assertFalse(seen["has_git"], "subset copy must not contain .git")
+            self.assertEqual(seen["files"], ["docs/note.txt", "tmp/out/a.jpg"])
+            self.assertNotIn("unselected.py", seen["files"])
+            self.assertEqual(seen["jpg_hex"], img_bytes.hex())
+            self.assertEqual(seen["note"], "hello note\n")
+            iso = res["isolation"]
+            self.assertIs(iso["git"], False, iso)
+            self.assertIs(iso["subset"], True, iso)
+            self.assertEqual(iso["selected_files"], ["docs/note.txt", "tmp/out/a.jpg"], iso)
+            self.assertTrue(iso["removed"], iso)
+            self.assertFalse(copy_dir.exists(), "subset copy must be removed after the call")
+
+            # 2. Consent is still checked against the original <repo>.
+            strict_env = {
+                "REPOKEEL_CONFIG_DIR": str(cfg),
+                "REPOKEEL_TEST_CONSENT_ALL": "0",
+                "REPOKEEL_TEST_DISPATCH_CMD": marker_hook,
+            }
+            rc_nc, res_nc = run_script(
+                "dispatch.py", "ask", str(repo), "--to", "codex",
+                "--only", "docs/note.txt", "--prompt", "hi",
+                env_extra=strict_env,
+            )
+            self.assertEqual(rc_nc, 1, res_nc)
+            self.assertIs(res_nc.get("ok"), False, res_nc)
+            self.assertEqual((res_nc.get("failure") or {}).get("reason"), "needs_consent", res_nc)
+            self.assertFalse(marker.exists())
+
+            rc_c, res_c = run_script("agent.py", "consent", str(repo), "codex", env_extra=strict_env)
+            self.assertEqual(rc_c, 0, res_c)
+            rc_ok, res_ok = run_script(
+                "dispatch.py", "ask", str(repo), "--to", "codex",
+                "--only", "docs/note.txt", "--prompt", "hi",
+                env_extra={**strict_env, "REPOKEEL_TEST_DISPATCH_CMD": inspect_hook},
+            )
+            self.assertEqual(rc_ok, 0, res_ok)
+            self.assertIs(res_ok.get("ok"), True, res_ok)
+
+            # 3. Unignored directory includes tracked/untracked unignored files and skips ignored src/.env.
+            rc_dir, res_dir = run_script(
+                "dispatch.py", "ask", str(repo), "--to", "codex",
+                "--only", "src", "--prompt", "hi",
+                env_extra=env,
+            )
+            self.assertEqual(rc_dir, 0, res_dir)
+            seen_dir = json.loads(res_dir["stdout"])
+            self.assertEqual(seen_dir["files"], ["src/app.py", "src/extra.py"])
+            self.assertNotIn("src/.env", seen_dir["files"])
+            self.assertEqual(res_dir["isolation"]["selected_files"], ["src/app.py", "src/extra.py"])
+
+            # 4. Ignored directory fails with isolation_failed and mentions --only (never silently copies 0 files).
+            rc_ig, res_ig = run_script(
+                "dispatch.py", "ask", str(repo), "--to", "codex",
+                "--only", "tmp/pkg", "--prompt", "hi",
+                env_extra={"REPOKEEL_CONFIG_DIR": str(cfg), "REPOKEEL_TEST_DISPATCH_CMD": marker_hook},
+            )
+            self.assertEqual(rc_ig, 1, res_ig)
+            self.assertIs(res_ig.get("ok"), False, res_ig)
+            fail_ig = res_ig.get("failure") or {}
+            self.assertEqual(fail_ig.get("reason"), "isolation_failed", res_ig)
+            self.assertIn("--only", fail_ig.get("detail", ""), res_ig)
+            self.assertFalse(marker.exists())
+
+            self.assertEqual(repo_snapshot(), before)
+
+    def test_103_dispatch_ask_only_rejects_invalid_sensitive_and_symlinks(self) -> None:
+        """dispatch.py ask --only rejects invalid paths, credential filenames, and symlinks; allows safe templates/pubkeys."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = root / "cfg"
+            repo = root / "repo"
+            repo.mkdir()
+            init_git(repo)
+            (repo / ".gitignore").write_text(".env\n.env.local\n", encoding="utf-8")
+            (repo / "tmp").mkdir()
+            (repo / "tmp" / "a.jpg").write_bytes(b"img")
+            (repo / "real.txt").write_text("ok\n", encoding="utf-8")
+            (repo / "realdir").mkdir()
+            (repo / "realdir" / "a.txt").write_text("inside\n", encoding="utf-8")
+            subprocess.run(["git", "add", ".gitignore", "real.txt", "realdir/a.txt"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=str(repo), check=True)
+
+            for name in (".env", ".env.local", "secret.pem", "priv.key", "id_rsa", ".env.example", "id_rsa.pub"):
+                (repo / name).write_text(f"placeholder for {name}\n", encoding="utf-8")
+
+            marker = root / "ran.marker"
+            deny_env = {
+                "REPOKEEL_CONFIG_DIR": str(cfg),
+                "REPOKEEL_TEST_DISPATCH_CMD": (
+                    f"import pathlib, sys; sys.stdin.read(); pathlib.Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n"
+                ),
+            }
+            allow_env = {
+                "REPOKEEL_CONFIG_DIR": str(cfg),
+                "REPOKEEL_TEST_DISPATCH_CMD": "import sys; sys.stdin.read(); print('ok')\n",
+            }
+
+            invalid_paths = ["", ".", "..", "/etc/hosts", "tmp\\a.jpg", "C:foo.txt", ".git/config", "missing/file.txt"]
+            for bad in invalid_paths:
+                with self.subTest(invalid=bad):
+                    rc, res = run_script(
+                        "dispatch.py", "ask", str(repo), "--to", "codex", "--only", bad, "--prompt", "hi",
+                        env_extra=deny_env,
+                    )
+                    self.assertEqual(rc, 1, res)
+                    self.assertIs(res.get("ok"), False, res)
+                    self.assertEqual((res.get("failure") or {}).get("reason"), "isolation_failed", res)
+                    self.assertFalse(marker.exists())
+
+            for sensitive in (".env", ".env.local", "secret.pem", "priv.key", "id_rsa"):
+                with self.subTest(sensitive=sensitive):
+                    rc, res = run_script(
+                        "dispatch.py", "ask", str(repo), "--to", "codex", "--only", sensitive, "--prompt", "hi",
+                        env_extra=deny_env,
+                    )
+                    self.assertEqual(rc, 1, res)
+                    self.assertIs(res.get("ok"), False, res)
+                    self.assertEqual((res.get("failure") or {}).get("reason"), "isolation_failed", res)
+                    self.assertFalse(marker.exists())
+
+            for allowed in (".env.example", "id_rsa.pub"):
+                with self.subTest(allowed=allowed):
+                    rc, res = run_script(
+                        "dispatch.py", "ask", str(repo), "--to", "codex", "--only", allowed, "--prompt", "hi",
+                        env_extra=allow_env,
+                    )
+                    self.assertEqual(rc, 0, res)
+                    self.assertIs(res.get("ok"), True, res)
+                    self.assertEqual(res["isolation"]["selected_files"], [allowed], res)
+
+            if probe_symlink():
+                os.symlink("real.txt", repo / "link.txt")
+                os.symlink("realdir", repo / "linkdir", target_is_directory=True)
+                for link_arg in ("link.txt", "linkdir/a.txt"):
+                    with self.subTest(symlink=link_arg):
+                        rc, res = run_script(
+                            "dispatch.py", "ask", str(repo), "--to", "codex", "--only", link_arg, "--prompt", "hi",
+                            env_extra=deny_env,
+                        )
+                        self.assertEqual(rc, 1, res)
+                        self.assertIs(res.get("ok"), False, res)
+                        self.assertEqual((res.get("failure") or {}).get("reason"), "isolation_failed", res)
+                        self.assertFalse(marker.exists())
+
+    def test_104_dispatch_ask_only_size_limit_and_subcommand_scope(self) -> None:
+        """isolation_too_large hints --only only for ask, --only obeys --max-copy-mb, and review/work reject --only."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = root / "cfg"
+            repo = root / "repo"
+            repo.mkdir()
+            init_git(repo)
+            (repo / "small.txt").write_text("tiny\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=str(repo), check=True)
+            (repo / "big.bin").write_bytes(b"x" * (2 * 1024 * 1024))
+
+            marker = root / "ran.marker"
+            deny_env = {
+                "REPOKEEL_CONFIG_DIR": str(cfg),
+                "REPOKEEL_TEST_DISPATCH_CMD": (
+                    f"import pathlib, sys; sys.stdin.read(); pathlib.Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n"
+                ),
+            }
+            ok_env = {
+                "REPOKEEL_CONFIG_DIR": str(cfg),
+                "REPOKEEL_TEST_DISPATCH_CMD": "import sys; sys.stdin.read(); print('ok')\n",
+            }
+
+            rc_ask, res_ask = run_script(
+                "dispatch.py", "ask", str(repo), "--to", "codex", "--prompt", "hi", "--max-copy-mb", "1",
+                env_extra=deny_env,
+            )
+            self.assertEqual(rc_ask, 1, res_ask)
+            self.assertEqual((res_ask.get("failure") or {}).get("reason"), "isolation_too_large", res_ask)
+            self.assertIn("--only", (res_ask.get("failure") or {}).get("detail", ""), res_ask)
+            self.assertFalse(marker.exists())
+
+            rc_rev, res_rev = run_script(
+                "dispatch.py", "review", str(repo), "--to", "codex", "--max-copy-mb", "1",
+                env_extra=deny_env,
+            )
+            self.assertEqual(rc_rev, 1, res_rev)
+            self.assertEqual((res_rev.get("failure") or {}).get("reason"), "isolation_too_large", res_rev)
+            self.assertNotIn("--only", (res_rev.get("failure") or {}).get("detail", ""), res_rev)
+            self.assertFalse(marker.exists())
+
+            rc_big, res_big = run_script(
+                "dispatch.py", "ask", str(repo), "--to", "codex",
+                "--only", "big.bin", "--prompt", "hi", "--max-copy-mb", "1",
+                env_extra=deny_env,
+            )
+            self.assertEqual(rc_big, 1, res_big)
+            self.assertEqual((res_big.get("failure") or {}).get("reason"), "isolation_too_large", res_big)
+            self.assertFalse(marker.exists())
+
+            rc_small, res_small = run_script(
+                "dispatch.py", "ask", str(repo), "--to", "codex",
+                "--only", "small.txt", "--prompt", "hi", "--max-copy-mb", "1",
+                env_extra=ok_env,
+            )
+            self.assertEqual(rc_small, 0, res_small)
+            self.assertIs(res_small.get("ok"), True, res_small)
+
+            for label, cmd in (
+                ("review", ("review", str(repo), "--to", "codex", "--only", "small.txt")),
+                ("work", ("work", str(repo), "tasks/T001.md", "--to", "codex", "--only", "small.txt")),
+            ):
+                with self.subTest(subcommand=label):
+                    rc_sub, res_sub = run_script("dispatch.py", *cmd, env_extra=deny_env)
+                    self.assertNotEqual(rc_sub, 0, res_sub)
+                    self.assertIn("--only", res_sub.get("stderr", ""), res_sub)
+                    self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(probe_symlink(), "Symlinks not supported in this environment")
+    def test_105_readonly_copy_skips_escaping_symlinks(self) -> None:
+        """Full create_readonly_copy skips absolute, relative-escaping, and chained-escaping symlinks."""
+        import dispatch as disp
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            outside = root / "outside.txt"
+            outside.write_text("outside\n", encoding="utf-8")
+            repo = root / "a" / "repo"
+            repo.mkdir(parents=True)
+            init_git(repo)
+            (repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            os.symlink(str(outside), repo / "abs_esc")
+            os.symlink("../../outside.txt", repo / "esc")
+            os.symlink("esc", repo / "hop")
+            os.symlink("AGENTS.md", repo / "CLAUDE.md")
+            subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=str(repo), check=True)
+
+            info = disp.create_readonly_copy(repo, max_bytes=10 * 1024 * 1024)
+            try:
+                copy_dir = Path(info["path"])
+                skipped = set(info["skipped_links"])
+                for name in ("abs_esc", "esc", "hop"):
+                    link_path = copy_dir / name
+                    self.assertFalse(link_path.exists() or link_path.is_symlink(), f"{name} must be skipped")
+                    self.assertIn(name, skipped, info)
+                valid = copy_dir / "CLAUDE.md"
+                self.assertTrue(valid.is_symlink(), info)
+                self.assertEqual(os.readlink(valid), "AGENTS.md")
+                self.assertNotIn("CLAUDE.md", skipped, info)
+            finally:
+                disp.remove_readonly_copy(info)
+            self.assertTrue(info["removed"])
+
+    def test_106_agent_claude_toolsearch_warning(self) -> None:
+        """agent.py save and probe warn when claude readonly --tools omits ToolSearch without --strict-mcp-config."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = root / "cfg"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            fake_bins = {
+                "claude": self._make_fake_dispatch_cli(bin_dir, "claude", root / "ctrl_claude.json"),
+                "codex": self._make_fake_dispatch_cli(bin_dir, "codex", root / "ctrl_codex.json"),
+            }
+            env = {
+                "REPOKEEL_CONFIG_DIR": str(cfg),
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }
+
+            warn_cases = (
+                ("claude", "-p --tools Read,Grep,Glob", "space_separated"),
+                ("claude", "-p --tools=Read,Grep", "equals_separated"),
+            )
+            for aid, ro_args, label in warn_cases:
+                with self.subTest(case=label):
+                    rc_s, saved = run_script(
+                        "agent.py", "save", aid, "--readonly-args", ro_args, "--find", aid, "--replace",
+                        env_extra=env,
+                    )
+                    self.assertEqual(rc_s, 0, saved)
+                    rc_p, probed = run_script("agent.py", "probe", aid, env_extra=env)
+                    self.assertEqual(rc_p, 0, probed)
+                    self.assertTrue(os.path.samefile(probed["probe"]["binary"], fake_bins[aid]))
+                    for action, payload in (("save", saved), ("probe", probed)):
+                        warnings = payload.get("warnings")
+                        self.assertIsInstance(warnings, list, f"{action}: {payload}")
+                        self.assertTrue(warnings, f"{action}: {payload}")
+                        joined = "\n".join(str(w) for w in warnings)
+                        self.assertIn("ToolSearch", joined, f"{action}: {payload}")
+                        self.assertIn("--strict-mcp-config", joined, f"{action}: {payload}")
+
+            quiet_cases = (
+                ("claude", "-p --tools Read,Grep,ToolSearch", "has_toolsearch"),
+                ("claude", "-p --tools Read,Grep --strict-mcp-config", "has_strict_mcp"),
+                ("claude", "-p --tools default", "tools_default"),
+                ("claude", "-p", "no_tools_flag"),
+                ("codex", "-p --tools Read,Grep,Glob", "non_claude_codex"),
+            )
+            for aid, ro_args, label in quiet_cases:
+                with self.subTest(case=label):
+                    rc_s, saved = run_script(
+                        "agent.py", "save", aid, "--readonly-args", ro_args, "--find", aid, "--replace",
+                        env_extra=env,
+                    )
+                    self.assertEqual(rc_s, 0, saved)
+                    self.assertFalse(saved.get("warnings"), f"save: {saved}")
+                    rc_p, probed = run_script("agent.py", "probe", aid, env_extra=env)
+                    self.assertEqual(rc_p, 0, probed)
+                    self.assertTrue(os.path.samefile(probed["probe"]["binary"], fake_bins[aid]))
+                    self.assertFalse(probed.get("warnings"), f"probe: {probed}")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
