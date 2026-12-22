@@ -433,6 +433,7 @@ def render_page(cfg: dict, skill_ver: str, fw_ver: str, test_count: int) -> str:
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="google-site-verification" content="w11EW4RDly0C69i8va67K94T5vpl7D2ulX8yDTcMQ6E" />
   <title>{esc(cfg['title'])}</title>
   <meta name="description" content="{esc(cfg['meta_desc'])}" />
   <link rel="canonical" href="{esc(cfg['canonical'])}" />
