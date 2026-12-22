@@ -586,7 +586,7 @@ class TestRepoKeel(unittest.TestCase):
         doc_files = [
             SKILL_DIR / "SKILL.md",
             SKILL_DIR / "README.md",
-            SKILL_DIR / "README.en.md",
+            SKILL_DIR / "README.zh-CN.md",
             *sorted((SKILL_DIR / "references").rglob("*.md")),
         ]
         for df in doc_files:
@@ -606,10 +606,10 @@ class TestRepoKeel(unittest.TestCase):
 
         # 4. Verify README test count matches actual test_ methods in this class
         actual_tests = len([m for m in dir(self) if m.startswith("test_")])
-        readme_zh = (SKILL_DIR / "README.md").read_text(encoding="utf-8")
-        readme_en = (SKILL_DIR / "README.en.md").read_text(encoding="utf-8")
-        self.assertIn(f"{actual_tests} 场景", readme_zh)
+        readme_en = (SKILL_DIR / "README.md").read_text(encoding="utf-8")
+        readme_zh = (SKILL_DIR / "README.zh-CN.md").read_text(encoding="utf-8")
         self.assertIn(f"{actual_tests} scenarios", readme_en)
+        self.assertIn(f"{actual_tests} 场景", readme_zh)
 
     def test_26_session_resume_and_append_only_handoff(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -6375,7 +6375,7 @@ print(json.dumps(payload, ensure_ascii=False))
         gate_b = next(l for l in core.splitlines() if "挡位 B" in l)
         self.assertIn("templates/POSTMORTEM.md", gate_b)
 
-        for doc in ("SKILL.md", "README.md", "README.en.md", "CHANGELOG.md", "MIGRATIONS.md"):
+        for doc in ("SKILL.md", "README.md", "README.zh-CN.md", "CHANGELOG.md", "MIGRATIONS.md"):
             text = (SKILL_DIR / doc).read_text(encoding="utf-8")
             for name in ("POSTMORTEM.md", "RUNBOOK.md", "TECH-DEBT.md"):
                 self.assertIn(name, text, f"{doc} misses {name}")
@@ -6793,6 +6793,62 @@ print(json.dumps(payload, ensure_ascii=False))
                     self.assertEqual(rc_p, 0, probed)
                     self.assertTrue(os.path.samefile(probed["probe"]["binary"], fake_bins[aid]))
                     self.assertFalse(probed.get("warnings"), f"probe: {probed}")
+
+    def test_107_docs_site_build_and_seo_artifacts(self) -> None:
+        """Verify GitHub Pages static site builder, SEO/GEO files, and Claude plugin marketplace manifest."""
+        import xml.etree.ElementTree as ET
+
+        mp_path = SKILL_DIR / ".claude-plugin" / "marketplace.json"
+        self.assertTrue(mp_path.is_file(), "missing .claude-plugin/marketplace.json")
+        mp = json.loads(mp_path.read_text(encoding="utf-8"))
+        self.assertEqual(mp.get("name"), "repokeel")
+        self.assertTrue(mp.get("plugins"))
+        self.assertEqual(mp["plugins"][0].get("skills"), ["./"])
+
+        builder = SKILL_DIR / ".github" / "scripts" / "build_site.py"
+        self.assertTrue(builder.is_file(), "missing .github/scripts/build_site.py")
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "site"
+            proc = subprocess.run(
+                [PYTHON, str(builder), "--root", str(SKILL_DIR), "--out", str(out_dir)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            res = json.loads(proc.stdout)
+            self.assertTrue(res.get("ok"), res)
+
+            expected = [
+                "index.html", "zh/index.html", "404.html",
+                "llms.txt", "llms-full.txt", "sitemap.xml", "robots.txt", ".nojekyll",
+                "assets/social-preview.png", "assets/demo.gif",
+            ]
+            for rel in expected:
+                self.assertTrue((out_dir / rel).is_file(), f"missing generated file: {rel}")
+
+            for page in ("index.html", "zh/index.html"):
+                html_txt = (out_dir / page).read_text(encoding="utf-8")
+                self.assertNotIn("projects-oss", html_txt)
+                self.assertNotIn("/Users/", html_txt)
+                self.assertIn('hreflang="en"', html_txt)
+                self.assertIn('hreflang="zh-Hans"', html_txt)
+                self.assertIn('property="og:image"', html_txt)
+                m_ld = re.search(r'<script type="application/ld\+json">\s*(.*?)\s*</script>', html_txt, re.DOTALL)
+                self.assertIsNotNone(m_ld, f"missing JSON-LD in {page}")
+                ld = json.loads(m_ld.group(1))
+                types = {item.get("@type") for item in ld.get("@graph", [])}
+                self.assertEqual(types, {"SoftwareApplication", "FAQPage"})
+
+            sitemap_root = ET.fromstring((out_dir / "sitemap.xml").read_text(encoding="utf-8"))
+            locs = [el.text for el in sitemap_root.iter() if el.tag.endswith("loc")]
+            self.assertIn("https://tokgolich.github.io/RepoKeel/", locs)
+            self.assertIn("https://tokgolich.github.io/RepoKeel/zh/", locs)
+            self.assertIn("https://tokgolich.github.io/RepoKeel/llms.txt", locs)
+
+            robots_txt = (out_dir / "robots.txt").read_text(encoding="utf-8")
+            self.assertIn("Sitemap: https://tokgolich.github.io/RepoKeel/sitemap.xml", robots_txt)
+            llms_txt = (out_dir / "llms.txt").read_text(encoding="utf-8")
+            self.assertIn("npx skills add tokgolich/RepoKeel", llms_txt)
+            self.assertLess(len(llms_txt), 20_000)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

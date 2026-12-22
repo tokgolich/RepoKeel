@@ -1,7 +1,7 @@
 ---
 name: repokeel
 description: >-
-  让多个 AI 编程助手在同一个仓库里接得上彼此的活、并行不撞车、开源仓不弄脏：一键初始化或升级协作骨架（AGENTS.md 单源软链/降级、三档治理、开源仓零污染 OSS 模式），一键接手/交接（resume/handoff），以及一句话派活/独立审查（支持本机任意可非交互运行的 AI CLI，内置 codex / claude / gemini 模板，并可在隔离 worktree 里协作）。Use when 用户说「初始化项目规范」「升级协作规范」「接手昨天没干完的活」「帮我写交接」「把这块交给 Codex 做」「让 Claude 审一下改动」「看看本机有哪些 Agent」「接入新 Agent」「检查仓库规范」或显式调用 /repokeel。仅讨论或评审时严格只读零写入。
+  Cross-agent collaboration, handoff, isolated git worktree dispatch, independent read-only code review, and zero-pollution OSS repo governance for Claude Code, Codex CLI, Gemini CLI, and Antigravity (single-source AGENTS.md, 3-tier governance, spec-to-design gates, zero dependencies). Use when setting up or upgrading AI repo rules, resuming or writing a handoff, dispatching tasks to Codex/Claude/Gemini, reviewing diffs read-only, or checking repo health. 让多个 AI 编程助手在同一个仓库里接得上彼此的活、隔离 worktree 并行不撞车、只读独立审查且不污染开源仓；适用于「初始化/升级项目规范」「接手/写交接」「派活给 Codex/Claude」「独立审查」「接入新 Agent」「检查仓库规范」或 /repokeel。仅讨论或评审时严格只读零写入。
 ---
 
 # RepoKeel（v2.12.0）

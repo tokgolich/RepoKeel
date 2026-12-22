@@ -1,36 +1,46 @@
 # RepoKeel
 
-> **让不同的 AI 编程助手，接得上彼此的活；一句话叫 Codex 隔离写、Claude 独立审，还不会把开源仓弄脏。**  
+> **Seamless handoffs across AI coding agents. Dispatch Codex in an isolated git worktree, review with Claude in a disposable read-only copy, and keep open-source repos 100% spotless.**
+>
 > *One repo. One keel. Every agent.*
 
-[English](./README.en.md) · [Skill 路由规范](./SKILL.md) · [升级清单](./MIGRATIONS.md) · [变更日志](./CHANGELOG.md)
+[![CI](https://github.com/tokgolich/RepoKeel/actions/workflows/test.yml/badge.svg)](https://github.com/tokgolich/RepoKeel/actions/workflows/test.yml)
+[![Release](https://img.shields.io/github/v/release/tokgolich/RepoKeel)](https://github.com/tokgolich/RepoKeel/releases/latest)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab?logo=python&logoColor=white)](./scripts/detect.py)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-2ea043)](./scripts/detect.py)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+
+[简体中文](./README.zh-CN.md) · [Docs Site](https://tokgolich.github.io/RepoKeel/) · [Skill Spec](./SKILL.md) · [Changelog](./CHANGELOG.md) · [Migrations](./MIGRATIONS.md)
 
 ---
 
-## 平时怎么用？（直接说人话，无需手动敲命令）
+**RepoKeel** is a lightweight, zero-dependency **Agent Skill** (Python 3.10+ standard library only, MIT) for **Claude Code**, **Codex CLI**, **Gemini CLI**, and **Antigravity**. It solves three daily multi-agent problems at the repository layer: **(1) context loss when switching coding agents**, **(2) file conflicts during parallel edits**, and **(3) dirty `git status` when adding local AI notes to public open-source repos**.
 
-装好之后，在 Claude Code、Codex、Antigravity 或 Gemini CLI 里直接像平时聊天一样开口就行——**底层所有侦察、隔离、认领与校验脚本都由 AI 在后台自动跑完**：
-
-- **“帮这个项目搭一套 AI 协作规范”** — 自动识别技术栈和开源状态，统一好 `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`，不反问填表。
-- **“接手昨天 Claude 没做完的活”** — 只读汇总当前阶段、已敲定的决策、未提交改动和活跃任务，3 秒无缝接着干。
-- **“把 T001 交给 Codex 去写”** — 自动原子认领、自动开独立 `.worktrees/T001` 物理隔离工作区、带上写入边界把 Codex 叫过来干活，不碰你的主目录。
-- **“先把这个需求写成规格和设计”** — 按模板生成需求规格（验收标准逐条编号）和技术设计，确认后拆任务卡；派给 Codex 时自动带上规格，审查时逐条核对验收标准。
-- **“出了线上事故，写个复盘”** — Profile A 带按需启用的运维规范和模板：无责复盘 `templates/POSTMORTEM.md`、故障操作手册 `templates/RUNBOOK.md`、技术债清单 `templates/TECH-DEBT.md`；不需要的项目不多一个文件。
-- **“让 Claude 审一下刚才的改动”** — 自动带上 `git diff` 和分级审查清单拉起 Claude 做只读复查，标明实查还是推测，不改你任何代码。
-- **“今天先到这里，帮我写好交接”** — 自动按 Agent 追加结构化交接日志，明天换谁来都不失忆。
-- **“检查一下这个仓库的规范有没有问题”** — 程序化核验行数、软链、日志只追加、未清理 worktree 和开源仓零污染状态。
+![RepoKeel CLI demo: bootstrap OSS governance, keep git status clean, resume context, and validate strictly](./assets/demo.gif)
 
 ---
 
-## 10 秒安装
+## 10-Second Install
 
-### 方式一：直接发一句话给你的 AI 助手（推荐）
+### Option 1: Agent Skills CLI (Recommended — works across agents)
 
-```text
-帮我安装这个 skill：https://github.com/tokgolich/RepoKeel
+```bash
+npx skills add tokgolich/RepoKeel
 ```
 
-### 方式二：手动克隆并软链（多工具共享同一份）
+### Option 2: Claude Code Plugin Marketplace (One-step)
+
+```text
+/plugin install repokeel --marketplace tokgolich/RepoKeel
+```
+
+### Option 3: Tell Your AI Agent Directly
+
+```text
+Install this skill for me: https://github.com/tokgolich/RepoKeel
+```
+
+### Option 4: Clone & Symlink Once (Share one copy across CLIs)
 
 ```bash
 git clone https://github.com/tokgolich/RepoKeel.git ~/.skills/repokeel
@@ -45,59 +55,107 @@ ln -s ~/.skills/repokeel ~/.codex/skills/repokeel
 ln -s ~/.skills/repokeel ~/.gemini/config/skills/repokeel
 ```
 
-*(零第三方依赖，只需本机 Python 3.10+；Windows 若无 `python3`，助手会自动改用 `py -3`。)*
+*(Zero external dependencies — Python 3.10+ standard library only. Tested on Ubuntu, macOS, and Windows; on Windows without `python3`, agents automatically use `py -3`.)*
 
 ---
 
-## 为什么值得用？
+## How It Works
 
-| 常见痛点 | 没有 RepoKeel 时 | 装上 RepoKeel 后 |
-|---|---|---|
-| 换工具接手 | 昨天 Claude 写到一半，今天换 Codex 全失忆，甚至推翻已定方案 | 一句话 `resume`，立刻掌握阶段、已锁决策、未提交改动与任务进度 |
-| 多 AI 并行写代码 | 两个 Agent 改到同一个文件、抢任务互相覆盖、污染暂存区 | 自动开独立 `.worktrees/` 物理隔离 + 独立 index 原子认领 + 写入边界校验 |
-| 给开源仓写内部笔记 | 内部 `HANDOFF.md` / `tasks/` 弄脏公开仓库，或写进 `.gitignore` 后改目录时误删 | 自动识别开源仓，根锚定写入 `.git/info/exclude`，`git status` 100% 干净 + 迁移防丢红线 |
-| 单人项目流程太重 | 强迫单人项目走重型多 Agent 审批，卡死在 `review` | 自动按需分三档（单人接力 / 常规工程 / 多 Agent 并行），单人可由用户本人复查解锁 |
-
----
-
-## 技术机制与边界
-
-- **原生直连三大主力 + 零代码扩展**：内置 `agents.json` 原生支持 **Codex CLI**、**Claude Code**、**Gemini CLI**（想接入其他本地 CLI，只需在 `~/.config/repokeel/agents.json` 加一条配置）。
-- **三档正交治理**：
-  - **单人接力（`Lite`）**：`AGENTS.md` 单源软链 + `HANDOFF.md` + `handoff/` 只追加日志，用户本人可作 Reviewer；
-  - **常规工程（`Standard`）**：按需建 `tasks/` 任务卡与高风险复查；
-  - **多 Agent 并行（`Parallel`）**：启用入仓精简协议 `docs/AGENT-PROTOCOL.md`（≤ 80 行）+ `claim.py` 并发认领 + `.worktrees/` 隔离 + `dispatch.py` 派活/审查。
-- **四种开源仓模式（`--oss-mode`）**：
-  - `exclude`（开源仓默认）：协作文件写入 `.git/info/exclude`，不改公开 `.gitignore` 和 `README.md`，公开仓零污染；调研、预研、方案草稿、技术/需求设计、原型等过程文档放 `docs/internal/`（同样只留本地），定稿且可公开的再移到 `docs/` 提交；
-  - `tracked`：希望公开协作规范共享给社区，但不改写现有 `README.md`；
-  - `gitignore`：显式写入 `.gitignore`；
-  - `none`：私有仓默认模式。
-- **行业红线按需加载**：基于真实代码与依赖特征加权匹配 `Profile A`（软件研发）/ `B`（金融防浮点与实盘隔离）/ `C`（自媒体版权与视觉质检）/ `D`（AI 成本防暴走与 Golden Cases 评测）。
-- **硬安全底线**：`claim.py` 绝不执行 `git reset --hard`、独立 `GIT_INDEX_FILE` 提交后同步主 index、跨 worktree 共享锁、协调分支校验（`--coord-ref`）；`bootstrap.py` 带软链越界写入防护；Windows 无软链权限自动降级为 `@AGENTS.md`。
+```mermaid
+flowchart LR
+    U["You (Natural Language)"] --> L["Lead Agent (Claude / Codex / Gemini / Antigravity)"]
+    L --> S["RepoKeel Zero-Dep Python Scripts"]
+    S --> G["Single-Source AGENTS.md<br/>(CLAUDE.md / GEMINI.md symlinks)"]
+    S --> W["Isolated Write<br/>.worktrees/T001 + Atomic Claim"]
+    S --> R["Strictly Read-Only Review<br/>Disposable Copy Outside Repo (+ --only)"]
+    S --> O["Zero-Pollution OSS Mode<br/>.git/info/exclude + docs/internal/"]
+```
 
 ---
 
-## 进阶：底层脚本与 CI 集成（可选）
+## How You Use It (Just Talk — Zero Manual Commands)
 
-普通用户无需手动执行。以下 10 个零依赖脚本可供 CI 或自定义流程直接调用：
+Open any repository in Claude Code, Codex, Antigravity, or Gemini CLI and speak naturally. **Your agent runs all underlying detection, isolation, claiming, and validation scripts automatically behind the scenes**:
+
+- **"Set up AI collaboration rules for this repo."** — Auto-detects stack & OSS status, wires `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` from one source of truth, zero questionnaires.
+- **"Pick up where Claude left off yesterday."** — Read-only briefing of current stage, locked decisions, dirty files, and active tasks in seconds.
+- **"Hand T001 to Codex."** — Atomically claims the card, spins up an isolated `.worktrees/T001`, and dispatches Codex with explicit `write_scope` boundaries.
+- **"Write this requirement up as a spec and a design first."** — Generates a requirement spec (numbered acceptance criteria) and a technical design from templates; once confirmed, task cards reference the spec, dispatch embeds it, and review checks each criterion.
+- **"We had an outage, write the postmortem."** — Profile A carries opt-in operations rules and templates: a blameless postmortem (`templates/POSTMORTEM.md`), a runbook (`templates/RUNBOOK.md`), and a tech-debt register (`templates/TECH-DEBT.md`); projects that need none of them get no extra files.
+- **"Have Claude review my current diff."** — Passes your `git diff` and structured severity rubric (`templates/REVIEW.md`) to Claude inside a disposable read-only copy outside your repository.
+- **"Ask Claude to inspect just these files in `tmp/`."** — Uses repeatable `dispatch.py ask --only <relative-path>` to send a safe subset copy without copying a multi-GB repository or leaking secrets.
+- **"Wrap up for today and write a handoff."** — Appends a structured per-agent session log without overwriting prior history or breaking Lead boundaries.
+- **"Check this repository's governance health."** — Programmatically verifies line limits, symlinks, append-only logs, leftover worktrees, and OSS cleanliness.
+
+---
+
+## Why RepoKeel? (Comparison)
+
+| Dimension | Hand-written `AGENTS.md` | IDE-only Rules | Heavy Multi-Agent Frameworks | **RepoKeel** |
+|---|---|---|---|---|
+| Cross-CLI handoff (`Claude ↔ Codex ↔ Gemini`) | Manual copy-paste | Locked to one IDE | Complex server/DB setup | **One-line `resume` / `handoff` + single-source symlinks** |
+| Parallel editing conflict prevention | None | None | Custom daemon/queue | **Atomic `GIT_INDEX_FILE` claims + `.worktrees/` + `write_scope` checks** |
+| Strictly read-only cross-agent review | Prompt-only ("please don't edit") | N/A | Varies | **Disposable copy outside repo + post-run hash check + `readonly_tainted` latch** |
+| Public open-source repo cleanliness | Pollutes `git status` or `.gitignore` | Pollutes repo | Often adds config dirs | **Root-anchored `.git/info/exclude` + local `docs/internal/` (`git status` stays clean)** |
+| Runtime & dependencies | None | IDE runtime | Node/Python/Docker/API keys | **Python 3.10+ stdlib only, zero external deps, uses your existing local CLIs** |
+
+> **When NOT to use RepoKeel:** RepoKeel intentionally stays a **lightweight, single-repository contract, isolation, and gate layer**. If you need a long-running background task queue, multi-repo fleet scheduler, or automated billing/quota manager, pair RepoKeel with an outer orchestration system rather than expecting RepoKeel to become a daemon.
+
+---
+
+## Architecture & Hard Safety Guardrails
+
+- **Native 3-CLI Dispatch + Extensible `agents.json`**: Built-in support for **Codex CLI**, **Claude Code**, and **Gemini CLI** (plus a verified **Antigravity CLI (`agy`)** template in [`references/agents.md`](./references/agents.md)); extend with any custom local CLI via `~/.config/repokeel/agents.json`.
+- **Per-Project Consent & Tamper-Evident Read-Only Isolation**: No CLI is probed or invoked on a repository without explicit per-project consent (`agent.py consent`). Read-only `ask` and `review` always run in a disposable copy outside your repo, skip escaping symlinks (`skipped_links`), and permanently mark any template that mutates a file once as `readonly_tainted`.
+- **Token-Safe & Scoped Consultations (`ask --only`)**: Built-in `claude` read-only template preserves `ToolSearch` so Claude Code keeps deferred MCP loading instead of dumping every MCP schema into context (with automatic `warnings` in `agent.py save` / `probe` if omitted). For oversized repos (>512 MB) or git-ignored artifacts, `dispatch.py ask --only` copies only the explicitly allowed subset into a plain non-Git directory while rejecting `.git`, symlinks, ignored directories, and common credential/key files (`.env*`, `*.pem`, `*.key`, `id_*`).
+- **3 Orthogonal Governance Tiers**: `Lite` (solo relay), `Standard` (regular engineering), and `Parallel` (multi-agent worktrees + `docs/AGENT-PROTOCOL.md` + `claim.py` + `dispatch.py`).
+- **4 OSS Modes (`--oss-mode`)**: `exclude` (default for OSS — writes root-anchored rules to `.git/info/exclude` and routes draft specs/research to local `docs/internal/` without touching public `README.md` or `.gitignore`), `tracked`, `gitignore`, and `none`.
+- **Weighted Industry Profiles**: Automatically matches `Profile A` (Engineering), `B` (FinTech/Quant), `C` (Content/Media), and `D` (AI/Automation) from code & dependency signals.
+- **Git & Cross-Platform Safety**: `claim.py` never runs `git reset --hard`, syncs main index after isolated `GIT_INDEX_FILE` commits, enforces `--coord-ref`, and uses cross-worktree locks; `bootstrap.py` blocks symlink-escape writes; Windows without symlink privilege auto-falls back to `@AGENTS.md`.
+
+---
+
+## Frequently Asked Questions (FAQ)
+
+### How do I share context and hand off tasks between Claude Code and Codex CLI?
+Run `session.py handoff` (or simply tell your agent "write a handoff for today") to append a dated entry under `handoff/` and refresh `HANDOFF.md`. When you open the same repository in Codex, Claude Code, Gemini CLI, or Antigravity tomorrow, say "pick up where we left off" — `session.py resume` briefs the new agent read-only on locked decisions, dirty files, and active task cards in seconds.
+
+### How do I run multiple AI coding agents in parallel with git worktrees without conflicts?
+Switch to the `Parallel` tier and create scoped task cards (`task.py new ... --scope src/auth/`). Dispatching with `dispatch.py work "<repo>" tasks/T001.md --to codex --worktree` atomically claims the card via an isolated `GIT_INDEX_FILE`, creates `.worktrees/T001/`, and checks post-run diffs against `write_scope`.
+
+### How do I use `AGENTS.md` and `HANDOFF.md` in an open-source repo without polluting `git status`?
+RepoKeel auto-detects open-source repositories (via `LICENSE` or public remotes) and defaults to `--oss-mode exclude`. All collaboration files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `HANDOFF.md`, `handoff/`, `tasks/`, `docs/internal/`) are written to `.git/info/exclude` with root anchors, leaving `git status`, `.gitignore`, and `README.md` completely untouched.
+
+### How do I run a strictly read-only code review or consult on a huge repo without burning tokens?
+Use `dispatch.py review "<repo>"` for diff reviews or `dispatch.py ask "<repo>" --to claude --only <path>` for targeted files (including explicitly listed files in git-ignored `tmp/`). Both run inside a disposable copy outside your repo, enforce verified read-only templates (preserving `ToolSearch` so Claude Code doesn't eagerly dump all MCP tool schemas), and reject any template that ever mutates a file.
+
+### Does RepoKeel require Node.js, Docker, or extra API keys?
+No. All 10 scripts in `scripts/` use **Python 3.10+ standard library only** with zero third-party packages, and invoke the local AI CLIs you already installed and authenticated. (`npx skills add` is only an optional one-line installer.)
+
+---
+
+## Advanced: Direct CLI / CI Usage (Optional)
+
+Regular users never need to run these manually. All 10 zero-dependency scripts can also be called directly in CI or custom workflows:
 
 ```bash
 python3 scripts/detect.py /path/to/repo --guide
-python3 scripts/bootstrap.py /path/to/repo --summary "一句话定位" --dry-run
+python3 scripts/bootstrap.py /path/to/repo --summary "One-line summary" --dry-run
 python3 scripts/validate.py /path/to/repo --strict
-python3 scripts/spec.py new /path/to/repo "用户登录"
+python3 scripts/spec.py new /path/to/repo "User login"
 python3 scripts/spec.py check /path/to/repo docs/internal/specs/20261215-login
-python3 scripts/task.py new /path/to/repo "用户登录" --scope src/auth/
-python3 scripts/release.py check /path/to/repo 2.3.0
+python3 scripts/task.py new /path/to/repo "User login" --scope src/auth/
+python3 scripts/release.py check /path/to/repo 2.12.0
 python3 scripts/session.py resume /path/to/repo --agent codex
 python3 scripts/claim.py claim /path/to/repo tasks/T001-core.md --agent codex --instance 1
 python3 scripts/agent.py status /path/to/repo
 python3 scripts/dispatch.py review /path/to/repo --to claude
+python3 scripts/dispatch.py ask /path/to/repo --to claude --only README.md --prompt "Summarize this file"
 ```
 
-### 运行回归测试
+### Regression Tests
 
-内置 **106 场景** 回归测试（含三平台 GitHub Actions CI 与文档-参数一致性 lint）：
+Run all **107 scenarios** offline (tested on Ubuntu, macOS, and Windows via GitHub Actions, including docs-to-CLI consistency lint):
 
 ```bash
 python3 tests/test_skill.py
@@ -105,6 +163,8 @@ python3 tests/test_skill.py
 
 ---
 
-## 开源协议
+## Contributing, Security & License
 
-[MIT License](./LICENSE)
+- Contributions welcome — see [CONTRIBUTING.md](./CONTRIBUTING.md)
+- Security model & private vulnerability reporting — see [SECURITY.md](./SECURITY.md)
+- Licensed under the [MIT License](./LICENSE)

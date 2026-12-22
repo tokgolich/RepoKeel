@@ -1,0 +1,23 @@
+name: Feature Request / CLI Template
+description: Propose a lightweight improvement or a verified local AI CLI template
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What repository-side workflow gap does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed minimal solution
+      description: Keep in mind RepoKeel stays Python stdlib-only and lightweight (single-repo contract & isolation layer).
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification details (if proposing a CLI template)
+      placeholder: "CLI name & version, OS, `agent.py probe --force` result"

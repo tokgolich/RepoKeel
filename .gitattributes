@@ -1,0 +1,3 @@
+templates/*.snippet linguist-detectable=false
+assets/** linguist-generated=true
+.github/** linguist-vendored

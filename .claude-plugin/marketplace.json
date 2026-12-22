@@ -1,0 +1,40 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "repokeel",
+  "owner": {
+    "name": "tokgolich"
+  },
+  "metadata": {
+    "description": "Lightweight Agent Skill for cross-agent handoff, isolated git worktree dispatch, independent read-only code review, and zero-pollution OSS governance.",
+    "version": "2.12.0"
+  },
+  "plugins": [
+    {
+      "name": "repokeel",
+      "description": "Seamless handoffs across Claude Code, Codex CLI, Gemini CLI & Antigravity, with isolated worktrees, strictly read-only code review, and clean OSS governance.",
+      "version": "2.12.0",
+      "author": {
+        "name": "tokgolich"
+      },
+      "homepage": "https://tokgolich.github.io/RepoKeel/",
+      "repository": "https://github.com/tokgolich/RepoKeel",
+      "license": "MIT",
+      "keywords": [
+        "agent-skills",
+        "agents-md",
+        "multi-agent",
+        "git-worktree",
+        "code-review",
+        "handoff",
+        "codex",
+        "claude-code"
+      ],
+      "category": "development",
+      "source": "./",
+      "strict": false,
+      "skills": [
+        "./"
+      ]
+    }
+  ]
+}
