@@ -44,14 +44,17 @@ import claim  # noqa: E402
 from _common import (  # noqa: E402
     SPEC_EMBED_LIMIT,
     CardFieldError,
+    TerminatedBySignal,
     check_spec_consistency,
     clean_scalar,
     ensure_utf8_stdio,
     format_issues,
     has_unfilled,
+    install_termination_handlers,
     load_spec_bundle,
     main_worktree_root,
     parse_card_field,
+    run_process_group,
     split_card,
     validate_task_id,
 )
@@ -728,6 +731,9 @@ def create_readonly_copy(
     except (OSError, shutil.Error) as exc:
         remove_readonly_copy(info)
         raise IsolationError("isolation_failed", f"Could not build the read-only copy: {exc}") from exc
+    except BaseException:
+        remove_readonly_copy(info)
+        raise
     return info
 
 
@@ -1261,22 +1267,9 @@ def _execute_prepared(
             )
 
     before_hashes = _copy_state(run_dir, bool(isolation and isolation.get("git"))) if readonly else {}
-    run_kwargs: dict[str, Any] = {
-        "cwd": str(run_dir),
-        "capture_output": True,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "timeout": timeout,
-        "shell": False,
-    }
-    if stdin_prompt is None:
-        run_kwargs["stdin"] = subprocess.DEVNULL
-    else:
-        run_kwargs["input"] = stdin_prompt
 
     try:
-        proc = subprocess.run(cmd, **run_kwargs)
+        proc = run_process_group(cmd, cwd=run_dir, stdin_input=stdin_prompt, timeout=timeout)
     except subprocess.TimeoutExpired:
         alts = build_alternatives(
             repo_for_project, prepared["agents"], prepared["state"],
@@ -1786,7 +1779,7 @@ def _write_external_review_file(content: str, repo: Path) -> Path:
             fd = -1
             stream.write(content)
         return path
-    except Exception:
+    except BaseException:
         if fd >= 0:
             try:
                 os.close(fd)
@@ -2270,16 +2263,21 @@ def main() -> int:
 
     args = parser.parse_args()
     try:
-        if args.cmd == "scan":
-            res = cmd_scan()
-        elif args.cmd == "ask":
-            res = cmd_ask(args)
-        elif args.cmd == "work":
-            res = cmd_work(args)
-        elif args.cmd == "review":
-            res = cmd_review(args)
-        else:
-            raise RuntimeError(f"Unknown command: {args.cmd}")
+        with install_termination_handlers():
+            if args.cmd == "scan":
+                res = cmd_scan()
+            elif args.cmd == "ask":
+                res = cmd_ask(args)
+            elif args.cmd == "work":
+                res = cmd_work(args)
+            elif args.cmd == "review":
+                res = cmd_review(args)
+            else:
+                raise RuntimeError(f"Unknown command: {args.cmd}")
+    except TerminatedBySignal as exc:
+        return 128 + exc.signum
+    except KeyboardInterrupt:
+        return 130
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 1

@@ -155,7 +155,7 @@ python3 scripts/dispatch.py ask /path/to/repo --to claude --only README.md --pro
 
 ### 运行回归测试
 
-内置 **107 场景** 离线回归测试（含三平台 GitHub Actions CI 与文档-参数一致性 lint）：
+内置 **109 场景** 离线回归测试（含三平台 GitHub Actions CI 与文档-参数一致性 lint）：
 
 ```bash
 python3 tests/test_skill.py

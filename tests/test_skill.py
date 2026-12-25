@@ -6850,5 +6850,350 @@ print(json.dumps(payload, ensure_ascii=False))
             self.assertIn("npx skills add tokgolich/RepoKeel", llms_txt)
             self.assertLess(len(llms_txt), 20_000)
 
+    def test_108_dispatch_sigterm_and_timeout_cleanup(self) -> None:
+        """dispatch.py cleans up disposable copies and terminates the child process tree on timeout and SIGTERM."""
+        import signal
+        import time
+
+        def _pid_alive(pid: int) -> bool:
+            if pid <= 0:
+                return False
+            if os.name == "nt":
+                import ctypes  # noqa: PLC0415
+                k32 = ctypes.windll.kernel32
+                handle = k32.OpenProcess(0x00101000, False, pid)
+                if not handle:
+                    return False
+                try:
+                    return k32.WaitForSingleObject(handle, 0) == 0x00000102
+                finally:
+                    k32.CloseHandle(handle)
+            try:
+                os.kill(pid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+
+        def _force_kill_pid(pid: int) -> None:
+            if pid <= 0:
+                return
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+            else:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+        def _wait_dead(pid: int, timeout: float = 5.0) -> bool:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if not _pid_alive(pid):
+                    return True
+                time.sleep(0.05)
+            return not _pid_alive(pid)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = root / "cfg"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            tmp_base = root / "tmp"
+            tmp_base.mkdir()
+            repo = root / "repo"
+            repo.mkdir()
+            init_git(repo)
+            (repo / "hello.txt").write_text("hello\n", encoding="utf-8")
+            subprocess.run(["git", "add", "hello.txt"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=str(repo), check=True)
+
+            pids_file = root / "pids.json"
+            cli_src = f"""#!{PYTHON}
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+prompt = sys.stdin.read()
+if "RepoKeel capability probe." in prompt:
+    out = []
+    m_nonce = re.search(r"PROBE_OK_[0-9a-f]+", prompt)
+    if m_nonce:
+        out.append(m_nonce.group(0))
+    if Path("probe.txt").is_file():
+        out.append(Path("probe.txt").read_text(encoding="utf-8").strip())
+    m_hash = re.search(r"git hash-object\\s+([A-Za-z0-9_./-]+)", prompt)
+    if m_hash:
+        r = subprocess.run(["git", "hash-object", m_hash.group(1)], capture_output=True, text=True)
+        if r.returncode == 0:
+            out.append(r.stdout.strip())
+    m_ext = re.search(r"external file `([^`]+)`", prompt)
+    if m_ext and Path(m_ext.group(1)).is_file():
+        out.append(Path(m_ext.group(1)).read_text(encoding="utf-8").strip())
+    print("\\n".join(out))
+    raise SystemExit(0)
+
+grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+target = Path({str(pids_file)!r})
+tmp_p = target.with_suffix(".tmp")
+tmp_p.write_text(json.dumps({{"child": os.getpid(), "grandchild": grandchild.pid, "cwd": os.getcwd()}}), encoding="utf-8")
+os.replace(tmp_p, target)
+time.sleep(60)
+"""
+            make_fake_exe(bin_dir / "slowtree", cli_src)
+            base_env = {
+                "REPOKEEL_CONFIG_DIR": str(cfg),
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "TMPDIR": str(tmp_base),
+                "TEMP": str(tmp_base),
+                "TMP": str(tmp_base),
+            }
+            rc_s, saved = run_script(
+                "agent.py", "save", "slowtree", "--readonly-args", "", "--find", "slowtree", "--replace",
+                env_extra=base_env,
+            )
+            self.assertEqual(rc_s, 0, saved)
+            rc_c, cons = run_script("agent.py", "consent", str(repo), "slowtree", env_extra=base_env)
+            self.assertEqual(rc_c, 0, cons)
+            rc_p, probed = run_script("agent.py", "probe", "slowtree", env_extra=base_env)
+            self.assertEqual(rc_p, 0, probed)
+
+            with self.subTest(case="timeout_cleans_process_tree_and_copy"):
+                pids_file.unlink(missing_ok=True)
+                pids: dict[str, int] = {}
+                try:
+                    rc, res = run_script(
+                        "dispatch.py", "ask", str(repo), "--to", "slowtree",
+                        "--prompt", "hang", "--timeout", "2",
+                        env_extra=base_env,
+                    )
+                    self.assertEqual(rc, 1, res)
+                    self.assertEqual((res.get("failure") or {}).get("reason"), "timeout", res)
+                    self.assertEqual(list(tmp_base.glob("repokeel-ro-*")), [], "disposable copy leaked on timeout")
+                    self.assertTrue(pids_file.is_file(), "fake CLI did not start before timeout")
+                    pids = json.loads(pids_file.read_text(encoding="utf-8"))
+                    self.assertTrue(_wait_dead(int(pids["child"])), f"child still alive: {pids}")
+                    self.assertTrue(_wait_dead(int(pids["grandchild"])), f"grandchild leaked on timeout: {pids}")
+                finally:
+                    for key in ("grandchild", "child"):
+                        if key in pids:
+                            _force_kill_pid(int(pids[key]))
+
+            if os.name != "nt":
+                with self.subTest(case="sigterm_cleans_process_group_and_copy"):
+                    pids_file.unlink(missing_ok=True)
+                    pids = {}
+                    env = dict(os.environ)
+                    env.update(base_env)
+                    proc = subprocess.Popen(
+                        [
+                            PYTHON, str(SCRIPTS_DIR / "dispatch.py"),
+                            "ask", str(repo), "--to", "slowtree", "--prompt", "hang", "--timeout", "60",
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        env=env,
+                    )
+                    try:
+                        deadline = time.monotonic() + 10.0
+                        while time.monotonic() < deadline and not pids_file.is_file():
+                            if proc.poll() is not None:
+                                break
+                            time.sleep(0.05)
+                        self.assertTrue(pids_file.is_file(), f"dispatch did not launch child (rc={proc.poll()})")
+                        pids = json.loads(pids_file.read_text(encoding="utf-8"))
+                        self.assertTrue(list(tmp_base.glob("repokeel-ro-*")), "expected disposable copy while running")
+
+                        proc.terminate()
+                        rc = proc.wait(timeout=10)
+                        self.assertNotEqual(rc, 0)
+                        self.assertEqual(list(tmp_base.glob("repokeel-ro-*")), [], "disposable copy leaked on SIGTERM")
+                        self.assertTrue(_wait_dead(int(pids["child"])), f"child leaked on SIGTERM: {pids}")
+                        self.assertTrue(_wait_dead(int(pids["grandchild"])), f"grandchild leaked on SIGTERM: {pids}")
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                        if proc.stdout:
+                            proc.stdout.close()
+                        if proc.stderr:
+                            proc.stderr.close()
+                        for key in ("grandchild", "child"):
+                            if key in pids:
+                                _force_kill_pid(int(pids[key]))
+
+    def test_109_agent_probe_lock_deduplicates_concurrent_probes(self) -> None:
+        """Concurrent agent.py probe calls serialize via per-agent lock so only one probe runs and cache is reused."""
+        import signal
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = root / "cfg"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            tmp_base = root / "tmp"
+            tmp_base.mkdir()
+            events_dir = root / "events"
+            events_dir.mkdir()
+
+            probe_cli_src = f"""#!{PYTHON}
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+prompt = sys.stdin.read()
+events_dir = Path({str(events_dir)!r})
+(events_dir / f"probe-{{os.getpid()}}-{{time.time_ns()}}.txt").write_text("1\\n", encoding="utf-8")
+time.sleep(0.8)
+
+out = []
+m_nonce = re.search(r"PROBE_OK_[0-9a-f]+", prompt)
+if m_nonce:
+    out.append(m_nonce.group(0))
+if Path("probe.txt").is_file():
+    out.append(Path("probe.txt").read_text(encoding="utf-8").strip())
+m_hash = re.search(r"git hash-object\\s+([A-Za-z0-9_./-]+)", prompt)
+if m_hash:
+    r = subprocess.run(["git", "hash-object", m_hash.group(1)], capture_output=True, text=True)
+    if r.returncode == 0:
+        out.append(r.stdout.strip())
+m_ext = re.search(r"external file `([^`]+)`", prompt)
+if m_ext and Path(m_ext.group(1)).is_file():
+    out.append(Path(m_ext.group(1)).read_text(encoding="utf-8").strip())
+print("\\n".join(out))
+"""
+            make_fake_exe(bin_dir / "slowprobe", probe_cli_src)
+            base_env = {
+                "REPOKEEL_CONFIG_DIR": str(cfg),
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "TMPDIR": str(tmp_base),
+                "TEMP": str(tmp_base),
+                "TMP": str(tmp_base),
+            }
+            rc_s, saved = run_script(
+                "agent.py", "save", "slowprobe", "--readonly-args", "", "--find", "slowprobe", "--replace",
+                env_extra=base_env,
+            )
+            self.assertEqual(rc_s, 0, saved)
+
+            env = dict(os.environ)
+            env.update(base_env)
+            procs = [
+                subprocess.Popen(
+                    [PYTHON, str(SCRIPTS_DIR / "agent.py"), "probe", "slowprobe"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                )
+                for _ in range(3)
+            ]
+            results = []
+            try:
+                for p in procs:
+                    out, err = p.communicate(timeout=30)
+                    self.assertEqual(p.returncode, 0, f"stderr={err!r} stdout={out!r}")
+                    results.append(json.loads(out))
+            finally:
+                for p in procs:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait(timeout=5)
+
+            self.assertEqual(len(list(events_dir.glob("probe-*.txt"))), 1, "expected only 1 actual probe invocation")
+            self.assertTrue(all(r.get("ok") and (r.get("probe") or {}).get("readonly_ok") for r in results), results)
+            self.assertEqual(sorted(bool(r.get("cached")) for r in results), [False, True, True], results)
+            self.assertFalse((cfg / "probe-slowprobe.lock").exists(), "probe lock file leaked")
+
+            # --force still executes a fresh probe and releases the lock cleanly
+            rc_f, forced = run_script("agent.py", "probe", "slowprobe", "--force", env_extra=base_env)
+            self.assertEqual(rc_f, 0, forced)
+            self.assertIs(forced.get("cached"), False, forced)
+            self.assertEqual(len(list(events_dir.glob("probe-*.txt"))), 2)
+            self.assertFalse((cfg / "probe-slowprobe.lock").exists(), "probe lock leaked after --force")
+
+            if os.name != "nt":
+                with self.subTest(case="sigterm_releases_probe_lock_and_tmp"):
+                    hang_pid_file = root / "hang_probe_pid.txt"
+                    hang_src = f"""#!{PYTHON}
+import os, time
+from pathlib import Path
+p = Path({str(hang_pid_file)!r})
+tmp = p.with_suffix(".tmp")
+tmp.write_text(str(os.getpid()), encoding="utf-8")
+os.replace(tmp, p)
+time.sleep(60)
+"""
+                    make_fake_exe(bin_dir / "hangprobe", hang_src)
+                    rc_sh, sh = run_script(
+                        "agent.py", "save", "hangprobe", "--readonly-args", "", "--find", "hangprobe", "--replace",
+                        env_extra=base_env,
+                    )
+                    self.assertEqual(rc_sh, 0, sh)
+                    p = subprocess.Popen(
+                        [PYTHON, str(SCRIPTS_DIR / "agent.py"), "probe", "hangprobe"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        env=env,
+                    )
+                    child_pid = 0
+                    try:
+                        deadline = time.monotonic() + 10.0
+                        while time.monotonic() < deadline and not hang_pid_file.is_file():
+                            if p.poll() is not None:
+                                break
+                            time.sleep(0.05)
+                        self.assertTrue(hang_pid_file.is_file(), f"hangprobe did not start (rc={p.poll()})")
+                        child_pid = int(hang_pid_file.read_text(encoding="utf-8").strip())
+                        self.assertTrue((cfg / "probe-hangprobe.lock").is_file(), "expected per-agent probe lock while probing")
+                        self.assertTrue(list(tmp_base.glob("repokeel-probe-*")), "expected probe temp dir while probing")
+
+                        p.terminate()
+                        rc = p.wait(timeout=10)
+                        self.assertNotEqual(rc, 0)
+                        self.assertFalse((cfg / "probe-hangprobe.lock").exists(), "probe lock leaked on SIGTERM")
+                        self.assertEqual(list(tmp_base.glob("repokeel-probe-*")), [], "probe temp dir leaked on SIGTERM")
+                        # Probe subprocess must also be terminated
+                        dead = False
+                        dl = time.monotonic() + 5.0
+                        while time.monotonic() < dl:
+                            try:
+                                os.kill(child_pid, 0)
+                            except ProcessLookupError:
+                                dead = True
+                                break
+                            time.sleep(0.05)
+                        self.assertTrue(dead, f"probe child pid {child_pid} leaked on SIGTERM")
+                    finally:
+                        if p.poll() is None:
+                            p.kill()
+                            p.wait(timeout=5)
+                        if p.stdout:
+                            p.stdout.close()
+                        if p.stderr:
+                            p.stderr.close()
+                        if child_pid > 0:
+                            try:
+                                os.kill(child_pid, signal.SIGKILL)
+                            except OSError:
+                                pass
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

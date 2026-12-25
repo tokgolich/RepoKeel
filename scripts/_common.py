@@ -7,9 +7,13 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 AGENT_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$")
 TASK_ID_RE = re.compile(r"^T\d{3,}$")
@@ -595,3 +599,146 @@ def check_spec_consistency(files: dict[str, str]) -> list[dict[str, str]]:
 
 def format_issues(issues: list[dict[str, str]]) -> str:
     return "; ".join(f"{i['code']}: {i['detail']}" for i in issues)
+
+
+class TerminatedBySignal(BaseException):
+    """Raised on SIGTERM so try/finally cleanup blocks run before exiting."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"Terminated by signal {signum}")
+        self.signum = signum
+
+
+@contextmanager
+def install_termination_handlers():
+    """Convert SIGTERM into TerminatedBySignal on the main thread so cleanup runs on cancellation."""
+    sigterm = getattr(signal, "SIGTERM", None)
+    if sigterm is None or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    try:
+        prev = signal.getsignal(sigterm)
+    except (OSError, ValueError):
+        yield
+        return
+    if prev == signal.SIG_IGN:
+        yield
+        return
+    triggered = False
+
+    def _handler(signum: int, _frame: Any) -> None:
+        nonlocal triggered
+        if triggered:
+            return
+        triggered = True
+        raise TerminatedBySignal(signum)
+
+    try:
+        signal.signal(sigterm, _handler)
+    except (OSError, ValueError):
+        yield
+        return
+    try:
+        yield
+    finally:
+        try:
+            signal.signal(sigterm, prev)
+        except (OSError, ValueError):
+            pass
+
+
+def _close_proc_pipes(proc: subprocess.Popen[str]) -> None:
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def terminate_process_group(proc: subprocess.Popen[str], grace: float = 0.5) -> None:
+    """Terminate a child process started in its own group/session together with its descendants."""
+    if os.name == "nt":
+        if proc.returncode is None:
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=5,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        _close_proc_pipes(proc)
+        try:
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return
+
+    # POSIX: killpg while proc.returncode is None guarantees proc.pid has not been reaped/reused.
+    pid = proc.pid
+    if proc.returncode is None:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        except BaseException:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            raise
+    _close_proc_pipes(proc)
+
+
+def run_process_group(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    stdin_input: str | None,
+    timeout: int | float,
+) -> subprocess.CompletedProcess[str]:
+    """Run a CLI subprocess in its own process group/session and terminate the whole tree on timeout/cancel."""
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "stdin": subprocess.PIPE if stdin_input is not None else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "shell": False,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        stdout, stderr = proc.communicate(input=stdin_input, timeout=timeout)
+    except BaseException:
+        terminate_process_group(proc)
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout or "", stderr or "")

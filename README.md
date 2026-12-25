@@ -155,7 +155,7 @@ python3 scripts/dispatch.py ask /path/to/repo --to claude --only README.md --pro
 
 ### Regression Tests
 
-Run all **107 scenarios** offline (tested on Ubuntu, macOS, and Windows via GitHub Actions, including docs-to-CLI consistency lint):
+Run all **109 scenarios** offline (tested on Ubuntu, macOS, and Windows via GitHub Actions, including docs-to-CLI consistency lint):
 
 ```bash
 python3 tests/test_skill.py

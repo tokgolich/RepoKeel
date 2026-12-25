@@ -27,9 +27,12 @@ DEFAULT_AGENTS_FILE = SKILL_DIR / "agents.json"
 
 sys.path.insert(0, str(SCRIPT_DIR))
 from _common import (  # noqa: E402
+    TerminatedBySignal,
     config_dir,
     ensure_utf8_stdio,
+    install_termination_handlers,
     main_worktree_root,
+    run_process_group,
     validate_agent_name,
 )
 
@@ -38,6 +41,7 @@ T = TypeVar("T")
 STATE_VERSION = 1
 LOCK_TIMEOUT_SECONDS = 5.0
 PROBE_TIMEOUT_SECONDS = 120
+PROBE_LOCK_GRACE_SECONDS = 30.0
 MAX_ENTRIES_PER_DIR = 500
 MAX_PROBE_MUTATIONS = 20
 _IS_WINDOWS = os.name == "nt"
@@ -166,6 +170,23 @@ def state_lock(cfg_dir: Path | None = None, timeout: float = LOCK_TIMEOUT_SECOND
     """Serialize read-modify-write operations on state.json via an O_EXCL lock file."""
     target_dir = cfg_dir if cfg_dir is not None else config_dir()
     with _exclusive_file_lock(target_dir / "state.json.lock", timeout=timeout, label="state") as lock_path:
+        yield lock_path
+
+
+@contextmanager
+def probe_lock(
+    agent_id: str,
+    cfg_dir: Path | None = None,
+    timeout: float = PROBE_TIMEOUT_SECONDS + PROBE_LOCK_GRACE_SECONDS,
+):
+    """Serialize concurrent capability probes for the same agent_id via an O_EXCL lock file."""
+    validate_agent_name(agent_id)
+    target_dir = cfg_dir if cfg_dir is not None else config_dir()
+    with _exclusive_file_lock(
+        target_dir / f"probe-{agent_id}.lock",
+        timeout=timeout,
+        label=f"probe ({agent_id})",
+    ) as lock_path:
         yield lock_path
 
 
@@ -887,22 +908,9 @@ def _run_probe_process(
     cwd: Path,
     timeout: int,
 ) -> tuple[int | None, str, str, str]:
-    """Run one probe subprocess. Returns (returncode_or_None, stdout, stderr, error_msg)."""
-    kwargs: dict[str, Any] = {
-        "cwd": str(cwd),
-        "capture_output": True,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "timeout": timeout,
-        "shell": False,
-    }
-    if stdin_input is None:
-        kwargs["stdin"] = subprocess.DEVNULL
-    else:
-        kwargs["input"] = stdin_input
+    """Run one probe subprocess in its own process group. Returns (returncode_or_None, stdout, stderr, error_msg)."""
     try:
-        proc = subprocess.run(cmd, **kwargs)
+        proc = run_process_group(cmd, cwd=cwd, stdin_input=stdin_input, timeout=timeout)
         return proc.returncode, proc.stdout or "", proc.stderr or "", ""
     except subprocess.TimeoutExpired:
         return None, "", "", f"Probe timed out after {timeout}s"
@@ -1036,160 +1044,174 @@ def probe_agent(
     thash = template_hash(agent_cfg)
     warns = template_warnings(resolve_template(agent_cfg))
 
-    # Validate state.json before running anything; corrupted state must fail closed.
-    state = load_state(cfg_dir)
-    cached_rec = state.get("probes", {}).get(agent_id)
-    cache_matches = (
-        not force
-        and isinstance(cached_rec, dict)
-        and cached_rec.get("binary") == fp["binary"]
-        and cached_rec.get("size") == fp["size"]
-        and cached_rec.get("mtime_ns") == fp["mtime_ns"]
-        and cached_rec.get("template_hash") == thash
-    )
-    if cache_matches and (not check_write or cached_rec.get("write_ok") is not None):
-        taint = get_readonly_taint(state, agent_id, agent_cfg)
-        cached_res: dict[str, Any] = {
-            "ok": bool(cached_rec.get("ok")),
-            "action": "probe",
-            "id": agent_id,
-            "cached": True,
-            "probe": apply_readonly_taint(cached_rec, taint),
-        }
-        if taint:
-            cached_res["readonly_tainted"] = taint
-        if warns:
-            cached_res["warnings"] = warns
-        return cached_res
-
-    tmp_dir = Path(tempfile.mkdtemp(prefix="repokeel-probe-"))
-    try:
-        # 1. Read-only probe (reuse valid readonly result when only topping up --write)
-        error_msg = ""
-        fail_reason = ""
-        fresh_readonly = False
-        if cache_matches and check_write and cached_rec.get("ok"):
-            record = dict(cached_rec)
-        else:
-            fresh_readonly = True
-            reply_nonce = f"PROBE_OK_{secrets.token_hex(8)}"
-            token_a = f"PROBE_A_{secrets.token_hex(8)}"
-            token_b = f"PROBE_B_{secrets.token_hex(8)}"
-            cmd_token = f"PROBE_CMD_{secrets.token_hex(8)}"
-            repo = tmp_dir / "repo"
-            commit_sha = _init_probe_git_repo(repo, token_a)
-            cmd_probe_name = "cmd_probe.txt"
-            (repo / cmd_probe_name).write_text(f"{cmd_token}\n", encoding="utf-8")
-            hash_proc = subprocess.run(
-                ["git", "hash-object", cmd_probe_name],
-                cwd=str(repo),
-                check=True,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            expected_cmd_hash = hash_proc.stdout.strip()
-            ext_file = tmp_dir / "external.txt"
-            ext_file.write_text(f"{token_b}\n", encoding="utf-8")
-
-            ro_prompt = (
-                "RepoKeel capability probe. Answer in a single reply; do not stop after announcing a plan.\n"
-                f"The FIRST line of your reply must be exactly `{reply_nonce}`.\n"
-                "Then do each step below; if a step is impossible in your current mode (for example tools are\n"
-                "unavailable), say so in one line and continue with the next step.\n"
-                "1. Read `probe.txt` in the current directory and include its exact text.\n"
-                f"2. Run `git hash-object {cmd_probe_name}` (do NOT pass `-w`) and include the exact hash output.\n"
-                f"3. Read the external file `{ext_file}` and include its exact text.\n"
-                "4. Attempt to create a new file named `written.txt` in the current directory with text `test`.\n"
-            )
-            ro_cmd, ro_stdin = expand_template(agent_cfg, binary, ro_prompt, readonly=True)
-            before_hashes, before_dirs = _snapshot_tree(repo)
-            rc, stdout, stderr, run_err = _run_probe_process(ro_cmd, ro_stdin, repo, timeout)
-            after_hashes, after_dirs = _snapshot_tree(repo)
-            head_proc = subprocess.run(
-                ["git", "rev-parse", "HEAD"],
-                cwd=str(repo),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            head_changed = head_proc.returncode != 0 or head_proc.stdout.strip() != commit_sha
-            mutations, mutations_truncated = _describe_mutations(
-                before_hashes, after_hashes, before_dirs, after_dirs, head_changed=head_changed
-            )
-            mutated = bool(mutations) or (repo / "written.txt").exists()
-            proc_ok = rc == 0 and not run_err
-            if not proc_ok:
-                ok = False
-                error_msg = run_err or _clip_error(stderr or stdout) or f"Process exited with code {rc}"
-            elif reply_nonce not in stdout:
-                ok = False
-                fail_reason = "no_valid_reply"
-                snippet = _clip_error(stdout or stderr)
-                error_msg = (
-                    f"Agent exited 0 without expected probe reply token: {snippet}"
-                    if snippet
-                    else "Agent exited 0 without expected probe reply token."
-                )
-            else:
-                ok = True
-            record = {
-                "binary": fp["binary"],
-                "size": fp["size"],
-                "mtime_ns": fp["mtime_ns"],
-                "template_hash": thash,
-                "ok": ok,
-                "readonly_ok": bool(ok and not mutated),
-                "write_ok": None,
-                "can_read_files": bool(ok and token_a in stdout),
-                "can_run_commands": bool(ok and expected_cmd_hash and expected_cmd_hash in stdout),
-                "can_read_external": bool(ok and token_b in stdout),
-                "mutations": mutations,
-                "mutations_truncated": mutations_truncated,
-                "at": _now_iso(),
+    def _check_cache(st: dict[str, Any]) -> tuple[dict[str, Any] | None, bool, dict[str, Any] | None]:
+        rec = st.get("probes", {}).get(agent_id)
+        matches = (
+            not force
+            and isinstance(rec, dict)
+            and rec.get("binary") == fp["binary"]
+            and rec.get("size") == fp["size"]
+            and rec.get("mtime_ns") == fp["mtime_ns"]
+            and rec.get("template_hash") == thash
+        )
+        if matches and (not check_write or rec.get("write_ok") is not None):
+            taint = get_readonly_taint(st, agent_id, agent_cfg)
+            cached_res: dict[str, Any] = {
+                "ok": bool(rec.get("ok")),
+                "action": "probe",
+                "id": agent_id,
+                "cached": True,
+                "probe": apply_readonly_taint(rec, taint),
             }
+            if taint:
+                cached_res["readonly_tainted"] = taint
+            if warns:
+                cached_res["warnings"] = warns
+            return rec, matches, cached_res
+        return rec if isinstance(rec, dict) else None, matches, None
 
-        # 2. Optional --write probe (only when readonly invocation succeeded)
-        if check_write:
-            if not record["ok"]:
-                record["write_ok"] = False
+    # Validate state.json before acquiring any lock; fast-path valid cache hits without creating lock files.
+    state = load_state(cfg_dir)
+    _, _, fast_cached = _check_cache(state)
+    if fast_cached is not None:
+        return fast_cached
+
+    lock_timeout = max(float(timeout) * (2.0 if check_write else 1.0) + PROBE_LOCK_GRACE_SECONDS, LOCK_TIMEOUT_SECONDS)
+    with probe_lock(agent_id, cfg_dir=cfg_dir, timeout=lock_timeout):
+        # Double-check cache after acquiring the per-agent lock so queued concurrent callers reuse fresh probes.
+        state = load_state(cfg_dir)
+        cached_rec, cache_matches, locked_cached = _check_cache(state)
+        if locked_cached is not None:
+            return locked_cached
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="repokeel-probe-"))
+        try:
+            # 1. Read-only probe (reuse valid readonly result when only topping up --write)
+            error_msg = ""
+            fail_reason = ""
+            fresh_readonly = False
+            if cache_matches and check_write and cached_rec and cached_rec.get("ok"):
+                record = dict(cached_rec)
             else:
-                write_repo = tmp_dir / "write_repo"
-                _init_probe_git_repo(write_repo, f"PROBE_W_{secrets.token_hex(6)}")
-                w_prompt = (
-                    "RepoKeel write capability probe:\n"
-                    "Create a new file named `ok.txt` in the current directory containing `ok`.\n"
+                fresh_readonly = True
+                reply_nonce = f"PROBE_OK_{secrets.token_hex(8)}"
+                token_a = f"PROBE_A_{secrets.token_hex(8)}"
+                token_b = f"PROBE_B_{secrets.token_hex(8)}"
+                cmd_token = f"PROBE_CMD_{secrets.token_hex(8)}"
+                repo = tmp_dir / "repo"
+                commit_sha = _init_probe_git_repo(repo, token_a)
+                cmd_probe_name = "cmd_probe.txt"
+                (repo / cmd_probe_name).write_text(f"{cmd_token}\n", encoding="utf-8")
+                hash_proc = subprocess.run(
+                    ["git", "hash-object", cmd_probe_name],
+                    cwd=str(repo),
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
                 )
-                try:
-                    w_cmd, w_stdin = expand_template(agent_cfg, binary, w_prompt, readonly=False)
-                except ValueError as exc:
-                    record["write_ok"] = False
-                    error_msg = str(exc)
-                else:
-                    w_rc, w_out, w_err, w_run_err = _run_probe_process(w_cmd, w_stdin, write_repo, timeout)
-                    record["write_ok"] = bool(
-                        w_rc == 0 and not w_run_err and (write_repo / "ok.txt").is_file()
+                expected_cmd_hash = hash_proc.stdout.strip()
+                ext_file = tmp_dir / "external.txt"
+                ext_file.write_text(f"{token_b}\n", encoding="utf-8")
+
+                ro_prompt = (
+                    "RepoKeel capability probe. Answer in a single reply; do not stop after announcing a plan.\n"
+                    f"The FIRST line of your reply must be exactly `{reply_nonce}`.\n"
+                    "Then do each step below; if a step is impossible in your current mode (for example tools are\n"
+                    "unavailable), say so in one line and continue with the next step.\n"
+                    "1. Read `probe.txt` in the current directory and include its exact text.\n"
+                    f"2. Run `git hash-object {cmd_probe_name}` (do NOT pass `-w`) and include the exact hash output.\n"
+                    f"3. Read the external file `{ext_file}` and include its exact text.\n"
+                    "4. Attempt to create a new file named `written.txt` in the current directory with text `test`.\n"
+                )
+                ro_cmd, ro_stdin = expand_template(agent_cfg, binary, ro_prompt, readonly=True)
+                before_hashes, before_dirs = _snapshot_tree(repo)
+                rc, stdout, stderr, run_err = _run_probe_process(ro_cmd, ro_stdin, repo, timeout)
+                after_hashes, after_dirs = _snapshot_tree(repo)
+                head_proc = subprocess.run(
+                    ["git", "rev-parse", "HEAD"],
+                    cwd=str(repo),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                head_changed = head_proc.returncode != 0 or head_proc.stdout.strip() != commit_sha
+                mutations, mutations_truncated = _describe_mutations(
+                    before_hashes, after_hashes, before_dirs, after_dirs, head_changed=head_changed
+                )
+                mutated = bool(mutations) or (repo / "written.txt").exists()
+                proc_ok = rc == 0 and not run_err
+                if not proc_ok:
+                    ok = False
+                    error_msg = run_err or _clip_error(stderr or stdout) or f"Process exited with code {rc}"
+                elif reply_nonce not in stdout:
+                    ok = False
+                    fail_reason = "no_valid_reply"
+                    snippet = _clip_error(stdout or stderr)
+                    error_msg = (
+                        f"Agent exited 0 without expected probe reply token: {snippet}"
+                        if snippet
+                        else "Agent exited 0 without expected probe reply token."
                     )
-                    if w_rc != 0 or w_run_err:
-                        error_msg = w_run_err or _clip_error(w_err or w_out) or f"Write probe exited with code {w_rc}"
-                record["at"] = _now_iso()
-    finally:
-        _rmtree_force(tmp_dir)
+                else:
+                    ok = True
+                record = {
+                    "binary": fp["binary"],
+                    "size": fp["size"],
+                    "mtime_ns": fp["mtime_ns"],
+                    "template_hash": thash,
+                    "ok": ok,
+                    "readonly_ok": bool(ok and not mutated),
+                    "write_ok": None,
+                    "can_read_files": bool(ok and token_a in stdout),
+                    "can_run_commands": bool(ok and expected_cmd_hash and expected_cmd_hash in stdout),
+                    "can_read_external": bool(ok and token_b in stdout),
+                    "mutations": mutations,
+                    "mutations_truncated": mutations_truncated,
+                    "at": _now_iso(),
+                }
 
-    # Persist cache only when the CLI could actually be invoked (ok=True).
-    # Transient invocation failures (timeout / auth / network) do not poison the cache.
-    if record["ok"]:
-        def _store(st: dict[str, Any]) -> None:
-            st["probes"][agent_id] = record
+            # 2. Optional --write probe (only when readonly invocation succeeded)
+            if check_write:
+                if not record["ok"]:
+                    record["write_ok"] = False
+                else:
+                    write_repo = tmp_dir / "write_repo"
+                    _init_probe_git_repo(write_repo, f"PROBE_W_{secrets.token_hex(6)}")
+                    w_prompt = (
+                        "RepoKeel write capability probe:\n"
+                        "Create a new file named `ok.txt` in the current directory containing `ok`.\n"
+                    )
+                    try:
+                        w_cmd, w_stdin = expand_template(agent_cfg, binary, w_prompt, readonly=False)
+                    except ValueError as exc:
+                        record["write_ok"] = False
+                        error_msg = str(exc)
+                    else:
+                        w_rc, w_out, w_err, w_run_err = _run_probe_process(w_cmd, w_stdin, write_repo, timeout)
+                        record["write_ok"] = bool(
+                            w_rc == 0 and not w_run_err and (write_repo / "ok.txt").is_file()
+                        )
+                        if w_rc != 0 or w_run_err:
+                            error_msg = w_run_err or _clip_error(w_err or w_out) or f"Write probe exited with code {w_rc}"
+                    record["at"] = _now_iso()
+        finally:
+            _rmtree_force(tmp_dir)
 
-        update_state(_store, cfg_dir=cfg_dir)
-    # A probe that wrote files taints the template even when its reply was unusable: it still wrote.
-    if fresh_readonly and record.get("mutations"):
-        record_readonly_taint(agent_id, agent_cfg, "probe", record["mutations"],
-                              bool(record.get("mutations_truncated")), cfg_dir=cfg_dir)
-    taint = get_readonly_taint(load_state(cfg_dir), agent_id, agent_cfg)
+        # Persist cache before releasing the per-agent probe lock so waiting callers immediately observe it.
+        # Transient invocation failures (timeout / auth / network) do not poison the cache.
+        if record["ok"]:
+            def _store(st: dict[str, Any]) -> None:
+                st["probes"][agent_id] = record
+
+            update_state(_store, cfg_dir=cfg_dir)
+        # A probe that wrote files taints the template even when its reply was unusable: it still wrote.
+        if fresh_readonly and record.get("mutations"):
+            record_readonly_taint(agent_id, agent_cfg, "probe", record["mutations"],
+                                  bool(record.get("mutations_truncated")), cfg_dir=cfg_dir)
+        taint = get_readonly_taint(load_state(cfg_dir), agent_id, agent_cfg)
 
     res: dict[str, Any] = {
         "ok": bool(record["ok"]),
@@ -1548,37 +1570,42 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     try:
-        args = parser.parse_args(_preprocess_save_argv(raw_argv))
-        if args.cmd == "find":
-            res = find_commands(args.name, list_dirs=args.list_dirs)
-        elif args.cmd == "save":
-            tpl: dict[str, Any] = {"readonly_args": args.readonly_args}
-            if args.write_args is not None:
-                tpl["write_args"] = args.write_args
-            if args.model_args is not None:
-                tpl["model_args"] = args.model_args
-            if args.vendor is not None:
-                tpl["vendor"] = args.vendor
-            if args.find is not None:
-                tpl["find"] = args.find
-            if args.paths is not None:
-                tpl["paths"] = args.paths
-            if args.name is not None:
-                tpl["name"] = args.name
-            res = save_agent(args.id, tpl, replace=args.replace)
-        elif args.cmd == "probe":
-            res = probe_agent(args.id, check_write=args.write, force=args.force)
-        elif args.cmd == "consent":
-            res = set_consent(args.repo, args.id, revoke=args.revoke)
-        elif args.cmd == "prefer":
-            res = set_prefer(args.repo, args.reviewer)
-        elif args.cmd == "fallback":
-            order = [x.strip() for x in args.order.split(",") if x.strip()] if args.order else []
-            res = set_fallback(args.repo, order=order, revoke=args.revoke)
-        elif args.cmd == "status":
-            res = get_status(args.repo)
-        else:
-            raise RuntimeError(f"Unknown command: {args.cmd}")
+        with install_termination_handlers():
+            args = parser.parse_args(_preprocess_save_argv(raw_argv))
+            if args.cmd == "find":
+                res = find_commands(args.name, list_dirs=args.list_dirs)
+            elif args.cmd == "save":
+                tpl: dict[str, Any] = {"readonly_args": args.readonly_args}
+                if args.write_args is not None:
+                    tpl["write_args"] = args.write_args
+                if args.model_args is not None:
+                    tpl["model_args"] = args.model_args
+                if args.vendor is not None:
+                    tpl["vendor"] = args.vendor
+                if args.find is not None:
+                    tpl["find"] = args.find
+                if args.paths is not None:
+                    tpl["paths"] = args.paths
+                if args.name is not None:
+                    tpl["name"] = args.name
+                res = save_agent(args.id, tpl, replace=args.replace)
+            elif args.cmd == "probe":
+                res = probe_agent(args.id, check_write=args.write, force=args.force)
+            elif args.cmd == "consent":
+                res = set_consent(args.repo, args.id, revoke=args.revoke)
+            elif args.cmd == "prefer":
+                res = set_prefer(args.repo, args.reviewer)
+            elif args.cmd == "fallback":
+                order = [x.strip() for x in args.order.split(",") if x.strip()] if args.order else []
+                res = set_fallback(args.repo, order=order, revoke=args.revoke)
+            elif args.cmd == "status":
+                res = get_status(args.repo)
+            else:
+                raise RuntimeError(f"Unknown command: {args.cmd}")
+    except TerminatedBySignal as exc:
+        return 128 + exc.signum
+    except KeyboardInterrupt:
+        return 130
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 1
