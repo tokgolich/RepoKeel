@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.12.1 (2026-12-25)
+
+- **Fixed: clean up child process trees and disposable read-only copies on timeout and `SIGTERM`** (PR #23). Added shared process-group execution (`run_process_group`, `terminate_process_group`) and main-thread `SIGTERM` handling (`install_termination_handlers`) in `scripts/_common.py`, wired into `scripts/dispatch.py` and `scripts/agent.py`. Child CLIs now run in their own process group/session (POSIX `start_new_session=True`; Windows `CREATE_NEW_PROCESS_GROUP` with `taskkill /F /T` fallback) so cancelling or timing out a call terminates descendant processes and guarantees `finally` cleanup of `repokeel-ro-*`, `repokeel-review-*.md`, `repokeel-probe-*`, and probe locks.
+- **Fixed: serialize concurrent capability probes per agent** (PR #23). Added an exclusive per-`agent_id` lock (`probe-<id>.lock`) with double-checked cache lookup in `scripts/agent.py:probe_agent` (retaining lock-free fast-path cache hits) so parallel calls after a CLI binary update execute a single probe and immediately reuse its persisted result instead of running duplicate probes.
+- **Docs, Discoverability & Packaging** (PR #21, PR #22):
+  - Switched primary `README.md` to English alongside `README.zh-CN.md`, added terminal demo (`assets/demo.gif`) and Social Preview (`assets/social-preview.png`), upgraded `SKILL.md` frontmatter description to bilingual English + Chinese, and added `.claude-plugin/marketplace.json` for `/plugin install` plus `CONTRIBUTING.md`, `SECURITY.md`, `.github/ISSUE_TEMPLATE/`, and `.gitattributes` (keeping GitHub repository language detection 100% Python).
+  - Added a zero-dependency GitHub Pages static site builder (`.github/scripts/build_site.py` + `.github/workflows/pages.yml`) generating bilingual docs (`/` and `/zh/`), `llms.txt`, `llms-full.txt`, `sitemap.xml`, `robots.txt`, and JSON-LD (`SoftwareApplication` + `FAQPage`) with search-console verification support.
+- **Tests**: added offline regression scenarios `test_107`–`test_109` (total 109 scenarios) covering static site / SEO / marketplace artifacts, timeout and `SIGTERM` process-tree & temp-dir cleanup, and concurrent probe deduplication.
+
 ## v2.12.0 (2026-12-18)
 
 - **Added: repeatable `--only <relative-path>` for `dispatch.py ask`** (not supported on `review` or `work`; PR #19). Copies only the requested paths into a plain read-only directory without `.git` or `alternates`, preserves per-project consent on `<repo>`, and reports `isolation.subset` and `isolation.selected_files`. Supports explicitly listed git-ignored files while rejecting ignored or empty directories, symlinks/junctions, invalid paths, `.git`, and common credential/key filenames (`.env` / `.env.*` except `.example`, `.sample`, `.template`; `*.pem`; `*.key`; `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*` except `*.pub`). Updated the `ask` `isolation_too_large` guidance to mention `--only`.

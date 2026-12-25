@@ -4,7 +4,7 @@ description: >-
   Cross-agent collaboration, handoff, isolated git worktree dispatch, independent read-only code review, and zero-pollution OSS repo governance for Claude Code, Codex CLI, Gemini CLI, and Antigravity (single-source AGENTS.md, 3-tier governance, spec-to-design gates, zero dependencies). Use when setting up or upgrading AI repo rules, resuming or writing a handoff, dispatching tasks to Codex/Claude/Gemini, reviewing diffs read-only, or checking repo health. 让多个 AI 编程助手在同一个仓库里接得上彼此的活、隔离 worktree 并行不撞车、只读独立审查且不污染开源仓；适用于「初始化/升级项目规范」「接手/写交接」「派活给 Codex/Claude」「独立审查」「接入新 Agent」「检查仓库规范」或 /repokeel。仅讨论或评审时严格只读零写入。
 ---
 
-# RepoKeel（v2.12.0）
+# RepoKeel（v2.12.1）
 
 - **当前框架版本**：`2026-12-13`（版本迁移见 [MIGRATIONS.md](./MIGRATIONS.md)）
 - **交互铁律**：所有底层 Python 脚本由你自动在后台运行，**用自然聊天的口吻向用户汇报结果，不要照念命令或堆砌术语**；Windows 若无 `python3`，自动改用 `py -3`。

@@ -145,7 +145,7 @@ python3 scripts/validate.py /path/to/repo --strict
 python3 scripts/spec.py new /path/to/repo "User login"
 python3 scripts/spec.py check /path/to/repo docs/internal/specs/20261215-login
 python3 scripts/task.py new /path/to/repo "User login" --scope src/auth/
-python3 scripts/release.py check /path/to/repo 2.12.0
+python3 scripts/release.py check /path/to/repo 2.12.1
 python3 scripts/session.py resume /path/to/repo --agent codex
 python3 scripts/claim.py claim /path/to/repo tasks/T001-core.md --agent codex --instance 1
 python3 scripts/agent.py status /path/to/repo
