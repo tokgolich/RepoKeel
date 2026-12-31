@@ -34,12 +34,14 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from _common import (  # noqa: E402
     CONFIRM_RESOLVES,
     CONFIRMER_LINE_RE,
+    DESIGN_FP_LINE_RE,
     FINGERPRINT_LINE_RE,
     STATUS_LINE_RE,
     UNFILLED_MARK,
     assert_local_only,
     assert_safe_write_path,
     check_spec_consistency,
+    design_body_fingerprint,
     ensure_utf8_stdio,
     has_unfilled,
     header_end,
@@ -178,23 +180,37 @@ def cmd_check(args: argparse.Namespace) -> dict:
     root = Path(args.repo).resolve()
     b = _load_pair(root, args.spec_ref)
     issues = check_spec_consistency(b["files"])
-    return {"ok": not issues, "action": "check", "spec_ref": args.spec_ref, "issues": issues,
-            "fingerprint": spec_fingerprint(b["files"]["spec.md"])}
+    return {
+        "ok": not issues,
+        "action": "check",
+        "spec_ref": args.spec_ref,
+        "issues": issues,
+        "fingerprint": spec_fingerprint(b["files"]["spec.md"]),
+        "design_fingerprint": design_body_fingerprint(b["files"]["design.md"]),
+    }
 
 
 _EOL_SPLIT_RE = re.compile(r"(\r\n|\n|\r)")
 FP_NOTE = "（由 spec.py confirm-design 写入，勿手改）"
 
 
-def confirm_design_text(design: str, fingerprint: str, by: str, date: str) -> str:
+def confirm_design_text(
+    design: str,
+    fingerprint: str,
+    by: str,
+    date: str,
+    design_fp: str | None = None,
+) -> str:
     """Rewrite only the header status, confirmer and fingerprint lines of design.md (above the first `## `
-    heading); every other byte, including the line endings, is kept. A missing confirmer / fingerprint line
-    is inserted after the status line."""
+    heading); every other byte, including the line endings, is kept. Missing header lines are inserted after
+    the anchor line."""
+    body_fp = design_fp if design_fp is not None else design_body_fingerprint(design)
     parts = _EOL_SPLIT_RE.split(design)
     lines, eols = parts[0::2], parts[1::2] + [""]
     eol = next((e for e in eols if e), "\n")
     fp_line = f"sha256:{fingerprint}{FP_NOTE}"
-    i_status = i_conf = i_fp = None
+    dfp_line = f"sha256:{body_fp}{FP_NOTE}"
+    i_status = i_conf = i_fp = i_dfp = None
     for i, line in enumerate(lines[:header_end(lines)]):
         if i_status is None and (m := STATUS_LINE_RE.match(line)):
             lines[i] = line[:m.start(1)] + "已确认" + line[m.end(1):]
@@ -205,6 +221,9 @@ def confirm_design_text(design: str, fingerprint: str, by: str, date: str) -> st
         elif i_fp is None and (m := FINGERPRINT_LINE_RE.match(line)):
             lines[i] = line[:m.start(1)] + fp_line
             i_fp = i
+        elif i_dfp is None and (m := DESIGN_FP_LINE_RE.match(line)):
+            lines[i] = line[:m.start(1)] + dfp_line
+            i_dfp = i
     if i_status is None:
         raise RuntimeError("design.md has no '- **状态**：' line")
     inserts = []
@@ -219,6 +238,18 @@ def confirm_design_text(design: str, fingerprint: str, by: str, date: str) -> st
         for k, text in enumerate(inserts):
             lines.insert(at + k, text)
             eols.insert(at + k, eol)
+        if i_fp is None:
+            i_fp = at + len(inserts) - 1
+        elif i_fp >= at:
+            i_fp += len(inserts)
+        if i_dfp is not None and i_dfp >= at:
+            i_dfp += len(inserts)
+    if i_dfp is None:
+        at = i_fp + 1
+        if eols[at - 1] == "":
+            eols[at - 1] = eol
+        lines.insert(at, f"- **设计正文指纹**：{dfp_line}")
+        eols.insert(at, eol)
     return "".join(l + e for l, e in zip(lines, eols))
 
 
@@ -253,8 +284,9 @@ def cmd_confirm_design(args: argparse.Namespace) -> dict:
     if b["too_long"]:
         issues.append({"code": "too_long", "detail": f"{b['too_long']} exceed the embed limit; split the requirement"})
     fp = spec_fingerprint(spec)
+    dfp = design_body_fingerprint(original) if original else ""
     if not issues:
-        updated = confirm_design_text(original, fp, by, datetime.date.today().isoformat())
+        updated = confirm_design_text(original, fp, by, datetime.date.today().isoformat(), design_fp=dfp)
         # Never write a design the check would still reject
         issues += check_spec_consistency({"spec.md": spec, "design.md": updated})
     if not issues and not args.dry_run:
@@ -276,9 +308,9 @@ def cmd_confirm_design(args: argparse.Namespace) -> dict:
                 tmp.unlink()
     if issues:
         return {"ok": False, "action": "confirm-design", "spec_ref": args.spec_ref, "issues": issues,
-                "fingerprint": fp, "changed": []}
+                "fingerprint": fp, "design_fingerprint": dfp, "changed": []}
     return {"ok": True, "action": "confirm-design", "dry_run": args.dry_run, "spec_ref": args.spec_ref,
-            "fingerprint": fp, "changed": [rel]}
+            "fingerprint": fp, "design_fingerprint": dfp, "changed": [rel]}
 
 def main() -> int:
     ensure_utf8_stdio()

@@ -430,10 +430,17 @@ SPEC_OK_STATUSES = ("已确认", "已实现")
 DESIGN_OK_STATUS = "已确认"
 FINGERPRINT_LEN = 16
 # Issues that `spec.py confirm-design` itself resolves; every other issue blocks confirming
-CONFIRM_RESOLVES = frozenset({"design_unconfirmed", "fingerprint_missing", "design_stale"})
+CONFIRM_RESOLVES = frozenset({
+    "design_unconfirmed",
+    "fingerprint_missing",
+    "design_stale",
+    "design_fingerprint_missing",
+    "design_modified",
+})
 STATUS_LINE_RE = re.compile(r"^\s*-\s*\*\*状态\*\*\s*[：:]\s*([^\s（(，,；;]*)")
 CONFIRMER_LINE_RE = re.compile(r"^\s*-\s*\*\*确认人\s*/\s*日期\*\*\s*[：:]")
 FINGERPRINT_LINE_RE = re.compile(r"^\s*-\s*\*\*基于规格指纹\*\*\s*[：:](.*)$")
+DESIGN_FP_LINE_RE = re.compile(r"^\s*-\s*\*\*设计正文指纹\*\*\s*[：:](.*)$")
 _FINGERPRINT_VALUE_RE = re.compile(rf"^\s*sha256:([0-9a-f]{{{FINGERPRINT_LEN}}})(?![0-9a-fA-F])")
 # An AC is defined only by the template form `- **AC-<n>` at the start of a line
 _AC_DEF_RE = re.compile(r"^\s*-\s*\*\*AC-(\d+)(?!\d)")
@@ -491,6 +498,147 @@ def design_fingerprint(text: str) -> str:
         return ""
     v = _FINGERPRINT_VALUE_RE.match(FINGERPRINT_LINE_RE.match(lines[i]).group(1))
     return v.group(1) if v else ""
+
+
+def design_body_fingerprint(text: str) -> str:
+    """Fingerprint of design.md body that ignores header status/confirmer/fingerprint lines, line endings
+    and trailing whitespace, so post-confirmation body edits are detected while metadata updates are not."""
+    all_lines = _doc_lines(text)
+    skip = {
+        header_meta_index(all_lines, STATUS_LINE_RE),
+        header_meta_index(all_lines, CONFIRMER_LINE_RE),
+        header_meta_index(all_lines, FINGERPRINT_LINE_RE),
+        header_meta_index(all_lines, DESIGN_FP_LINE_RE),
+    }
+    lines = [l.rstrip() for i, l in enumerate(all_lines) if i not in skip]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:FINGERPRINT_LEN]
+
+
+def recorded_design_body_fingerprint(text: str) -> str:
+    """Design body fingerprint recorded in the header of design.md by confirm-design ('' when absent/malformed)."""
+    lines = _doc_lines(text)
+    i = header_meta_index(lines, DESIGN_FP_LINE_RE)
+    if i is None:
+        return ""
+    v = _FINGERPRINT_VALUE_RE.match(DESIGN_FP_LINE_RE.match(lines[i]).group(1))
+    return v.group(1) if v else ""
+
+
+_AGENT_ALIASES = {
+    "claude-code": "claude",
+    "antigravity": "agy",
+}
+_ACCEPTANCE_HEAD_RE = re.compile(r"^ {0,3}##[ \t]+验收条件(?:$|[（( \t：:])")
+_CHECKBOX_UNCHECKED_RE = re.compile(r"^\s*[-*+]\s+\[ \](?:\s|$)")
+_CHECKBOX_CHECKED_RE = re.compile(r"^\s*[-*+]\s+\[[xX]\](?:\s|$)")
+
+
+def canonical_agent_name(identity: str) -> str:
+    """Normalize an agent identity (strip #instance suffix, lowercase, collapse known aliases)."""
+    base = identity.split("#", 1)[0].strip().lower()
+    return _AGENT_ALIASES.get(base, base)
+
+
+def fence_candidate(line: str) -> str:
+    """Strip common container prefixes so fences inside lists, quotes or indented continuations count.
+
+    Covers block quotes (any depth), one list marker and continuation indentation.
+    """
+    s = line
+    while True:
+        m = re.match(r"^ {0,3}>[ \t]?", s)
+        if not m:
+            break
+        s = s[m.end():]
+    s = re.sub(r"^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+", "", s, count=1)
+    return s.lstrip(" \t")
+
+
+def check_acceptance_boxes(body: str) -> dict[str, Any]:
+    """Inspect Markdown acceptance checkboxes in a task card body while ignoring fenced code blocks.
+
+    Checks EVERY `## 验收条件` section in the card: none may be empty (0 checkboxes) and no unchecked
+    `- [ ]` may remain. When no `## 验收条件` section exists, any unchecked `- [ ]` outside code fences
+    still fails the check.
+    """
+    lines = _doc_lines(body)
+    in_section = False
+    section_found = False
+    sec_checked = 0
+    sec_unchecked = 0
+    cur_sec_checked = 0
+    cur_sec_unchecked = 0
+    empty_sections = 0
+    body_unchecked = 0
+    fence = ""
+
+    def close_section() -> None:
+        nonlocal in_section, empty_sections, cur_sec_checked, cur_sec_unchecked
+        if in_section:
+            if cur_sec_checked == 0 and cur_sec_unchecked == 0:
+                empty_sections += 1
+            cur_sec_checked = 0
+            cur_sec_unchecked = 0
+            in_section = False
+
+    for line in lines:
+        marker = re.match(r"^(`{3,}|~{3,})(.*)$", fence_candidate(line))
+        if fence:
+            if marker and marker.group(1).startswith(fence) and not marker.group(2).strip(" \t"):
+                fence = ""
+            continue
+        if marker and not (marker.group(1)[0] == "`" and "`" in marker.group(2)):
+            fence = marker.group(1)
+            continue
+        if _ACCEPTANCE_HEAD_RE.match(line):
+            close_section()
+            in_section = True
+            section_found = True
+            continue
+        if in_section and SECTION_HEAD_RE.match(line):
+            close_section()
+        if _CHECKBOX_UNCHECKED_RE.match(line):
+            body_unchecked += 1
+            if in_section:
+                sec_unchecked += 1
+                cur_sec_unchecked += 1
+        elif in_section and _CHECKBOX_CHECKED_RE.match(line):
+            sec_checked += 1
+            cur_sec_checked += 1
+    close_section()
+
+    if section_found:
+        if sec_unchecked > 0:
+            return {
+                "ok": False,
+                "section_found": True,
+                "checked": sec_checked,
+                "unchecked": sec_unchecked,
+                "reason": f"验收条件尚有 {sec_unchecked} 项未勾选（- [ ]）",
+            }
+        if empty_sections > 0 or sec_checked == 0:
+            return {
+                "ok": False,
+                "section_found": True,
+                "checked": sec_checked,
+                "unchecked": 0,
+                "reason": "验收条件章节为空或缺少已勾选条目（- [x]）",
+            }
+        return {"ok": True, "section_found": True, "checked": sec_checked, "unchecked": 0, "reason": ""}
+
+    if body_unchecked > 0:
+        return {
+            "ok": False,
+            "section_found": False,
+            "checked": 0,
+            "unchecked": body_unchecked,
+            "reason": f"任务卡正文尚有 {body_unchecked} 项未勾选复选框（- [ ]）",
+        }
+    return {"ok": True, "section_found": False, "checked": 0, "unchecked": 0, "reason": ""}
 
 
 def has_unfilled(text: str, skip_confirmer: bool = False) -> bool:
@@ -594,6 +742,11 @@ def check_spec_consistency(files: dict[str, str]) -> list[dict[str, str]]:
             add("fingerprint_missing", "design.md is confirmed but records no spec fingerprint (run spec.py confirm-design)")
         elif recorded != spec_fingerprint(spec):
             add("design_stale", "spec.md changed after design.md was confirmed; review the design, then run spec.py confirm-design")
+        recorded_body = recorded_design_body_fingerprint(design)
+        if not recorded_body:
+            add("design_fingerprint_missing", "design.md is confirmed but records no design body fingerprint (run spec.py confirm-design)")
+        elif recorded_body != design_body_fingerprint(design):
+            add("design_modified", "design.md body changed after confirmation; review and run spec.py confirm-design")
     return issues
 
 

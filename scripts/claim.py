@@ -29,7 +29,14 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from _common import clean_scalar, ensure_utf8_stdio, infer_coord_ref, split_card  # noqa: E402
+from _common import (  # noqa: E402
+    canonical_agent_name,
+    check_acceptance_boxes,
+    clean_scalar,
+    ensure_utf8_stdio,
+    infer_coord_ref,
+    split_card,
+)
 
 VALID_STATUSES = {"todo", "claimed", "in-progress", "review", "blocked", "done"}
 ALLOWED_TRANSITIONS = {
@@ -279,9 +286,24 @@ def main() -> int:
                     raise RuntimeError(f"Disallowed transition: {cur_status} -> {target_st}.")
                 if target_st == "done" and args.role not in ("reviewer", "lead"):
                     raise RuntimeError("Only reviewer or lead may mark a task 'done'.")
+                if target_st == "done":
+                    if (
+                        args.role == "reviewer"
+                        and cur_owner
+                        and canonical_agent_name(identity) == canonical_agent_name(cur_owner)
+                    ):
+                        raise RuntimeError(
+                            f"Owner '{cur_owner}' cannot self-approve as '--role reviewer'; "
+                            "use an independent reviewer or pass '--role lead' for single-agent/user acceptance."
+                        )
+                    acc = check_acceptance_boxes(body)
+                    if not acc["ok"]:
+                        raise RuntimeError(f"Cannot mark task 'done': {acc['reason']}")
                 if args.role == "worker" and cur_owner and cur_owner != identity:
                     raise RuntimeError(f"Worker {identity} cannot change status of task owned by {cur_owner}.")
                 fm_new = update_fm_field(fm_raw, "status", target_st)
+                if target_st == "done" and not meta.get("reviewer", "").strip():
+                    fm_new = update_fm_field(fm_new, "reviewer", identity)
                 msg = f"chore({meta.get('id', 'task')}): status {cur_status} -> {target_st}"
 
             elif args.action == "release":

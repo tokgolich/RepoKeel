@@ -9,7 +9,7 @@
 
 ## 2. 唯一身份与并发安全认领
 1. 身份格式：`<agent>`（`claude-code` / `codex` / `gemini` / `cursor` / `antigravity`），并发多实例追加 `#<id>`（如 `codex#1`）。
-2. 认领只在协调层（主干 `main`）原子执行：优先运行 `claim.py`（互斥锁 + 独立 `GIT_INDEX_FILE` 仅提交该单张卡 + `-c user.name=<agent> -c user.email=<agent>@agents.local`；有远程时执行 rebase/push 竞争裁决）。
+2. 认领只在协调层（主干 `main`）原子执行：优先运行 `claim.py`（互斥锁 + 独立 `GIT_INDEX_FILE` 仅提交该单张卡 + `-c user.name=<agent> -c user.email=<agent>@agents.local`；传 `--remote` 时执行单次推送，失败保留工作区不执行 `reset --hard` 并返回错误码 2 提示人工同步）。
 3. 仅 `owner` 为空或 `lease_until` 过期才可认领（`review`/`blocked` 期间租约冻结不算过期）；租约用 ISO 8601 带时区（默认 +24h）。
 4. 建卡时所有验收路径须落在 `write_scope` 内（任务卡与个人日志默认可写）。
 

@@ -33,6 +33,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from _common import (  # noqa: E402
     SPEC_DRAFT_OK_STATUSES,
     CardFieldError,
+    check_acceptance_boxes,
     check_spec_consistency,
     clean_scalar,
     ensure_utf8_stdio,
@@ -398,8 +399,9 @@ def validate_workspace(root: Path, strict: bool = False, since_ref: str = "") ->
         errors.append(f"Overlapping task write_scope: {overlaps}")
     checks["task_scope_overlaps"] = overlaps
 
-    # 12. Spec gate: requirement spec -> design -> task cards
+    # 12. Spec gate & done-card acceptance check: requirement spec -> design -> task cards
     spec_issues: list[str] = []
+    done_acceptance_issues: list[str] = []
     if tasks_dir.is_dir():
         for tf in sorted(tasks_dir.glob("T*.md")):
             tid = tf.stem
@@ -412,6 +414,13 @@ def validate_workspace(root: Path, strict: bool = False, since_ref: str = "") ->
                 errors.append(f"Task card {tf.name}: {exc}")
                 spec_issues.append(tid)
                 continue
+            if st == "done":
+                parts = split_card(tf.read_text(encoding="utf-8", errors="ignore"), tf.name)
+                if parts is not None:
+                    acc = check_acceptance_boxes(parts[1])
+                    if not acc["ok"]:
+                        errors.append(f"Task {tid} (done): {acc['reason']}")
+                        done_acceptance_issues.append(tid)
             if not spec_ref:
                 continue
             b = load_spec_bundle(root, spec_ref)
@@ -439,6 +448,7 @@ def validate_workspace(root: Path, strict: bool = False, since_ref: str = "") ->
                     (warnings if draft_ok else errors).append(msg)
                     spec_issues.append(tid)
     checks["spec_gate_issues"] = sorted(set(spec_issues))
+    checks["done_acceptance_issues"] = sorted(set(done_acceptance_issues))
 
     # 10. HANDOFF.md index limit (<= 10)
     idx_count = count_handoff_index_entries(root / "HANDOFF.md")

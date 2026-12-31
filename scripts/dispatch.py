@@ -8,7 +8,7 @@ Security & reliability guarantees:
 - Capability-aware review diff delivery (inline truncated / inline full / 0600 external temp file)
 - Validates task card path inside repo, strict task ID format, and real git worktree registration
 - Auto-claims or verifies active claim before `work`, and checks post-run changes against `write_scope`
-- `review` uses `git diff HEAD` + untracked file list + strict `--base` validation
+- `review` uses `merge-base` on non-coordination branches (`--base` overrides) and refuses empty diffs
 - Read-only verification uses file path + SHA256 content hashes (not just `git status` labels)
 - Never interactive (no input()); `work` and `ask` never auto-switch agents
 """
@@ -45,11 +45,14 @@ from _common import (  # noqa: E402
     SPEC_EMBED_LIMIT,
     CardFieldError,
     TerminatedBySignal,
+    canonical_agent_name,
     check_spec_consistency,
     clean_scalar,
     ensure_utf8_stdio,
+    fence_candidate,
     format_issues,
     has_unfilled,
+    infer_coord_ref,
     install_termination_handlers,
     load_spec_bundle,
     main_worktree_root,
@@ -1006,13 +1009,21 @@ def review_card_and_spec(repo: Path, card: str) -> str:
     return note
 
 
-def path_in_scopes(rel_path: str, scopes: list[str]) -> bool:
-    if not scopes:
-        return True
-    # Git porcelain uses forward slashes. A leading dot can be part of the filename.
+_HANDOFF_LOG_RE = re.compile(r"^handoff/\d{4}-\d{2}-\d{2}-([^/]+)\.md$")
+
+
+def path_in_scopes(rel_path: str, scopes: list[str], *, card_rel: str = "", worker: str = "") -> bool:
+    # Git porcelain / diff -z always emits '/' as path separator; do NOT rewrite '\\' in rel_path,
+    # otherwise a POSIX root filename like 'scripts\\x.py' could masquerade as 'scripts/x.py'.
     norm = rel_path.removeprefix("./")
-    if norm.startswith("tasks/") or norm.startswith("handoff/"):
+    if card_rel and norm == card_rel.replace("\\", "/").removeprefix("./"):
         return True
+    if worker:
+        m = _HANDOFF_LOG_RE.match(norm)
+        if m and canonical_agent_name(m.group(1)) == canonical_agent_name(worker):
+            return True
+    if not scopes:
+        return False
     for s in scopes:
         sn = s.replace("\\", "/").removeprefix("./").rstrip("/")
         if norm == sn or norm.startswith(sn + "/"):
@@ -1020,28 +1031,335 @@ def path_in_scopes(rel_path: str, scopes: list[str]) -> bool:
     return False
 
 
-def changed_paths(work_dir: Path) -> tuple[list[str], str]:
-    """Read NUL-delimited paths without quoting, whitespace stripping or newline translation."""
+def _worktree_file_sig(work_dir: Path, rel_path: str) -> str:
+    target = work_dir / rel_path
+    try:
+        st = target.lstat()
+    except OSError:
+        return "missing"
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            return f"symlink:{os.readlink(target)}"
+        except OSError:
+            return "symlink:unreadable"
+    if stat.S_ISDIR(st.st_mode):
+        return "dir"
+    try:
+        h = hashlib.sha256()
+        with target.open("rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return f"file:{h.hexdigest()}"
+    except OSError:
+        return "file:unreadable"
+
+
+def _status_entries(work_dir: Path) -> tuple[list[tuple[str, str, str]], str]:
+    """Return ordered list of (path, xy_code, file_sig) from `git status --porcelain -z -uall`.
+
+    Renames/copies emit both the destination and source paths so neither side can escape checks.
+    """
     try:
         proc = subprocess.run(["git", "status", "--porcelain", "-z", "-uall"], cwd=work_dir, capture_output=True)
     except OSError as exc:
         return [], f"无法确认写入边界：git status 失败（{exc}）"
     if proc.returncode:
         return [], f"无法确认写入边界：git status 失败（返回码 {proc.returncode}）"
-    paths = []
+    entries: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
     records = iter(proc.stdout.decode("utf-8", errors="replace").split("\0"))
     for record in records:
         if not record:
             continue
-        paths.append(record[3:])
-        if "R" in record[:2] or "C" in record[:2]:
+        xy = record[:2]
+        dst = record[3:]
+        if dst not in seen:
+            seen.add(dst)
+            entries.append((dst, xy, _worktree_file_sig(work_dir, dst)))
+        if "R" in xy or "C" in xy:
             # In -z mode a rename/copy is followed by its source, without another status prefix.
             source = next(records, "")
             if not source:
-                return paths, "无法确认写入边界：git status 缺少重命名或复制的源路径"
-            paths.append(source)
-    # Git may also list a copy source separately as modified.
-    return list(dict.fromkeys(paths)), ""
+                return entries, "无法确认写入边界：git status 缺少重命名或复制的源路径"
+            if source not in seen:
+                seen.add(source)
+                entries.append((source, f"{xy}:src", _worktree_file_sig(work_dir, source)))
+    return entries, ""
+
+
+def changed_paths(work_dir: Path) -> tuple[list[str], str]:
+    """Read NUL-delimited paths without quoting, whitespace stripping or newline translation."""
+    entries, err = _status_entries(work_dir)
+    return [p for p, _, _ in entries], err
+
+
+def _git_head_sha(work_dir: Path) -> tuple[str | None, bool]:
+    """Return (sha_or_none, ok). ok=False only when git itself fails unexpectedly."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=work_dir, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+    except OSError:
+        return None, False
+    if proc.returncode != 0:
+        return None, True
+    sha = proc.stdout.strip()
+    return (sha or None), True
+
+
+def _parse_name_status_z(raw: bytes) -> list[str]:
+    tokens = raw.decode("utf-8", errors="replace").split("\0")
+    paths: list[str] = []
+    i = 0
+    while i < len(tokens):
+        status = tokens[i]
+        i += 1
+        if not status:
+            continue
+        if status[0] in ("R", "C"):
+            if i + 1 < len(tokens):
+                paths.append(tokens[i])
+                paths.append(tokens[i + 1])
+                i += 2
+            else:
+                break
+        else:
+            if i < len(tokens):
+                paths.append(tokens[i])
+                i += 1
+    return list(dict.fromkeys(p for p in paths if p))
+
+
+def snapshot_work_state(work_dir: Path) -> dict[str, Any]:
+    """Capture HEAD and pre-existing dirty file signatures right before running a Worker."""
+    head, head_ok = _git_head_sha(work_dir)
+    entries, err = _status_entries(work_dir)
+    dirty = {p: (xy, sig) for p, xy, sig in entries}
+    return {"head": head, "head_ok": head_ok, "dirty": dirty, "error": err}
+
+
+def _committed_paths_range(work_dir: Path, base_sha: str | None, head_sha: str) -> tuple[list[str], str]:
+    """Collect all paths touched in commits from base_sha..head_sha (or entire history when base_sha is None)."""
+    if base_sha is None:
+        r_log = subprocess.run(
+            ["git", "log", "--format=", "--name-status", "-z", "-M", head_sha],
+            cwd=work_dir, capture_output=True,
+        )
+        if r_log.returncode != 0:
+            return [], f"无法确认写入边界：git log 提交记录失败（返回码 {r_log.returncode}）"
+        return _parse_name_status_z(r_log.stdout), ""
+
+    r_log = subprocess.run(
+        ["git", "log", "--format=", "--name-status", "-z", "-M", f"{base_sha}..{head_sha}"],
+        cwd=work_dir, capture_output=True,
+    )
+    if r_log.returncode != 0:
+        return [], f"无法确认写入边界：git log 提交记录失败（返回码 {r_log.returncode}）"
+    r_diff = subprocess.run(
+        ["git", "diff", "--name-status", "-z", "-M", base_sha, head_sha],
+        cwd=work_dir, capture_output=True,
+    )
+    if r_diff.returncode != 0:
+        return [], f"无法确认写入边界：git diff 提交记录失败（返回码 {r_diff.returncode}）"
+    return list(dict.fromkeys([*_parse_name_status_z(r_log.stdout), *_parse_name_status_z(r_diff.stdout)])), ""
+
+
+def _resolve_coord_merge_base(repo: Path) -> tuple[str, str, str]:
+    """Resolve coordination-branch merge-base for a non-coordination branch.
+
+    Returns (merge_base_sha, base_label, error_detail):
+    - ("", "", "") when HEAD is on the coordination branch, detached, unborn, or in a single-branch repo.
+    - (sha, label, "") when a local or origin/<coord> merge-base is resolved.
+    - ("", "", error_detail) when on a non-coordination branch with other refs present but no resolvable base.
+    """
+    has_head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=str(repo), capture_output=True).returncode == 0
+    if not has_head:
+        return "", "", ""
+    cur_proc = subprocess.run(
+        ["git", "symbolic-ref", "--short", "HEAD"],
+        cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    cur_branch = cur_proc.stdout.strip() if cur_proc.returncode == 0 else ""
+    if not cur_branch:
+        return "", "", ""
+
+    coord_ref = infer_coord_ref(repo)
+    if coord_ref and cur_branch == coord_ref:
+        return "", "", ""
+
+    # Gather candidate base refs (local coord, origin/<coord>, origin/HEAD, fallback main/master).
+    candidates: list[str] = []
+    if coord_ref:
+        candidates.extend([coord_ref, f"origin/{coord_ref}"])
+    r_oh = subprocess.run(
+        ["git", "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+        cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if r_oh.returncode == 0 and r_oh.stdout.strip():
+        oh_ref = r_oh.stdout.strip()
+        if oh_ref.startswith("refs/remotes/"):
+            candidates.append(oh_ref[len("refs/remotes/"):])
+        else:
+            candidates.append(oh_ref)
+    for fallback_name in ("main", "master"):
+        if cur_branch != fallback_name:
+            candidates.extend([fallback_name, f"origin/{fallback_name}"])
+    candidates = list(dict.fromkeys(c for c in candidates if c and c != cur_branch))
+
+    for cand in candidates:
+        chk = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}"],
+            cwd=str(repo), capture_output=True,
+        )
+        if chk.returncode != 0:
+            continue
+        r_mb = subprocess.run(
+            ["git", "merge-base", cand, "HEAD"],
+            cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        if r_mb.returncode == 0 and r_mb.stdout.strip():
+            return r_mb.stdout.strip(), f"merge-base({cand}, HEAD)", ""
+
+    # If this is a standalone single-branch repo (no other local branches and no remote refs), HEAD is the trunk.
+    r_refs = subprocess.run(
+        ["git", "for-each-ref", "--format=%(refname:short)", "refs/heads/", "refs/remotes/"],
+        cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    other_refs = [
+        line.strip() for line in (r_refs.stdout.splitlines() if r_refs.returncode == 0 else [])
+        if line.strip() and line.strip() != cur_branch
+    ]
+    if not other_refs and not coord_ref:
+        return "", "", ""
+
+    return (
+        "",
+        "",
+        f"当前分支 '{cur_branch}' 无法解析协调主干基线（已尝试 {', '.join(candidates) or 'main/master'}）；"
+        "为防止漏审已提交改动，请显式传入 --base <ref>。",
+    )
+
+
+def _worktree_base_config_key(branch: str) -> str:
+    return f"branch.{branch}.repokeel-base"
+
+
+def _read_branch_base_sha(work_dir: Path, branch: str) -> str:
+    if not branch:
+        return ""
+    r = subprocess.run(
+        ["git", "config", "--get", _worktree_base_config_key(branch)],
+        cwd=work_dir, capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    sha = r.stdout.strip() if r.returncode == 0 else ""
+    if not sha:
+        return ""
+    chk = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"],
+        cwd=work_dir, capture_output=True,
+    )
+    return sha if chk.returncode == 0 else ""
+
+
+def _diff_worktree_entries(
+    post_entries: list[tuple[str, str, str]],
+    pre_dirty: dict[str, tuple[str, str]],
+) -> list[str]:
+    post_dirty = {p: (xy, sig) for p, xy, sig in post_entries}
+    changed = [p for p, xy, sig in post_entries if pre_dirty.get(p) != (xy, sig)]
+    for p in pre_dirty:
+        if p not in post_dirty:
+            changed.append(p)
+    return list(dict.fromkeys(changed))
+
+
+def collect_work_changes(
+    work_dir: Path,
+    pre_state: dict[str, Any],
+    *,
+    cumulative_worktree: bool = False,
+) -> tuple[list[str], str, bool]:
+    """Collect paths touched during Worker execution across new commits and working-tree edits.
+
+    When cumulative_worktree=True (reusing a dedicated task worktree or existing task branch), also includes
+    prior branch commits since recorded worktree base / merge-base and all current working-tree dirty files so
+    leftover violations cannot be washed away. Returns (changed_paths, scope_error, history_rewritten).
+    """
+    pre_head: str | None = pre_state.get("head")
+    pre_dirty: dict[str, tuple[str, str]] = pre_state.get("dirty") or {}
+    post_head, post_head_ok = _git_head_sha(work_dir)
+
+    def current_wt_changed() -> list[str]:
+        entries, err = _status_entries(work_dir)
+        if err:
+            return []
+        return [p for p, _, _ in entries] if cumulative_worktree else _diff_worktree_entries(entries, pre_dirty)
+
+    committed: list[str] = []
+    if pre_head is not None:
+        if not post_head_ok or post_head is None:
+            return current_wt_changed(), "无法确认写入边界：派活前提交历史被改写（HEAD 已失效）", True
+        if post_head != pre_head:
+            anc = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", pre_head, post_head],
+                cwd=work_dir, capture_output=True,
+            )
+            if anc.returncode != 0:
+                return (
+                    current_wt_changed(),
+                    f"无法确认写入边界：派活前提交历史被改写（原 HEAD {pre_head[:12]} 不再是当前 HEAD {post_head[:12]} 的祖先）",
+                    True,
+                )
+            committed, err = _committed_paths_range(work_dir, pre_head, post_head)
+            if err:
+                return [], err, False
+    elif post_head is not None:
+        committed, err = _committed_paths_range(work_dir, None, post_head)
+        if err:
+            return [], err, False
+
+    if cumulative_worktree and post_head is not None:
+        cur_branch_proc = subprocess.run(
+            ["git", "symbolic-ref", "--short", "HEAD"],
+            cwd=work_dir, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        cur_branch = cur_branch_proc.stdout.strip() if cur_branch_proc.returncode == 0 else ""
+        base_sha = _read_branch_base_sha(work_dir, cur_branch)
+        mb_sha = ""
+        mb_err = ""
+        if base_sha:
+            r_mb = subprocess.run(
+                ["git", "merge-base", base_sha, post_head],
+                cwd=work_dir, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            if r_mb.returncode == 0 and r_mb.stdout.strip():
+                mb_sha = r_mb.stdout.strip()
+        if not mb_sha:
+            mb_sha, _, mb_err = _resolve_coord_merge_base(work_dir)
+        if mb_err or (not mb_sha and not cur_branch):
+            return (
+                committed,
+                f"无法确认写入边界：复用 worktree 无法解析分支基线（{mb_err or '游离 HEAD'}）",
+                False,
+            )
+        if mb_sha and mb_sha != post_head:
+            branch_committed, err = _committed_paths_range(work_dir, mb_sha, post_head)
+            if err:
+                return committed, err, False
+            committed = list(dict.fromkeys([*branch_committed, *committed]))
+
+    post_entries, status_err = _status_entries(work_dir)
+    if status_err:
+        return committed, status_err, False
+
+    if cumulative_worktree:
+        worktree_changed = [p for p, _, _ in post_entries]
+    else:
+        worktree_changed = _diff_worktree_entries(post_entries, pre_dirty)
+
+    merged = list(dict.fromkeys([*committed, *worktree_changed]))
+    return merged, "", False
 
 
 def get_registered_worktrees(repo: Path) -> dict[Path, str]:
@@ -1493,22 +1811,6 @@ def worker_progress(stdout: str) -> tuple[list[str], str]:
     return (lines, status) if complete else ([], "")
 
 
-def fence_candidate(line: str) -> str:
-    """Strip common container prefixes so fences inside lists, quotes or indented continuations count.
-
-    Covers block quotes (any depth), one list marker and continuation indentation. Deeper container
-    nesting is a registered known limitation (spec section 5).
-    """
-    s = line
-    while True:
-        m = re.match(r"^ {0,3}>[ \t]?", s)
-        if not m:
-            break
-        s = s[m.end():]
-    s = re.sub(r"^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+", "", s, count=1)
-    return s.lstrip(" \t")
-
-
 def escape_invisible(text: str) -> str:
     """Reversibly escape characters single_line() would drop, so recorded paths stay distinguishable."""
     out = []
@@ -1641,7 +1943,7 @@ def cmd_work(args: argparse.Namespace) -> dict[str, Any]:
         raise RuntimeError(f"Task {tid} is already owned by '{cur_owner}'; refusing dispatch to '{args.to}'.")
 
     scopes = [str(s) for s in (card.get("scopes") or [])]
-    scope_str = ", ".join(scopes) if scopes else "（按任务卡约定）"
+    scope_str = ", ".join(scopes) if scopes else "（未声明，仅允许修改当前任务卡与本人日志，严禁修改业务文件）"
     implementer = _normalize_agent_id(cur_owner)
 
     # Validate worktree path before any side effects (even on --dry-run)
@@ -1660,6 +1962,7 @@ def cmd_work(args: argparse.Namespace) -> dict[str, Any]:
         f"【RepoKeel 派活单｜任务 {tid}】\n"
         f"- 必须先 cd 到工作目录：{work_dir}\n"
         f"- 允许写入边界（write_scope）：{scope_str}（越界文件严禁修改）\n"
+        f"- 已提交与未提交变动均受 write_scope 边界校验，严禁改写派活前提交历史。\n"
         f"- 严禁擅自修改 AGENTS.md / HANDOFF.md，严禁转派其他 Agent。\n"
         f"- 完成后回报：改动文件清单、实跑验证命令与结果、未验证风险。\n\n"
         "回报末尾请按以下格式填写任务卡进度（整块最多 40 行，每行最多 300 字）。\n"
@@ -1710,6 +2013,7 @@ def cmd_work(args: argparse.Namespace) -> dict[str, Any]:
         claimed = True
 
     worktree_created = False
+    reused_existing_branch = False
     if args.worktree and not wt_path.exists():
         branch = f"agent/{args.to}/{tid}"
         wt_root.mkdir(parents=True, exist_ok=True)
@@ -1724,11 +2028,22 @@ def cmd_work(args: argparse.Namespace) -> dict[str, Any]:
             )
             if r_wt2.returncode != 0:
                 raise RuntimeError(f"Failed to create worktree {wt_path}: {r_wt2.stderr.strip()}")
+            reused_existing_branch = True
+        else:
+            start_sha, _ = _git_head_sha(wt_path)
+            if start_sha:
+                subprocess.run(
+                    ["git", "config", "--local", _worktree_base_config_key(branch), start_sha],
+                    cwd=str(wt_path), capture_output=True,
+                )
         worktree_created = True
 
-    # Determine the coordination location before the worker can change the checkout.
+    # Determine the coordination location and snapshot HEAD/dirty state AFTER auto-claim and worktree setup,
+    # so auto-claim commits are never mistaken for Worker changes.
     is_git = (repo / ".git").exists() or claim.run_git(repo, ["rev-parse", "--is-inside-work-tree"]).returncode == 0
     lock_dir = claim.get_lock_dir(repo, is_git)
+    pre_state = snapshot_work_state(work_dir) if is_git else {}
+    worker_id = cur_owner or args.to
     res = _execute_prepared(
         prepared,
         work_dir,
@@ -1739,16 +2054,27 @@ def cmd_work(args: argparse.Namespace) -> dict[str, Any]:
         implementer=implementer,
         project_repo=repo,
     )
-    changed, scope_error = changed_paths(work_dir) if is_git else ([], "")
-    scope_violations = [path for path in changed if not path_in_scopes(path, scopes)]
+    if is_git:
+        changed, scope_error, history_rewritten = collect_work_changes(
+            work_dir,
+            pre_state,
+            cumulative_worktree=bool(args.worktree and (not worktree_created or reused_existing_branch)),
+        )
+    else:
+        changed, scope_error, history_rewritten = [], "", False
+    scope_violations = [
+        path for path in changed
+        if not path_in_scopes(path, scopes, card_rel=rel_card, worker=worker_id)
+    ]
     res["action"] = "work"
     res["task_id"] = tid
     res["auto_claimed"] = claimed
     res["worktree_created"] = worktree_created
     res["scope_violations"] = scope_violations
-    res["card_update"] = update_worker_card(repo, card_path, tid, cur_owner or args.to, res,
+    res["history_rewritten"] = history_rewritten
+    res["card_update"] = update_worker_card(repo, card_path, tid, worker_id, res,
                                             changed, scope_error, lock_dir)
-    if scope_violations:
+    if scope_violations or history_rewritten:
         res["ok"] = False
     return res
 
@@ -1894,14 +2220,38 @@ def cmd_review(args: argparse.Namespace) -> dict[str, Any]:
                 raise RuntimeError(f"Invalid --base git ref '{args.base}'.")
             diff_cmd = ["git", "diff", args.base]
             base_ref = args.base
+            base_target = args.base
         else:
             has_head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=str(repo), capture_output=True).returncode == 0
-            diff_cmd = ["git", "diff", "HEAD"] if has_head else ["git", "diff"]
-            base_ref = "HEAD" if has_head else ""
+            mb_sha, mb_label, mb_err = _resolve_coord_merge_base(repo) if has_head else ("", "", "")
+            if mb_err:
+                return {
+                    "ok": False,
+                    "action": "review",
+                    "mode": mode,
+                    "dry_run": bool(args.dry_run),
+                    "diff_base": "",
+                    "diff_base_sha": "",
+                    "diff_bytes": 0,
+                    "truncated": False,
+                    "untracked_files": [],
+                    "failure": {
+                        "reason": "base_unresolvable",
+                        "detail": mb_err,
+                    },
+                }
+            if mb_sha:
+                diff_cmd = ["git", "diff", mb_sha]
+                base_ref = mb_label
+                base_target = mb_sha
+            else:
+                diff_cmd = ["git", "diff", "HEAD"] if has_head else ["git", "diff"]
+                base_ref = "HEAD" if has_head else ""
+                base_target = base_ref
         # Name the base commit: the rubric grades pre-existing issues against it
         base_sha = ""
-        if base_ref:
-            r_sha = subprocess.run(["git", "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"],
+        if base_target:
+            r_sha = subprocess.run(["git", "rev-parse", "--verify", "--end-of-options", f"{base_target}^{{commit}}"],
                                    cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace")
             base_sha = r_sha.stdout.strip() if r_sha.returncode == 0 else ""
         base_line = (
@@ -1912,6 +2262,8 @@ def cmd_review(args: argparse.Namespace) -> dict[str, Any]:
         )
 
         r_diff = subprocess.run(diff_cmd, cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r_diff.returncode != 0:
+            raise RuntimeError(f"git diff failed (exit {r_diff.returncode}): {r_diff.stderr.strip()}")
         raw_diff = r_diff.stdout.rstrip("\n")
 
         # Include untracked file list so new modules are never silently skipped
@@ -1924,6 +2276,26 @@ def cmd_review(args: argparse.Namespace) -> dict[str, Any]:
         rubric = REVIEW_TEMPLATE.read_text(encoding="utf-8") if REVIEW_TEMPLATE.is_file() else ""
         if args.card:
             card_note, card_owner = _review_card_and_owner(repo, args.card)
+
+        if not raw_diff.strip() and not untracked_files:
+            return {
+                "ok": False,
+                "action": "review",
+                "mode": mode,
+                "dry_run": bool(args.dry_run),
+                "diff_base": base_ref,
+                "diff_base_sha": base_sha,
+                "diff_bytes": 0,
+                "truncated": False,
+                "untracked_files": [],
+                "failure": {
+                    "reason": "empty_diff",
+                    "detail": (
+                        f"待审查 Diff 与未跟踪文件均为空（基线：{base_ref or '无提交'}）；"
+                        "若改动已提交在当前分支，请显式传入 --base <ref>。"
+                    ),
+                },
+            }
 
     implementer = _normalize_agent_id(card_owner) or _normalize_agent_id(args.implementer)
 

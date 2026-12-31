@@ -4,6 +4,22 @@
 
 ---
 
+## Unreleased（v2.12.2 候选，不改框架版本号 `2026-12-13`：门禁缺陷修复与防绕过加固）
+
+### 修复与加固项
+- `dispatch.py work`：派活边界检查同时覆盖新提交（含重命名源/目标双路径）与派活期间的工作区改动，并拦截改写派活前 `HEAD` 历史；收窄默认放行（空 `write_scope` 不再放行业务文件，`tasks/` 仅放行当前任务卡，`handoff/` 仅放行当前 Worker 本人日期日志）；派活前已存在的未动脏文件不再误报越界。
+- `dispatch.py review`：在非协调主干分支未传 `--base` 时自动回退到与主干的 `merge-base`，避免已提交改动漏审；代码审查模式下 Diff 与未跟踪文件均为空时直接返回 `empty_diff` 拒绝发审（`--spec` 设计审查不受影响）。
+- `claim.py` / `validate.py`：置 `done` 时禁止 `owner` 以 `--role reviewer` 自批（单 Agent / 用户验收请传 `--role lead`），并强制任务卡 `## 验收条件` 复选框全部勾选；`validate.py` 同步拦截手改 `status: done` 却留有未勾选复选框的卡片（历史已完成且验收全勾的卡片不受影响）。
+- `spec.py` / `_common.py`：`confirm-design` 同时记录 `基于规格指纹` 与 `设计正文指纹`，确认后再改 `design.md` 正文报 `design_modified`，缺少或损坏设计正文指纹报 `design_fingerprint_missing`。
+- `templates/AGENT-PROTOCOL.md`：修正 `claim.py --remote` 行为描述漂移（单次推送、失败保留工作区不 `reset --hard`、提示人工同步）。
+
+### 增量升级检查项
+- [ ] **在途任务（非 `done`）补确认**：对每个引用了 `spec:` 的未完成任务，若已确认的 `design.md` 尚无「设计正文指纹」，补跑一次 `spec.py confirm-design` 即可自动写入，否则 `dispatch.py work` 拒绝派活、`validate.py` 报错。`done` 的任务无需处理。
+- [ ] **核对历史 `done` 卡验收复选框**：旧版不强制勾选验收复选框，升级后 `validate.py` 会对仍含未勾选 `- [ ]` 的历史 `done` 卡报错；请人工核对确认已完成的历史 `done` 卡并补勾为 `- [x]`。
+- [ ] **空 Diff 与不可解析主干基线（`base_unresolvable`）行为变更**：代码审查无任何变动时会直接返回 `empty_diff`（若改动已提交在主干，请显式传 `--base <ref>`）；若仓库使用自定义主干名（非 `main`/`master` 且未设置 `origin/HEAD`）并在其他分支上不带 `--base` 审查，现在会返回 `base_unresolvable` 以防静默漏审，按提示传 `--base <ref>` 或运行 `git remote set-head origin -a` 即可；任务卡 `write_scope` 为空时不再默认放行任意业务文件。
+
+---
+
 ## v2.11.1（Skill 补丁，不改框架版本号 `2026-12-13`：修复 Claude 只读模板禁用延迟加载导致的 Token 暴涨）
 
 ### 增量升级检查项

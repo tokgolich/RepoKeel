@@ -26,7 +26,7 @@
    ```bash
    python3 <skill_dir>/scripts/claim.py claim "<repo>" tasks/T001-xxx.md --agent codex --instance 1
    ```
-   脚本自动保证：① 校验当前处于协调分支（默认自动推断 `main`/`master`，可用 `--coord-ref` 显式指定，防止在任务 worktree 里误提交），且目标任务卡无未提交改动；② `owner` 为空或租约已过期（`review`/`blocked`/`done` 冻结或损坏租约均拒绝接管）；③ 基于 `git-common-dir` 的跨 worktree 共享互斥锁（带僵尸锁清理）；④ 独立 `GIT_INDEX_FILE` 仅提交该单张任务卡（默认 `--no-verify` 避免 `lint-staged` 误伤主暂存区，可传 `--verify-hooks` 开启），并立即执行 `git reset -q HEAD -- <卡>` 同步主 index；⑤ 附带 `-c user.name=<agent> -c user.email=<agent>@agents.local`；⑥ OSS 模式下被忽略的任务卡自动走本地共享锁协调；⑦ 传 `--remote origin` 推送失败时**严禁 `reset --hard`**，保留现场并报错。
+   脚本自动保证：① 校验当前处于协调分支（默认自动推断 `main`/`master`，可用 `--coord-ref` 显式指定，防止在任务 worktree 里误提交），且目标任务卡无未提交改动；② `owner` 为空或租约已过期（`review`/`blocked`/`done` 冻结或损坏租约均拒绝接管）；③ 基于 `git-common-dir` 的跨 worktree 共享互斥锁（带僵尸锁清理）；④ 独立 `GIT_INDEX_FILE` 仅提交该单张任务卡（默认 `--no-verify` 避免 `lint-staged` 误伤主暂存区，可传 `--verify-hooks` 开启），并立即执行 `git reset -q HEAD -- <卡>` 同步主 index；⑤ 附带 `-c user.name=<agent> -c user.email=<agent>@agents.local`；⑥ OSS 模式下被忽略的任务卡自动走本地共享锁协调；⑦ 传 `--remote origin` 推送失败时**严禁 `reset --hard`**，保留现场并报错；⑧ 置 `done` 时禁止 `owner` 以 `--role reviewer` 自批（单 Agent / 用户验收请传 `--role lead`），并强制任务卡 `## 验收条件` 复选框全部勾选（`validate.py` 同步校验 `done` 卡未勾复选框；本机 CLI 无法加密鉴权调用者身份，此门禁防误操作与偷懒，不防本机蓄意伪造）。
 4. **租约与状态流转**：
    - `todo → claimed → in-progress → review → done`，异常走 `blocked`；
    - `lease_until` 统一用 ISO 8601 带时区（如 `2026-12-14T21:00+08:00`），默认 +24h；长任务每次会话结束续租；`review` / `blocked` 期间冻结；放弃任务须清空 `owner` 并写明已完成与未完成部分。
@@ -50,7 +50,7 @@
 ## 5. 物理隔离、环境受限与合并清理
 - **Git 项目**：一任务一分支 `agent/<agent>/<任务号>` + `git worktree`，默认放项目内 `.worktrees/<任务号>/`（`.gitignore` 必须含 `.worktrees/`）；仅同步盘或全量扫描工具例外才放 `../<项目名>-wt/<任务号>/` 并说明。
 - **worktree 边界**：Worker 只在自己 worktree 工作；主工作区 Agent（含 Lead）不读写 `.worktrees/`；Lead 派发子代理时**必须给工作目录绝对路径并要求先 `cd`**。
-- **Worker 进度代记**：worktree 里写不到主工作区任务卡，`dispatch.py work` 在 Worker 返回后把回报末尾最后一个完整的 `【任务卡进度】…【/任务卡进度】` 块（≤ 40 行、每行 ≤ 300 字，末行 `状态：review|blocked|in-progress`）转义后追加到卡片「进度记录」末尾，注明「dispatch 代记」；仅当返回码为 0 且没有越界改动时，才以 Worker 身份把卡片流转到 `review` / `blocked`。
+- **Worker 进度代记**：worktree 里写不到主工作区任务卡，`dispatch.py work` 在 Worker 返回后把回报末尾最后一个完整的 `【任务卡进度】…【/任务卡进度】` 块（≤ 40 行、每行 ≤ 300 字，末行 `状态：review|blocked|in-progress`）转义后追加到卡片「进度记录」末尾，注明「dispatch 代记」；边界检查同时覆盖派活期间的新提交（含重命名源/目标双路径与复用 worktree/旧任务分支的分支累计提交）与工作区新变动，若改写派活前提交历史或存在越界改动（空 `write_scope` 不再放行业务文件，`tasks/` 仅放行当前任务卡，`handoff/` 仅放行当前 Worker 本人日期日志），均返回失败且不自动流转至 `review` / `blocked`。并发协作派活必须使用 `--worktree` 物理隔离；主工作区派活不防并发协调提交干扰，且主工作区再次派活时上次遗留的未提交越界文件会被视为既有脏文件（改用 `--worktree` 可彻底避免）。
 - **worktree 内校验**：`validate.py` 在关联 worktree 中找不到治理文件时（OSS `exclude` 模式），自动改为校验主工作区并输出 `governance_root`。
 - **交付物位置**：需交付/复查/合并的产物放 `outputs/<任务号>/` 或业务目录，严禁只放 `tmp/`。
 - **不能写 `.git` 的 Agent**：在共享主工作区保持只读、不留未提交改动；结论交 Lead 记录；只在分配给自己的 worktree 改文件并由 Lead 代提交。

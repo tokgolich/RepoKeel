@@ -345,6 +345,10 @@ class TestRepoKeel(unittest.TestCase):
             self.assertEqual(run_script("claim.py", "status", str(p), str(card), "--agent", "alice", "--to", "in-progress")[0], 0)
             self.assertNotEqual(run_script("claim.py", "status", str(p), str(card), "--agent", "bob", "--to", "review")[0], 0)
             self.assertEqual(run_script("claim.py", "status", str(p), str(card), "--agent", "alice", "--to", "review")[0], 0)
+            card_path = p / card
+            card_path.write_text(card_path.read_text(encoding="utf-8").replace("- [ ]", "- [x]"), encoding="utf-8")
+            subprocess.run(["git", "add", str(card)], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "check acceptance"], cwd=str(p), check=True)
             self.assertNotEqual(run_script("claim.py", "status", str(p), str(card), "--agent", "alice", "--role", "worker", "--to", "done")[0], 0)
             self.assertEqual(run_script("claim.py", "status", str(p), str(card), "--agent", "bob", "--role", "reviewer", "--to", "done")[0], 0)
             self.assertNotEqual(run_script("claim.py", "claim", str(p), str(card), "--agent", "alice")[0], 0)
@@ -1472,6 +1476,7 @@ class TestRepoKeel(unittest.TestCase):
             self.assertIn("SPEC-MARK-42", rw["prompt"])
             self.assertIn(f"--- {ref}/design.md ---", rw["prompt"])
 
+            (p / "app.py").write_text("print(2)\n", encoding="utf-8")
             rc_r, rr = run_script("dispatch.py", "review", str(p), "--to", "claude", "--card", rel_card, "--dry-run")
             self.assertEqual(rc_r, 0, rr)
             self.assertIn("逐条对照 spec.md 的验收标准", rr["prompt"])
@@ -1888,6 +1893,7 @@ class TestRepoKeel(unittest.TestCase):
             self.assertNotEqual(rc_d, 0, rd)
             self.assertIn("differs between", rd["error"])
             shutil.copy2(p / ref / "spec.md", wt / ref / "spec.md")
+            (wt / "app.py").write_text("print(2)\n", encoding="utf-8")
             rc_o, ro = run_script("dispatch.py", "review", str(wt), "--to", "claude", "--card", str(stale), "--dry-run")
             self.assertEqual(rc_o, 0, ro)
             self.assertIn("逐条对照 spec.md 的验收标准", ro["prompt"])
@@ -5592,6 +5598,7 @@ print(json.dumps(payload, ensure_ascii=False))
             self.assertEqual(r2["failure"]["reason"], "readonly_violation")
             self.assertFalse((repo / "sneaky.txt").exists())
             ctrl_set(ctrl, work_write=None)
+            (repo / "review_change.txt").write_text("diff\n", encoding="utf-8")
             rc, r3 = run_script("dispatch.py", "review", str(repo), "--to", "flaky", env_extra=env)
             self.assertEqual(rc, 1, r3)
             self.assertEqual(r3["failure"]["reason"], "readonly_unverified")
@@ -5861,11 +5868,13 @@ print(json.dumps(payload, ensure_ascii=False))
             self.assertIn("- **状态**：已确认（草稿 → 已确认）", new_lines)
             self.assertIn(f"- **确认人 / 日期**：Lead / {today}", new_lines)
             fp_line = f"- **基于规格指纹**：sha256:{res['fingerprint']}（由 spec.py confirm-design 写入，勿手改）"
+            dfp_line = f"- **设计正文指纹**：sha256:{res['design_fingerprint']}（由 spec.py confirm-design 写入，勿手改）"
             self.assertEqual(new_lines.index(fp_line), new_lines.index(f"- **确认人 / 日期**：Lead / {today}") + 1)
-            # AC-11: only those lines changed, only design.md was written
+            self.assertEqual(new_lines.index(dfp_line), new_lines.index(fp_line) + 1)
+            # AC-11: only those header lines changed, only design.md was written
             changed = [l for l in new_lines if l not in old_lines]
-            self.assertEqual(len(changed), 3, changed)
-            self.assertEqual(len(new_lines), len(old_lines) + 1)
+            self.assertEqual(len(changed), 4, changed)
+            self.assertEqual(len(new_lines), len(old_lines) + 2)
             self.assertEqual(sha(spec), spec_sha)
             self.assertEqual(sorted(x.name for x in folder.iterdir()), listing)
             rc, res = run_script("spec.py", "check", str(p), ref)
@@ -5884,17 +5893,18 @@ print(json.dumps(payload, ensure_ascii=False))
             rc, res = run_script("spec.py", "confirm-design", str(p), ref)
             self.assertEqual(rc, 0, res)
             self.assertEqual(design.read_text(encoding="utf-8").count("基于规格指纹"), 1, "fingerprint is replaced, not added")
+            self.assertEqual(design.read_text(encoding="utf-8").count("设计正文指纹"), 1, "design fingerprint is replaced, not added")
             rc, res = run_script("spec.py", "check", str(p), ref)
             self.assertEqual((rc, res["issues"]), (0, []), res)
 
-            # AC-5: confirmed by hand without a fingerprint, or with a malformed one
+            # AC-5: confirmed by hand without fingerprints, or with malformed ones
             design.write_text(self._mk_design(status="已确认"), encoding="utf-8")
             rc, res = run_script("spec.py", "check", str(p), ref)
-            self.assertEqual([i["code"] for i in res["issues"]], ["fingerprint_missing"])
+            self.assertEqual([i["code"] for i in res["issues"]], ["fingerprint_missing", "design_fingerprint_missing"])
             self.assertIn("confirm-design", res["issues"][0]["detail"])
             design.write_text(self._mk_design(status="已确认", fp_line="- **基于规格指纹**：sha256:xyz\n"), encoding="utf-8")
             rc, res = run_script("spec.py", "check", str(p), ref)
-            self.assertEqual([i["code"] for i in res["issues"]], ["fingerprint_missing"])
+            self.assertEqual([i["code"] for i in res["issues"]], ["fingerprint_missing", "design_fingerprint_missing"])
             # A spec folder outside the repo is refused
             rc, res = run_script("spec.py", "check", str(p), "../x")
             self.assertEqual(rc, 1, res)
@@ -7194,6 +7204,560 @@ time.sleep(60)
                                 os.kill(child_pid, signal.SIGKILL)
                             except OSError:
                                 pass
+
+    def test_110_work_commit_and_scope_hardening(self) -> None:
+        """gate-hardening AC-1 / AC-2 / AC-3: committed violations, history rewrite, pre-existing dirty, strict scope."""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td).resolve()
+            init_git(repo)
+            (repo / ".gitignore").write_text("/tasks/\n/handoff/\n/.worktrees/\n", encoding="utf-8")
+            (repo / "app.py").write_text("v1\n", encoding="utf-8")
+            (repo / "secret.py").write_text("s1\n", encoding="utf-8")
+            (repo / "pre_dirty.py").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "add", ".gitignore", "app.py", "secret.py", "pre_dirty.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+            # Add a second commit so reset HEAD~1 rewrites pre_head.
+            (repo / "app.py").write_text("v2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "second"], cwd=repo, check=True)
+
+            def mk_card(tid: str, scope_lines: str, owner: str = "", status: str = "todo") -> Path:
+                (repo / "tasks").mkdir(exist_ok=True)
+                p = repo / "tasks" / f"{tid}-hard.md"
+                p.write_text(
+                    f"---\nid: {tid}\ntitle: 加固测试\nowner: {owner}\nstatus: {status}\n"
+                    f"write_scope:{scope_lines}\ndepends_on: []\nspec:\n---\n\n"
+                    "## 进度记录（owner 追加）\n- 初始化\n",
+                    encoding="utf-8",
+                )
+                return p
+
+            def run_work(card_path: Path, action: str, *, agent_id: str = "codex",
+                         isolated: bool = False, expected: int = 0) -> dict:
+                report = "【任务卡进度】\n- done\n状态：review\n【/任务卡进度】"
+                cmd = f"from pathlib import Path\nimport subprocess\n{action}\nprint({report!r})"
+                rc, res = run_script(
+                    "dispatch.py", "work", str(repo), card_path.relative_to(repo).as_posix(),
+                    "--to", agent_id, *(["--worktree"] if isolated else []),
+                    env_extra={"REPOKEEL_TEST_DISPATCH_CMD": cmd},
+                )
+                self.assertEqual(rc, expected, res)
+                return res
+
+            # AC-1: Worker commits out-of-scope edit and rename in worktree -> clean git status must NOT bypass check.
+            card1 = mk_card("T001", "\n  - app.py")
+            res1 = run_work(
+                card1,
+                "Path('secret.py').write_text('pwn\\n', encoding='utf-8')\n"
+                "subprocess.run(['git', 'add', 'secret.py'], check=True)\n"
+                "subprocess.run(['git', 'commit', '-qm', 'sneaky'], check=True)",
+                isolated=True,
+                expected=1,
+            )
+            self.assertFalse(res1["ok"])
+            self.assertIn("secret.py", res1["scope_violations"])
+            self.assertEqual(res1["card_update"]["status_to"], "claimed")
+            self.assertFalse(res1.get("history_rewritten"))
+
+            # AC-1 (rename committed): git mv secret.py app.py committed still flags source 'secret.py'.
+            card2 = mk_card("T002", "\n  - app.py")
+            res2 = run_work(
+                card2,
+                "subprocess.run(['git', 'mv', '-f', 'secret.py', 'app.py'], check=True)\n"
+                "subprocess.run(['git', 'commit', '-qm', 'rename sneaky'], check=True)",
+                isolated=True,
+                expected=1,
+            )
+            self.assertFalse(res2["ok"])
+            self.assertIn("secret.py", res2["scope_violations"])
+            self.assertEqual(res2["card_update"]["status_to"], "claimed")
+
+            # AC-1 (auto-claim commit on tracked card must NOT be flagged as violation).
+            (repo / ".gitignore").write_text("/handoff/\n/.worktrees/\n", encoding="utf-8")
+            card3 = mk_card("T003", "\n  - app.py")
+            subprocess.run(["git", "add", ".gitignore", card3.relative_to(repo).as_posix()], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "track T003"], cwd=repo, check=True)
+            res3 = run_work(
+                card3,
+                "Path('app.py').write_text('v3\\n', encoding='utf-8')",
+                isolated=False,
+                expected=0,
+            )
+            self.assertTrue(res3["ok"], res3)
+            self.assertEqual(res3["scope_violations"], [])
+            self.assertEqual(res3["card_update"]["status_to"], "review")
+            subprocess.run(["git", "checkout", "--", "app.py"], cwd=repo, check=True)
+            (repo / ".gitignore").write_text("/tasks/\n/handoff/\n/.worktrees/\n", encoding="utf-8")
+            subprocess.run(["git", "add", ".gitignore"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "restore ignore tasks"], cwd=repo, check=True)
+
+            # AC-2: Worker rewrites history (reset HEAD~1) -> history_rewritten=True, ok=False, stays claimed.
+            card4 = mk_card("T004", "\n  - app.py")
+            res4 = run_work(
+                card4,
+                "subprocess.run(['git', 'reset', '--hard', 'HEAD~1'], check=True)",
+                isolated=True,
+                expected=1,
+            )
+            self.assertFalse(res4["ok"])
+            self.assertTrue(res4.get("history_rewritten"), res4)
+            self.assertEqual(res4["card_update"]["status_to"], "claimed")
+            self.assertIn("改写", card4.read_text(encoding="utf-8"))
+
+            # AC-2 (pre-existing untouched dirty file in main checkout is NOT blamed on Worker).
+            (repo / "pre_dirty.py").write_text("user_wip\n", encoding="utf-8")
+            card5 = mk_card("T005", "\n  - app.py", owner="codex", status="claimed")
+            res5 = run_work(
+                card5,
+                "Path('app.py').write_text('v4\\n', encoding='utf-8')",
+                isolated=False,
+                expected=0,
+            )
+            self.assertTrue(res5["ok"], res5)
+            self.assertEqual(res5["scope_violations"], [])
+            self.assertEqual(res5["card_update"]["status_to"], "review")
+            subprocess.run(["git", "checkout", "--", "app.py", "pre_dirty.py"], cwd=repo, check=True)
+
+            # AC-3: Empty write_scope rejects business files; tasks/ only allows own card; handoff/ only own log.
+            card_empty = mk_card("T006", " []", owner="codex", status="claimed")
+            res_empty = run_work(
+                card_empty,
+                "Path('app.py').write_text('unscoped\\n', encoding='utf-8')",
+                isolated=True,
+                expected=1,
+            )
+            self.assertIn("app.py", res_empty["scope_violations"])
+
+            # Modifying another task card in tasks/ is a violation.
+            other_card = mk_card("T007", "\n  - secret.py")
+            subprocess.run(["git", "add", "-f", other_card.relative_to(repo).as_posix()], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "track T007"], cwd=repo, check=True)
+            card8 = mk_card("T008", "\n  - app.py", owner="claude", status="claimed")
+            res_other_task = run_work(
+                card8,
+                "Path('tasks/T007-hard.md').write_text('tampered\\n', encoding='utf-8')",
+                agent_id="claude",
+                isolated=True,
+                expected=1,
+            )
+            self.assertIn("tasks/T007-hard.md", res_other_task["scope_violations"])
+
+            # handoff/: own log (including claude-code alias) allowed; other agent's log & archive rejected.
+            (repo / ".gitignore").write_text("/tasks/\n/.worktrees/\n", encoding="utf-8")
+            subprocess.run(["git", "add", ".gitignore"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "unignore handoff"], cwd=repo, check=True)
+
+            card9 = mk_card("T009", "\n  - app.py", owner="claude", status="claimed")
+            res_own_log = run_work(
+                card9,
+                "Path('handoff').mkdir(exist_ok=True)\n"
+                "Path('handoff/2026-12-31-claude-code.md').write_text('- log\\n', encoding='utf-8')\n"
+                "Path('app.py').write_text('ok\\n', encoding='utf-8')",
+                agent_id="claude",
+                isolated=True,
+                expected=0,
+            )
+            self.assertTrue(res_own_log["ok"], res_own_log)
+            self.assertEqual(res_own_log["scope_violations"], [])
+
+            card10 = mk_card("T010", "\n  - app.py", owner="claude", status="claimed")
+            res_other_log = run_work(
+                card10,
+                "Path('handoff/archive').mkdir(parents=True, exist_ok=True)\n"
+                "Path('handoff/2026-12-31-codex.md').write_text('hijack\\n', encoding='utf-8')\n"
+                "Path('handoff/archive/old.md').write_text('hijack\\n', encoding='utf-8')",
+                agent_id="claude",
+                isolated=True,
+                expected=1,
+            )
+            self.assertEqual(
+                sorted(res_other_log["scope_violations"]),
+                ["handoff/2026-12-31-codex.md", "handoff/archive/old.md"],
+            )
+
+            # H1: commitless repo + TWO commits (first out-of-scope, second in-scope) must catch first commit.
+            with tempfile.TemporaryDirectory() as td_unborn:
+                u_repo = Path(td_unborn).resolve()
+                init_git(u_repo)
+                (u_repo / ".gitignore").write_text("/tasks/\n/handoff/\n", encoding="utf-8")
+                (u_repo / "tasks").mkdir()
+                u_card = u_repo / "tasks" / "T001-unborn.md"
+                u_card.write_text(
+                    "---\nid: T001\ntitle: 无提交仓\nowner: codex\nstatus: claimed\n"
+                    "write_scope:\n  - app.py\ndepends_on: []\nspec:\n---\n\n## 进度记录（owner 追加）\n- init\n",
+                    encoding="utf-8",
+                )
+                u_report = "【任务卡进度】\n- done\n状态：review\n【/任务卡进度】"
+                u_cmd = (
+                    "from pathlib import Path\nimport subprocess\n"
+                    "Path('secret.py').write_text('leak\\n', encoding='utf-8')\n"
+                    "subprocess.run(['git', 'add', 'secret.py'], check=True)\n"
+                    "subprocess.run(['git', 'commit', '-qm', 'c1'], check=True)\n"
+                    "Path('app.py').write_text('ok\\n', encoding='utf-8')\n"
+                    "subprocess.run(['git', 'add', 'app.py'], check=True)\n"
+                    "subprocess.run(['git', 'commit', '-qm', 'c2'], check=True)\n"
+                    f"print({u_report!r})"
+                )
+                rc_u, res_u = run_script(
+                    "dispatch.py", "work", str(u_repo), "tasks/T001-unborn.md", "--to", "codex",
+                    env_extra={"REPOKEEL_TEST_DISPATCH_CMD": u_cmd},
+                )
+                self.assertEqual(rc_u, 1, res_u)
+                self.assertIn("secret.py", res_u["scope_violations"])
+                self.assertEqual(res_u["card_update"]["status_to"], "claimed")
+
+            # M1: reusing a worktree that already has a prior out-of-scope commit or dirty file must NOT wash it clean.
+            res_reuse = run_work(card1, "pass", isolated=True, expected=1)
+            self.assertFalse(res_reuse["ok"])
+            self.assertIn("secret.py", res_reuse["scope_violations"])
+            self.assertEqual(res_reuse["card_update"]["status_to"], "claimed")
+
+            # M1 (round-2 mid-1): removing worktree dir and remounting existing branch still catches prior violation.
+            subprocess.run(["git", "worktree", "remove", "--force", str(repo / ".worktrees/T001")], cwd=repo, check=True)
+            res_remount = run_work(card1, "pass", isolated=True, expected=1)
+            self.assertFalse(res_remount["ok"])
+            self.assertIn("secret.py", res_remount["scope_violations"])
+
+            # M1 (round-2 mid-1): worktree branched from non-main 'develop' does NOT falsely flag develop's prior commits.
+            subprocess.run(["git", "checkout", "-qb", "develop"], cwd=repo, check=True)
+            (repo / "secret.py").write_text("from_develop\n", encoding="utf-8")
+            subprocess.run(["git", "add", "secret.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "develop commit"], cwd=repo, check=True)
+            card_dev = mk_card("T012", "\n  - app.py", owner="codex", status="claimed")
+            res_dev1 = run_work(card_dev, "Path('app.py').write_text('d1\\n', encoding='utf-8')", isolated=True, expected=0)
+            self.assertTrue(res_dev1["ok"], res_dev1)
+            # Reusing that worktree keeps develop's own prior commit out of violations.
+            card_dev.write_text(card_dev.read_text(encoding="utf-8").replace("status: review", "status: claimed"), encoding="utf-8")
+            res_dev2 = run_work(card_dev, "Path('app.py').write_text('d2\\n', encoding='utf-8')", isolated=True, expected=0)
+            self.assertTrue(res_dev2["ok"], res_dev2)
+            self.assertEqual(res_dev2["scope_violations"], [])
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=repo, check=True)
+
+            # Round-2 mid-2: pre-existing untouched dirty file in main checkout must NOT appear in scope_violations
+            # even when Worker rewrites history via commit --amend.
+            (repo / "pre_dirty.py").write_text("user_wip_amend\n", encoding="utf-8")
+            card_am = mk_card("T013", "\n  - app.py", owner="codex", status="claimed")
+            res_am = run_work(
+                card_am,
+                "subprocess.run(['git', 'commit', '--amend', '--allow-empty', '-qm', 'amended'], check=True)",
+                isolated=False,
+                expected=1,
+            )
+            self.assertTrue(res_am.get("history_rewritten"), res_am)
+            self.assertNotIn("pre_dirty.py", res_am["scope_violations"])
+            subprocess.run(["git", "checkout", "--", "pre_dirty.py"], cwd=repo, check=True)
+
+            # M4: empty write_scope dry-run prompt states clearly that no business files are allowed.
+            rc_em, res_em = run_script(
+                "dispatch.py", "work", str(repo), card_empty.relative_to(repo).as_posix(), "--to", "codex", "--dry-run"
+            )
+            self.assertEqual(rc_em, 0, res_em)
+            self.assertIn("未声明", res_em["prompt"])
+
+            # L4 (POSIX only): literal backslash filename 'scripts\\x.py' must NOT match scope 'scripts/'.
+            if os.name != "nt":
+                card_bs = mk_card("T011", "\n  - scripts/", owner="codex", status="claimed")
+                res_bs = run_work(
+                    card_bs,
+                    r"Path('scripts\\x.py').write_text('sneaky\n', encoding='utf-8')",
+                    isolated=True,
+                    expected=1,
+                )
+                self.assertIn("scripts\\x.py", res_bs["scope_violations"])
+
+    def test_111_review_branch_base_and_empty_diff(self) -> None:
+        """gate-hardening AC-4: branch merge-base fallback & empty_diff hard refusal (code vs spec mode)."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            repo = root / "repo"
+            repo.mkdir()
+            init_git(repo)
+            (repo / "app.py").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+            base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            # Clean main checkout -> empty_diff both on --dry-run and real run (zero external invocation).
+            rc_d, res_d = run_script("dispatch.py", "review", str(repo), "--to", "claude", "--dry-run")
+            self.assertEqual(rc_d, 1, res_d)
+            self.assertFalse(res_d["ok"])
+            self.assertEqual(res_d["failure"]["reason"], "empty_diff")
+
+            cfg = root / "cfg"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            ctrl = root / "ctrl.json"
+            self._make_fake_dispatch_cli(bin_dir, "rev-x", ctrl)
+            env = {
+                "REPOKEEL_CONFIG_DIR": str(cfg),
+                "REPOKEEL_TEST_CONSENT_ALL": "1",
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }
+            self.assertEqual(
+                run_script("agent.py", "save", "rev-x", "--readonly-args", "--ro -p={prompt}",
+                           "--vendor", "openai", "--find", "rev-x", env_extra=env)[0], 0
+            )
+            rc_real, res_real = run_script("dispatch.py", "review", str(repo), "--to", "rev-x", env_extra=env)
+            self.assertEqual(rc_real, 1, res_real)
+            self.assertEqual(res_real["failure"]["reason"], "empty_diff")
+            self.assertEqual(json.loads(ctrl.read_text(encoding="utf-8"))["run_calls"], 0)
+
+            # Task branch with committed changes & clean working tree -> auto merge-base catches committed diff.
+            subprocess.run(["git", "checkout", "-qb", "agent/codex/T001"], cwd=repo, check=True)
+            # No changes yet on branch -> still empty_diff.
+            rc_b0, res_b0 = run_script("dispatch.py", "review", str(repo), "--to", "claude", "--dry-run")
+            self.assertEqual(rc_b0, 1, res_b0)
+            self.assertEqual(res_b0["failure"]["reason"], "empty_diff")
+
+            (repo / "app.py").write_text("v1\ncommitted_feature = True\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "feat: committed change"], cwd=repo, check=True)
+            rc_b1, res_b1 = run_script("dispatch.py", "review", str(repo), "--to", "claude", "--dry-run")
+            self.assertEqual(rc_b1, 0, res_b1)
+            self.assertEqual(res_b1["diff_base_sha"], base_sha)
+            self.assertIn("committed_feature = True", res_b1["prompt"])
+
+            # Explicit --base HEAD with clean working tree -> empty_diff.
+            rc_bh, res_bh = run_script("dispatch.py", "review", str(repo), "--to", "claude", "--base", "HEAD", "--dry-run")
+            self.assertEqual(rc_bh, 1, res_bh)
+            self.assertEqual(res_bh["failure"]["reason"], "empty_diff")
+
+            # Design review (--spec) on clean repo is NOT blocked by empty_diff.
+            run_script("bootstrap.py", str(repo), "--summary", "s", "--tier", "standard")
+            rc_n, rn = run_script("spec.py", "new", str(repo), "CleanSpec", "--slug", "clean-spec")
+            self._fill_spec(repo / rn["spec_ref"])
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "commit spec"], cwd=repo, check=True)
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=repo, check=True)
+            subprocess.run(["git", "merge", "--ff-only", "-q", "agent/codex/T001"], cwd=repo, check=True)
+            rc_sp, res_sp = run_script("dispatch.py", "review", str(repo), "--to", "claude", "--spec", rn["spec_ref"], "--dry-run")
+            self.assertEqual(rc_sp, 0, res_sp)
+            self.assertEqual(res_sp["mode"], "design")
+
+            # H2: task branch when local 'main' is deleted but 'origin/main' exists -> must use origin/main merge-base.
+            bare = root / "origin.git"
+            subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+            subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=repo, check=True)
+            subprocess.run(["git", "push", "-q", "-u", "origin", "main"], cwd=repo, check=True)
+            subprocess.run(["git", "remote", "set-head", "origin", "main"], cwd=repo, check=True)
+            main_sha = subprocess.check_output(["git", "rev-parse", "main"], cwd=repo, text=True).strip()
+            subprocess.run(["git", "checkout", "-qb", "agent/codex/T002"], cwd=repo, check=True)
+            (repo / "app.py").write_text("v1\norigin_base_feature = True\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "feat: branch commit"], cwd=repo, check=True)
+            subprocess.run(["git", "branch", "-D", "main"], cwd=repo, check=True)
+
+            rc_om, res_om = run_script("dispatch.py", "review", str(repo), "--to", "claude", "--dry-run")
+            self.assertEqual(rc_om, 0, res_om)
+            self.assertEqual(res_om["diff_base_sha"], main_sha)
+            self.assertIn("origin_base_feature = True", res_om["prompt"])
+
+            # H2: when neither local main nor origin/main exists (no resolvable base), fail with base_unresolvable.
+            subprocess.run(["git", "remote", "remove", "origin"], cwd=repo, check=True)
+            # Add another unrelated branch so this is not a single-branch repo.
+            subprocess.run(["git", "branch", "other-branch"], cwd=repo, check=True)
+            rc_un, res_un = run_script("dispatch.py", "review", str(repo), "--to", "claude", "--dry-run")
+            self.assertEqual(rc_un, 1, res_un)
+            self.assertEqual(res_un["failure"]["reason"], "base_unresolvable")
+
+    def test_112_claim_and_validate_done_gates(self) -> None:
+        """gate-hardening AC-5 / AC-6: block self-approval as reviewer, require checked acceptance, validate done."""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "done-gate"
+            p.mkdir()
+            init_git(p)
+            run_script("bootstrap.py", str(p), "--tier", "parallel", "--tasks", "T001:验收门禁测试:src/")
+            subprocess.run(["git", "add", "-A"], cwd=p, check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=p, check=True)
+            card = next((p / "tasks").glob("T001-*.md"))
+            rel = card.relative_to(p).as_posix()
+
+            # Move to review as claude#1
+            self.assertEqual(run_script("claim.py", "claim", str(p), rel, "--agent", "claude", "--instance", "1")[0], 0)
+            self.assertEqual(run_script("claim.py", "status", str(p), rel, "--agent", "claude", "--instance", "1", "--to", "in-progress")[0], 0)
+            self.assertEqual(run_script("claim.py", "status", str(p), rel, "--agent", "claude", "--instance", "1", "--to", "review")[0], 0)
+
+            # AC-5(2): unchecked boxes block both reviewer and lead without mutating card.
+            before = card.read_text(encoding="utf-8")
+            for role, agent_id in (("reviewer", "codex"), ("lead", "user")):
+                rc, res = run_script("claim.py", "status", str(p), rel, "--agent", agent_id, "--role", role, "--to", "done")
+                self.assertEqual(rc, 1, res)
+                self.assertIn("验收条件", res["error"])
+                self.assertEqual(card.read_text(encoding="utf-8"), before)
+
+            # Check all acceptance boxes + add a fenced code block containing a decoy '- [ ]' (must be ignored).
+            checked_txt = before.replace("- [ ]", "- [x]") + "\n```md\n- [ ] fenced decoy\n```\n"
+            card.write_text(checked_txt, encoding="utf-8")
+            subprocess.run(["git", "add", rel], cwd=p, check=True)
+            subprocess.run(["git", "commit", "-qm", "check acceptance"], cwd=p, check=True)
+
+            # AC-5(1): owner (same base agent or alias) cannot self-approve as --role reviewer.
+            for self_agent in ("claude", "claude-code"):
+                rc_self, res_self = run_script(
+                    "claim.py", "status", str(p), rel, "--agent", self_agent, "--role", "reviewer", "--to", "done"
+                )
+                self.assertEqual(rc_self, 1, res_self)
+                self.assertIn("--role lead", res_self["error"])
+
+            # Independent reviewer succeeds and auto-fills empty reviewer field.
+            rc_ok, res_ok = run_script(
+                "claim.py", "status", str(p), rel, "--agent", "codex", "--role", "reviewer", "--to", "done"
+            )
+            self.assertEqual(rc_ok, 0, res_ok)
+            done_txt = card.read_text(encoding="utf-8")
+            self.assertIn("\nstatus: done\n", done_txt)
+            self.assertIn("\nreviewer: codex\n", done_txt)
+
+            # AC-5(1) lead channel: single-agent/user lead can still mark done once acceptance is checked.
+            card2 = p / "tasks" / "T002-lead.md"
+            card2.write_text(
+                "---\nid: T002\ntitle: Lead验收\nowner: claude\nstatus: review\nwrite_scope:\n  - docs/\n"
+                "depends_on: []\nspec:\nreviewer:\n---\n\n## 验收条件\n- [x] 已实测\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", card2.relative_to(p).as_posix()], cwd=p, check=True)
+            subprocess.run(["git", "commit", "-qm", "add T002"], cwd=p, check=True)
+            rc_l, res_l = run_script(
+                "claim.py", "status", str(p), card2.relative_to(p).as_posix(),
+                "--agent", "claude", "--role", "lead", "--to", "done",
+            )
+            self.assertEqual(rc_l, 0, res_l)
+            self.assertIn("\nreviewer: claude\n", card2.read_text(encoding="utf-8"))
+
+            # Empty acceptance section (all checkboxes removed) is rejected even as lead.
+            card3 = p / "tasks" / "T003-empty-acc.md"
+            card3.write_text(
+                "---\nid: T003\ntitle: 空验收\nowner: codex\nstatus: review\nwrite_scope:\n  - other/\n"
+                "depends_on: []\nspec:\nreviewer:\n---\n\n## 验收条件\n暂无勾选\n\n## 进度记录\n- x\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", card3.relative_to(p).as_posix()], cwd=p, check=True)
+            subprocess.run(["git", "commit", "-qm", "add T003"], cwd=p, check=True)
+            rc_e, res_e = run_script(
+                "claim.py", "status", str(p), card3.relative_to(p).as_posix(),
+                "--agent", "user", "--role", "lead", "--to", "done",
+            )
+            self.assertEqual(rc_e, 1, res_e)
+
+            # AC-6: validate.py catches hand-edited status: done with unchecked boxes.
+            card4 = p / "tasks" / "T004-hand-done.md"
+            card4.write_text(
+                "---\nid: T004\ntitle: 手改done\nowner: codex\nstatus: done\nwrite_scope:\n  - z/\n"
+                "depends_on: []\nspec:\nreviewer: codex\n---\n\n## 验收条件\n- [ ] 忘记勾选\n",
+                encoding="utf-8",
+            )
+            rc_v, res_v = run_script("validate.py", str(p), "--strict")
+            self.assertEqual(rc_v, 1, res_v)
+            self.assertIn("T004", res_v["checks"]["done_acceptance_issues"])
+            self.assertTrue(any("T004" in e for e in res_v["errors"]), res_v["errors"])
+
+            # Fixing checkbox passes validate.py even when historical card has owner == reviewer.
+            card4.write_text(card4.read_text(encoding="utf-8").replace("- [ ]", "- [x]"), encoding="utf-8")
+            rc_v2, res_v2 = run_script("validate.py", str(p), "--strict")
+            self.assertEqual(rc_v2, 0, res_v2)
+
+            # M3: decoy heading '## 背景与验收条件说明' and duplicate '## 验收条件' sections must not mask unchecked boxes.
+            card5 = p / "tasks" / "T005-dup-acc.md"
+            card5.write_text(
+                "---\nid: T005\ntitle: 重复验收章节\nowner: codex\nstatus: review\nwrite_scope:\n  - m3/\n"
+                "depends_on: []\nspec:\nreviewer:\n---\n\n"
+                "## 背景与验收条件说明\n- [x] 假装勾选\n\n"
+                "## 验收条件（第一段）\n- [x] 第一项\n\n"
+                "## 验收条件（第二段）\n- [ ] 漏勾的第二项\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", card5.relative_to(p).as_posix()], cwd=p, check=True)
+            subprocess.run(["git", "commit", "-qm", "add T005"], cwd=p, check=True)
+            rc_m3, res_m3 = run_script(
+                "claim.py", "status", str(p), card5.relative_to(p).as_posix(),
+                "--agent", "claude", "--role", "reviewer", "--to", "done",
+            )
+            self.assertEqual(rc_m3, 1, res_m3)
+            self.assertIn("验收条件", res_m3["error"])
+
+    def test_113_design_body_fingerprint_gate(self) -> None:
+        """gate-hardening AC-7: design.md body fingerprint blocks post-confirmation tampering."""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "DesignFp"
+            p.mkdir()
+            init_git(p)
+            run_script("bootstrap.py", str(p), "--summary", "dfp", "--tier", "standard")
+            rc_n, rn = run_script("spec.py", "new", str(p), "DesignLock", "--slug", "design-lock")
+            ref = rn["spec_ref"]
+            folder = p / ref
+            spec_p, design_p = folder / "spec.md", folder / "design.md"
+            spec_p.write_text(self._mk_spec(), encoding="utf-8")
+            design_p.write_bytes(self._mk_design().replace("\n", "\r\n").encode("utf-8"))
+
+            rc_c, res_c = run_script("spec.py", "confirm-design", str(p), ref, "--by", "用户")
+            self.assertEqual(rc_c, 0, res_c)
+            self.assertTrue(res_c.get("design_fingerprint"), res_c)
+            raw = design_p.read_bytes()
+            self.assertNotIn(b"\n", raw.replace(b"\r\n", b""), "CRLF must be preserved")
+            self.assertIn(f"- **设计正文指纹**：sha256:{res_c['design_fingerprint']}", raw.decode("utf-8"))
+
+            # Changing header confirmer / trailing spaces / line endings does NOT trigger design_modified.
+            txt = design_p.read_text(encoding="utf-8").replace("用户 / ", "Lead / ") + "\n\n"
+            design_p.write_text(txt, encoding="utf-8", newline="\n")
+            rc_ok, res_ok = run_script("spec.py", "check", str(p), ref)
+            self.assertEqual((rc_ok, res_ok["issues"]), (0, []), res_ok)
+
+            # Tampering with design body triggers design_modified and blocks dispatch.py work & validate.py.
+            card = self._write_card(p, "T001", "claimed", ref, scope="app.py")
+            design_p.write_text(txt + "\n## 补充偷改\n绕过鉴权\n", encoding="utf-8")
+            rc_m, res_m = run_script("spec.py", "check", str(p), ref)
+            self.assertEqual(rc_m, 1, res_m)
+            self.assertIn("design_modified", [i["code"] for i in res_m["issues"]])
+
+            rc_w, res_w = run_script("dispatch.py", "work", str(p), card.relative_to(p).as_posix(), "--to", "codex", "--dry-run")
+            self.assertEqual(rc_w, 1, res_w)
+            self.assertIn("design_modified", res_w["error"])
+
+            rc_v, res_v = run_script("validate.py", str(p))
+            self.assertEqual(rc_v, 1, res_v)
+            self.assertTrue(any("design_modified" in e for e in res_v["errors"]), res_v["errors"])
+
+            # Re-confirming resolves design_modified.
+            rc_c2, res_c2 = run_script("spec.py", "confirm-design", str(p), ref)
+            self.assertEqual(rc_c2, 0, res_c2)
+            self.assertEqual(run_script("spec.py", "check", str(p), ref)[0], 0)
+
+            # Removing the design body fingerprint line triggers design_fingerprint_missing.
+            no_dfp = "\n".join(l for l in design_p.read_text(encoding="utf-8").splitlines() if "设计正文指纹" not in l) + "\n"
+            design_p.write_text(no_dfp, encoding="utf-8")
+            rc_miss, res_miss = run_script("spec.py", "check", str(p), ref)
+            self.assertEqual(rc_miss, 1, res_miss)
+            self.assertEqual([i["code"] for i in res_miss["issues"]], ["design_fingerprint_missing"])
+
+            # Finished (done) historical card is not re-checked for missing design body fingerprint.
+            card.write_text(
+                card.read_text(encoding="utf-8").replace("status: claimed", "status: done") + "\n## 验收条件\n- [x] done\n",
+                encoding="utf-8",
+            )
+            rc_done, res_done = run_script("validate.py", str(p))
+            self.assertEqual(rc_done, 0, res_done)
+
+    def test_114_gate_hardening_docs_and_drift_fix(self) -> None:
+        """gate-hardening AC-8: AGENT-PROTOCOL drift fix and docs/template/migration sync."""
+        proto = (SKILL_DIR / "templates" / "AGENT-PROTOCOL.md").read_text(encoding="utf-8")
+        self.assertNotIn("rebase/push 竞争裁决", proto)
+        self.assertIn("reset --hard", proto)
+        design_tpl = (SKILL_DIR / "templates" / "DESIGN.md").read_text(encoding="utf-8")
+        self.assertIn("- **设计正文指纹**：未确认（由 spec.py confirm-design 写入，勿手改）", design_tpl)
+        migrations = (SKILL_DIR / "MIGRATIONS.md").read_text(encoding="utf-8")
+        self.assertIn("设计正文指纹", migrations)
+        self.assertIn("历史 `done` 卡", migrations)
+        self.assertIn("base_unresolvable", migrations)
+        prof = (SKILL_DIR / "references" / "profiles" / "A-engineering.md").read_text(encoding="utf-8")
+        self.assertIn("设计正文指纹", prof)
+        skill_md = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("设计正文", skill_md)
+        collab = (SKILL_DIR / "references" / "collaboration.md").read_text(encoding="utf-8")
+        self.assertIn("--role lead", collab)
+        changelog = (SKILL_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("empty_diff", changelog)
+        self.assertIn("base_unresolvable", changelog)
+        self.assertIn("design_modified", changelog)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
